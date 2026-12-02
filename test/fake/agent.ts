@@ -1,8 +1,8 @@
-// A scripted fake ACP agent for the deterministic tests.
+﻿// A scripted fake ACP agent for the deterministic tests.
 //
 // It speaks ACP JSON-RPC over stdio for the methods this provider uses, and it is
 // deterministic: no model, no network. Every received method is appended to the
-// log, and the child environment is recorded for **named variables only** — a
+// log, and the child environment is recorded for **named variables only** â€” a
 // credential scrub is asserted by name, never by dumping what the child received.
 //
 // Usage: bun test/fake/agent.ts <script.json> <log.jsonl> <stateDir>
@@ -50,9 +50,9 @@
 //                                      // the runtime's unsolicited forwarder does for a
 //                                      // turn no prompt waits on
 //     "trust": "trusted",              // `_meta.workspace_trust.status` on session/new and
-//                                      // session/load (`"session"`, `"untrusted"`, …);
+//                                      // session/load (`"session"`, `"untrusted"`, â€¦);
 //                                      // absent leaves `_meta` off entirely
-//     "load": { "error": "…", "replay": [ step, ... ], "usageAfterReply": true,
+//     "load": { "error": "â€¦", "replay": [ step, ... ], "usageAfterReply": true,
 //               "trust": "untrusted" },  // the load's own status, when it differs; a
 //                                      // `replay` replaces the journal this fixture wrote
 //     "turns": [[ step, ... ], ...],  // one step list per session/prompt that reaches the
@@ -62,7 +62,7 @@
 //   }
 //
 // The history is the fixture's own: a prompt it accepts is journalled, and
-// `session/load` replays that journal — the user message under the id its echo carried.
+// `session/load` replays that journal â€” the user message under the id its echo carried.
 // A prompt that is exactly one of the command lines this provider sends bare is executed
 // by the runtime's command handler instead: it answers, takes no model turn, and never
 // becomes a user message in the history, so it is not in what a load replays
@@ -74,9 +74,9 @@
 //                                     journals it when it accepts a prompt and
 //                                     replays it on `session/load`
 //   { "call": { "id": "c1", "tool": "read_file", "input": { "filePath": "a" },
-//               "status": "completed", "text": "ok", "rawOutput": { "output": "…" } } }
+//               "status": "completed", "text": "ok", "rawOutput": { "output": "â€¦" } } }
 //   { "update": { "id": "c1", "status": "completed", "text": "ok" } }
-//   { "plan": [ { "content": "…", "status": "in_progress", "priority": "high" } ] }
+//   { "plan": [ { "content": "â€¦", "status": "in_progress", "priority": "high" } ] }
 //                                  // one `plan` notification: Vibe's todo list
 //   { "profile": { "model": "m2", "mode": "auto-approve" } }  // unsolicited switch
 //   { "usage": { "promptTokens": 10, "completionTokens": 2 } }
@@ -86,11 +86,11 @@
 //   { "permission": { "id": "c1", "scope": ["outside_directory"] } }
 //   { "permissions": [{ "id": "c1" }, { "id": "c2" }] }   // concurrent asks
 //   { "backgroundPermission": { "id": "c1" } }            // ask, without waiting
-//   { "mcpCall": { "server": "opencode-host", "tool": "subagent", "input": {…} } }
+//   { "mcpCall": { "server": "opencode-host", "tool": "subagent", "input": {â€¦} } }
 //                                  // send tools/call to a spawned MCP server and
 //                                  // await its answer (blocks the step, as Vibe's
 //                                  // own bridged call blocks its turn)
-//   { "mcpCallAsync": { … } }       // the same, without awaiting
+//   { "mcpCallAsync": { â€¦ } }       // the same, without awaiting
 //   { "mcpKill": true | "name" }    // kill the spawned MCP server, closing its
 //                                  // transport to the plugin mid-call
 //   { "failPrompt": "message", "failCode": -32603 }  // answer the in-flight prompt with
@@ -352,7 +352,7 @@ interface Script {
   readonly failAccount?: boolean
   /**
    * Hold the `_identity/read` answer until `_account/read` has been received, so a test can
-   * tell a client that issues §5's two reads together from one that asks them in turn: the
+   * tell a client that issues Â§5's two reads together from one that asks them in turn: the
    * hold expires (`identity-hold-timeout`) only for the client that waits.
    */
   readonly holdIdentityUntilAccount?: boolean
@@ -362,7 +362,7 @@ interface Script {
   /**
    * What the process does when stdin closes. The default exits, because a client that
    * stops talking to a runtime has ended the session. `"hang"` keeps the process alive
-   * so only a kill ends it — the shape an unprovable teardown needs to be reachable.
+   * so only a kill ends it â€” the shape an unprovable teardown needs to be reachable.
    */
   readonly onStdinEof?: "exit" | "hang"
   /**
@@ -373,6 +373,11 @@ interface Script {
    * either: whether Vibe journalled it is the test's to state, in `load.replay`.
    */
   readonly silent?: boolean
+  /**
+   * Advertise ACP's unstable `session/fork` capability. On by default, as Vibe 3.2.0
+   * does; `false` models a runtime that only serves `session/load`.
+   */
+  readonly fork?: boolean
   /**
    * Ignore a `session/cancel` that arrives before the turn is running, as Vibe does while
    * no turn is active (`vibe/acp/session.py:40-43`). The ignored cancel is logged as
@@ -411,10 +416,6 @@ interface Script {
   /** One `PromptResponse.usage` per prompt, in order; overrides `usage`. */
   readonly usages?: ReadonlyArray<Record<string, number> | null>
   /**
-   * One `usage_update` per prompt, sent after that prompt's reply. Vibe sends the
-   * counters fire-and-forget (`vibe/acp/agent.py:1947`), so a turn's last snapshot can
-   * land after it answered.
-   */
   readonly lateUsage?: ReadonlyArray<Record<string, unknown> | null>
   /** How long after the reply a `lateUsage` snapshot is sent; defaults to 20 ms. */
   readonly lateUsageDelayMs?: number
@@ -436,7 +437,7 @@ interface Script {
     /**
      * Report no cumulative counters on this load at all, as a runtime that measured nothing
      * does. A client then has no baseline: what it may report about the turn it starts is
-     * unknown rather than the session's whole history (ARCHITECTURE §3.6).
+     * unknown rather than the session's whole history (ARCHITECTURE Â§3.6).
      */
     readonly omitCounters?: boolean
   }
@@ -547,19 +548,15 @@ interface JournalEntry {
 
 const journalPath = join(stateDir, "journal.jsonl")
 
-/**
- * The history one session holds, as `session/load` replays it: one `user_message_chunk`
- * per user message the runtime journalled, under the id its echo carried. It lives in the
- * state directory, so a respawned child replays what the killed one accepted.
- */
-function journal(sessionId: string): ReadonlyArray<Step> {
+/** Every journal entry one session holds, in the order the runtime accepted them. */
+function journalEntries(sessionId: string): JournalEntry[] {
   let raw: string
   try {
     raw = readFileSync(journalPath, "utf8")
   } catch {
     return []
   }
-  const entries: Step[] = []
+  const entries: JournalEntry[] = []
   for (const line of raw.split("\n")) {
     if (line.trim().length === 0) continue
     let entry: JournalEntry
@@ -570,9 +567,45 @@ function journal(sessionId: string): ReadonlyArray<Step> {
       // A half-written line the process died inside: no message was recorded for it.
       continue
     }
-    if (entry.sessionId === sessionId) entries.push({ accept: entry.text, messageId: entry.messageId })
+    if (entry.sessionId === sessionId) entries.push(entry)
   }
   return entries
+}
+
+/**
+ * Replaces one session's journal, leaving every other session's entries in place. The
+ * fake is one process per child and the tests drive branch operations between turns, so
+ * this read-modify-write never races a concurrent prompt.
+ */
+function replaceJournal(sessionId: string, entries: ReadonlyArray<JournalEntry>): void {
+  const kept: string[] = []
+  let raw = ""
+  try {
+    raw = readFileSync(journalPath, "utf8")
+  } catch {
+    // No journal yet: every entry to keep will be written below.
+  }
+  for (const line of raw.split("\n")) {
+    if (line.trim().length === 0) continue
+    let entry: JournalEntry
+    try {
+      entry = JSON.parse(line) as JournalEntry
+    } catch {
+      continue
+    }
+    if (entry.sessionId !== sessionId) kept.push(JSON.stringify(entry))
+  }
+  for (const entry of entries) kept.push(JSON.stringify(entry))
+  writeFileSync(journalPath, kept.length === 0 ? "" : `${kept.join("\n")}\n`, "utf8")
+}
+
+/**
+ * The history one session holds, as `session/load` replays it: one `user_message_chunk`
+ * per user message the runtime journalled, under the id its echo carried. It lives in the
+ * state directory, so a respawned child replays what the killed one accepted.
+ */
+function journal(sessionId: string): ReadonlyArray<Step> {
+  return journalEntries(sessionId).map((entry) => ({ accept: entry.text, messageId: entry.messageId }))
 }
 
 /** The next 0-based value of one counter in the state directory. */
@@ -693,7 +726,7 @@ async function waitForFile(path: string, capMs: number): Promise<boolean> {
 /**
  * The `_meta` a `session/new` or `session/load` reply carries: Vibe reports the
  * directory's trust there (`workspace_trust`), and nothing at all when the script
- * names no status — which is how a runtime that reports nothing is modelled.
+ * names no status â€” which is how a runtime that reports nothing is modelled.
  */
 function trustMeta(status: string | undefined): Record<string, unknown> {
   return status === undefined ? {} : { _meta: { workspace_trust: { status, details: null } } }
@@ -1040,6 +1073,7 @@ async function handle(line: string): Promise<void> {
             },
             // A session can be reopened, which is what §3.1 relies on.
             loadSession: true,
+            ...(script.fork === false ? {} : { sessionCapabilities: { fork: {} } }),
           },
           authMethods: [],
           agentInfo: { name: "fake-vibe", version: "0.0.0" },
@@ -1116,6 +1150,58 @@ async function handle(line: string): Promise<void> {
       if (script.load?.usageAfterReply === true && script.load?.omitCounters !== true) usage()
       return
     }
+    case "session/fork": {
+      const source = String(params.sessionId)
+      const entries = journalEntries(source)
+      if (entries.length === 0) {
+        send({ id, error: { code: -32000, message: `Session not found: ${source}` } })
+        return
+      }
+      const messageId = typeof params.messageId === "string" ? params.messageId : undefined
+      const at = messageId === undefined ? entries.length - 1 : entries.findIndex((entry) => entry.messageId === messageId)
+      if (at < 0) {
+        send({ id, error: { code: -32602, message: `message not found: ${messageId}` } })
+        return
+      }
+      const sessionId = nextSessionId()
+      for (const entry of entries.slice(0, at + 1)) {
+        appendFileSync(journalPath, JSON.stringify({ ...entry, sessionId }) + "\n", "utf8")
+      }
+      log({ ev: "recv", method, sessionId, source, messageId })
+      send({
+        id,
+        result: { sessionId, configOptions: configOptions(), ...trustMeta(script.trust) },
+      })
+      return
+    }
+    case "session/close": {
+      log({ ev: "recv", method, sessionId: params.sessionId })
+      send({ id, result: {} })
+      return
+    }
+    case "_rewind/preview": {
+      log({ ev: "recv", method, sessionId: params.sessionId, messageId: params.messageId })
+      send({ id, result: { paths: [] } })
+      return
+    }
+    case "_rewind/to": {
+      const sessionId = String(params.sessionId)
+      const messageId = String(params.messageId)
+      const entries = journalEntries(sessionId)
+      const at = entries.findIndex((entry) => entry.messageId === messageId)
+      if (at < 0) {
+        send({ id, error: { code: -32602, message: `message not found: ${messageId}` } })
+        return
+      }
+      const removed = entries[at]!
+      replaceJournal(sessionId, entries.slice(0, at))
+      log({ ev: "recv", method, sessionId, messageId })
+      send({
+        id,
+        result: { messageContent: removed.text, restoreErrors: [], restoredPaths: [] },
+      })
+      return
+    }
     case "session/set_config_option": {
       const configId = String(params.configId)
       const value = String(params.value)
@@ -1181,6 +1267,10 @@ async function handle(line: string): Promise<void> {
       turnActive = false
       promptServing = true
       const sessionId = String(params.sessionId)
+      const text =
+        (params.prompt as ReadonlyArray<{ text?: string }> | undefined)
+          ?.map((block) => block.text ?? "")
+          .join("") ?? ""
       log({ ev: "recv", method, sessionId, prompt: params.prompt })
       const prompt = counter("prompt-index")
       const text = (params.prompt as ReadonlyArray<{ text?: string }> | undefined)
@@ -1275,7 +1365,7 @@ async function handle(line: string): Promise<void> {
     case "_identity/read": {
       log({ ev: "recv", method, sessionId: params.sessionId })
       if (script.holdIdentityUntilAccount === true) {
-        // The two §5 reads answer different questions, so a client that issues them together
+        // The two Â§5 reads answer different questions, so a client that issues them together
         // has both on the wire before either answers. This holds the first answer until the
         // second request is seen, and says which happened: a client that asks them one after
         // the other is answered late instead of deadlocking, so its test fails on the fact.
@@ -1324,7 +1414,7 @@ async function handle(line: string): Promise<void> {
     default: {
       // A bare extension name is not an extension method on the wire: the ACP
       // router only routes `_`-prefixed methods, so this is what a wrong wire name
-      // gets — a logged rejection, never an answer.
+      // gets â€” a logged rejection, never an answer.
       log({ ev: "unsupported", method })
       if (id !== undefined) send({ id, error: { code: -32601, message: `fake agent does not implement ${method}` } })
     }

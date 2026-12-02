@@ -15,6 +15,10 @@ All notable changes to this project are documented here. The format follows
   model catalogue as well as sessions. The opt-in gives up kill-on-close, so a host crash can leave the child and its
   descendants running, and a Windows host logs one `containment.taskkill` line at activation saying so. POSIX is
   unchanged, and any value other than `"job"` or `"taskkill"` fails activation.
+- Native session branching: an OpenCode fork or revert at a Vibe prompt edge now uses `session/fork` or Vibe's
+  `rewind/to` extension instead of re-seeding a fresh session as text. OpenCode message ids come from the `context`
+  hook, Vibe journal ids from a `session/load` replay, and the existing lineage seed remains the fallback for boundaries
+  Vibe cannot name, runtimes without the methods, and failed branch requests.
 
 ### Changed
 
