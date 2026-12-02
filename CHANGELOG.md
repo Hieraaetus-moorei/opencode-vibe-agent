@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **A title bridge, so a Vibe session is named without a second model.** The provider-scoped `title` hook answers
+  OpenCode with a deterministic first-line fallback and sets `SessionTitle.result`, so no title model call is made and
+  `agents.title.model` is no longer needed for this provider. Vibe's later `session_info_update` title replaces that
+  fallback while the session still carries a title this plugin wrote; a user's rename, and a `title` request aimed at
+  another provider's model, are never overwritten. OpenCode publishes a hook's result only after the hook returns, so
+  the offer carries every title the plugin owns — the hook's own answer and the last Vibe title it applied — and the
+  next Vibe title is still adoptable when Vibe names a session inside that window.
+
 ### Changed
 
 - **A Vibe model now publishes the output cap OpenCode's own catalogue states for it.** ACP and Vibe's catalogue both

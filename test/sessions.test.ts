@@ -4007,7 +4007,7 @@ describe("attached images", () => {
 describe("the context a turn reports", () => {
   /** One turn against the fake, answered with the usage its finish reported. */
   async function reading(
-    script: object,
+    script: Parameters<typeof harness>[0],
     options: { readonly prompt?: LanguageModelV3Prompt; readonly storage?: MemoryStorage } = {},
   ) {
     const h = harness(script, options.storage === undefined ? {} : { storage: options.storage })
