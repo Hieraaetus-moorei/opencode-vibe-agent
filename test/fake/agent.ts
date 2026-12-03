@@ -415,10 +415,16 @@ interface Script {
   readonly usage?: Record<string, number> | null
   /** One `PromptResponse.usage` per prompt, in order; overrides `usage`. */
   readonly usages?: ReadonlyArray<Record<string, number> | null>
-  /**
   readonly lateUsage?: ReadonlyArray<Record<string, unknown> | null>
   /** How long after the reply a `lateUsage` snapshot is sent; defaults to 20 ms. */
   readonly lateUsageDelayMs?: number
+  /**
+   * Emit each assistant chunk once per `session/load` the same child has served,
+   * as Vibe 3.2.0 does: every load leaves another forwarding session object
+   * subscribed to the session id, so a reopen without a fresh child duplicates
+   * the stream. Used to prove the plugin retires the child before reloading.
+   */
+  readonly loadLeak?: boolean
   readonly stallInitializeMs?: number
   /**
    * `_meta.workspace_trust.status` on `session/new`, and on `session/load` unless that
@@ -515,6 +521,8 @@ let stale: { readonly refusals: number | "always"; left: number; armed: boolean;
 /** Sessions that wrote their own model or level, as Vibe scopes them per session. */
 const wroteModel = new Set<string>()
 const wroteThinking = new Set<string>()
+/** How many `session/load` wrappers this child has opened per session id. */
+const loads = new Map<string, number>()
 
 function nextSessionId(): string {
   return `sess-${counter("session-index") + 1}`
@@ -649,7 +657,12 @@ function update(payload: Record<string, unknown>, sessionId: string): void {
   // The first update a prompt sends is what makes its turn cancellable, exactly as
   // `_run_turn` marks the turn active before it forwards anything.
   if (promptServing) turnActive = true
-  notify("session/update", { sessionId, update: payload })
+  // A real Vibe child forwards an id's updates once per live wrapper around that
+  // id, not once per id. `loadLeak` models the wrapper each `session/load` leaves
+  // behind; a plugin that reopens in the same child makes the stream multiply.
+  const copies =
+    script.loadLeak === true && payload.sessionUpdate === "agent_message_chunk" ? (loads.get(sessionId) ?? 1) : 1
+  for (let copy = 0; copy < copies; copy++) notify("session/update", { sessionId, update: payload })
 }
 
 /**
@@ -1085,6 +1098,7 @@ async function handle(line: string): Promise<void> {
       cancelled = false
       turnActive = false
       const sessionId = nextSessionId()
+      loads.set(sessionId, 1)
       log({ ev: "recv", method, cwd: params.cwd, mcpServers: params.mcpServers, sessionId })
       // Vibe spawns every declared MCP server when the session opens.
       mcpSpawnAll(params.mcpServers)
@@ -1098,6 +1112,7 @@ async function handle(line: string): Promise<void> {
       cancelled = false
       turnActive = false
       const sessionId = String(params.sessionId)
+      loads.set(sessionId, (loads.get(sessionId) ?? 0) + 1)
       log({ ev: "recv", method, cwd: params.cwd, mcpServers: params.mcpServers, sessionId })
       // The crash left this session's own turn active, and the load reports the session
       // with it still running (`vibe/app_server/session.py:392`).
