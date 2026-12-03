@@ -13,6 +13,7 @@ import { join, sep } from "node:path"
 import { AGENT_HEADER, KIND_HEADER, ROUTE_HEADER, SESSION_HEADER, STORAGE_SESSION } from "../src/config.ts"
 import { NOTICE, followUp, transcript } from "../src/model/prompt.ts"
 import { finishReason, type FinishReason } from "../src/model/convert.ts"
+import type { HistoryMessage } from "../src/acp/sessions.ts"
 import { VibeLanguageModel } from "../src/model/language-model.ts"
 import { running } from "../src/runtime/process.ts"
 import { register, retire } from "../src/runtime/router.ts"
@@ -1713,6 +1714,162 @@ describe("retry notices", () => {
     await h.dispose()
   })
 })
+
+describe("A7 foreign provider history", () => {
+  const ROW = STORAGE_SESSION + "session-1"
+
+  type AssistantTurn = Extract<LanguageModelV3Prompt[number], { role: "assistant" }> & { readonly id?: string }
+
+  function userInfo(id: string, text: string): HistoryMessage {
+    return { type: "user", id, content: [{ type: "text", text }] }
+  }
+
+  function assistantTurn(id: string, text: string): AssistantTurn {
+    return { role: "assistant", id, content: [{ type: "text", text }] }
+  }
+
+  function foreignHistory(id: string, text: string, call = "call-1"): HistoryMessage {
+    return {
+      type: "assistant",
+      id,
+      model: { providerID: "deepseek-v4.1-flash" },
+      content: [
+        { type: "text", text },
+        {
+          type: "tool",
+          id: call,
+          name: "read_file",
+          state: {
+            status: "completed",
+            input: { filePath: "a.txt" },
+            content: [{ type: "text", text: "file contents" }],
+          },
+        },
+      ],
+    }
+  }
+
+  function foreignRound(id: string, text: string, call = "call-1"): AssistantTurn {
+    return {
+      role: "assistant",
+      id,
+      content: [
+        { type: "text", text },
+        { type: "tool-call", toolCallId: call, toolName: "read_file", input: { filePath: "a.txt" } },
+        { type: "tool-result", toolCallId: call, toolName: "read_file", output: { type: "text", value: "file contents" } },
+      ],
+    }
+  }
+
+  test("a foreign turn is caught up in the existing Vibe session", async () => {
+    const history: HistoryMessage[] = [userInfo("u1", "one")]
+    const h = harness(
+      { turns: [[{ text: "first" }], [{ text: "second" }]] },
+      { history: async () => history },
+    )
+    await driveTurn(h.sessions, { prompt: userPrompt("one") })
+
+    history.push(foreignHistory("a1", "The number is 4729."), userInfo("u2", "What number did you pick?"))
+    const prompt = [
+      ...userPrompt("one"),
+      foreignRound("a1", "The number is 4729."),
+      ...userPrompt("What number did you pick?"),
+    ]
+    const result = await driveTurn(h.sessions, { prompt })
+
+    expect(text(result)).toContain("second")
+    // The Vibe session is kept: the catch-up is one prompt in it, not a new seed.
+    expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(1)
+    const sent = h.prompts()[1]!
+    expect(sent).toContain("The number is 4729.")
+    expect(sent).toContain('<tool-call id="call-1" name="read_file">')
+    expect(sent).toContain('<tool-result id="call-1" name="read_file" status="completed">')
+    expect(sent).toContain("file contents")
+    expect(sent).toContain("What number did you pick?")
+    expect(sent).not.toContain("<opencode-transcript>")
+    expect(h.storage.values.get(ROW)).toMatchObject({ seen: { count: 2 }, foreign: ["a1"] })
+    await h.dispose()
+  })
+
+  test("a failed history read logs and lets the turn continue", async () => {
+    let fail = false
+    const history: HistoryMessage[] = [userInfo("u1", "one")]
+    const h = harness(
+      { turns: [[{ text: "first" }], [{ text: "second" }]] },
+      {
+        history: async () => {
+          if (fail) throw new Error("history unavailable")
+          return history
+        },
+      },
+    )
+    await driveTurn(h.sessions, { prompt: userPrompt("one") })
+    fail = true
+
+    const result = await driveTurn(h.sessions, { prompt: conversation("one", "two") })
+    expect(text(result)).toContain("second")
+    expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(1)
+    expect(h.events.some((event) => event.event === "history.read-failed")).toBe(true)
+    expect(h.prompts()[1]).toContain("two")
+    await h.dispose()
+  })
+
+  test("an assistant id the prompt no longer carries is not recorded", async () => {
+    const history: HistoryMessage[] = [
+      userInfo("u1", "one"),
+      foreignHistory("a1", "old answer"),
+      userInfo("u2", "two"),
+    ]
+    const h = harness({ turns: [[{ text: "first" }]] }, { history: async () => history })
+    // The context still lists a1, but this request renders a different assistant id.
+    const prompt = [...userPrompt("one"), assistantTurn("a-different", "old answer"), ...userPrompt("two")]
+    await driveTurn(h.sessions, { prompt })
+
+    expect(h.prompts()[0]).toContain("old answer")
+    expect((h.storage.values.get(ROW) as { foreign?: string[] } | undefined)?.foreign).toBeUndefined()
+    await h.dispose()
+  })
+
+  test("a taken-back request does not record the foreign ids it carried", async () => {
+    const history: HistoryMessage[] = [userInfo("u1", "one")]
+    const h = harness(
+      {
+        turns: [
+          [{ text: "first" }, { armStale: { refusals: "always", teardown: [{ text: "STALE-TEARDOWN" }] } }],
+          [{ text: "second" }],
+        ],
+      },
+      { history: async () => history, cancelSettleMs: 200 },
+    )
+    await driveTurn(h.sessions, { prompt: userPrompt("one") })
+    history.push(foreignHistory("a1", "a fact"), userInfo("u2", "two"))
+
+    const prompt = [...userPrompt("one"), foreignRound("a1", "a fact"), ...userPrompt("two")]
+    const failed = await h.settle({ prompt })
+    expect(String(failed.error)).toContain("A turn is already running")
+    // The teardown made the request look delivered, but the refusal that outlasted the
+    // recovery proves it was never taken: the foreign answer was not delivered either.
+    expect((h.storage.values.get(ROW) as { foreign?: string[] } | undefined)?.foreign).toBeUndefined()
+    await h.dispose()
+  })
+
+  test("a first seed records only the foreign ids its prompt carried", async () => {
+    const history: HistoryMessage[] = [
+      userInfo("u1", "one"),
+      foreignHistory("a1", "a fact"),
+      userInfo("u2", "two"),
+    ]
+    const h = harness({ turns: [[{ text: "first" }]] }, { history: async () => history })
+    const prompt = [...userPrompt("one"), foreignRound("a1", "a fact"), ...userPrompt("two")]
+    await driveTurn(h.sessions, { prompt })
+
+    expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(1)
+    expect(h.prompts()[0]).toContain("a fact")
+    expect(h.storage.values.get(ROW)).toMatchObject({ seen: { count: 2 }, foreign: ["a1"] })
+    await h.dispose()
+  })
+})
+
 
 describe("A9 streaming and usage", () => {
   test("text, reasoning and one call are streamed once each", async () => {

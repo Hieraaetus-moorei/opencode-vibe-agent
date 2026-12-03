@@ -89,9 +89,10 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
 - The child uses the user's ordinary Vibe home (`~/.vibe`, or the user's `VIBE_HOME`). No generated home, no tool
   policy, no trust-store handling. The environment is inherited minus `MISTRAL_API_KEY`; Vibe still selects the
   credential itself (it may load its own home `.env`), and §5 checks what it selected.
-- Plugin storage keeps `opencodeSessionId → {vibeSessionId, seen, messages, inflight}` (`seen` = the count and hash of
-  user messages already delivered; `messages` = how many user messages the Vibe session has accepted, one per prompt
-  that became one — a command prompt leaves it where it was, §3.2).
+- Plugin storage keeps `opencodeSessionId → {vibeSessionId, seen, messages, foreign, inflight}` (`seen` = the count and
+  hash of user messages already delivered; `messages` = how many user messages the Vibe session has accepted, one per
+  prompt that became one — a command prompt leaves it where it was, §3.2; `foreign` = the assistant message ids another
+  provider produced that this Vibe session already received, §3.4).
   `inflight` is written **before** a prompt is sent, carrying the `messages` count it starts from, and is replaced by
   the new `seen` and `messages` as soon as Vibe's first notification that can only follow an accepted prompt arrives:
   Vibe journals the user message before it runs anything (it echoes it as a `user_message_chunk` only to its VS Code
@@ -208,10 +209,25 @@ cached language model routes by (§3.8). The README configures OpenCode's title 
 model. Vibe compacts its own session history natively.
 
 ### 3.4 History lineage (the only fallback)
-If an OpenCode request does not extend the delivered user messages (edit, revert, fork, provider switch, host
-compaction, or the same text carrying a different image), the plugin starts a new Vibe session seeded with the OpenCode
+If an OpenCode request does not extend the delivered user messages (edit, revert, fork, host compaction, or the same
+text carrying a different image), or the visible history holds an assistant message another provider produced that this
+Vibe session never received, the plugin first tries to continue the session it has. The turns Vibe missed are rendered
+as a catch-up prompt — assistant text, tool calls and tool results included — and the request's new user message
+follows in that same prompt, so Vibe keeps its cached context for the turns it did receive. When no Vibe session exists
+or the visible history cannot be lined up with it, the plugin starts a new Vibe session seeded with the OpenCode
 messages rendered as plain text (the existing `model/prompt.ts` render), and the stream begins with a short visible
-notice that the Vibe session was restarted. The first request after that is not cache-warm. No other recovery exists.
+notice that the Vibe session was restarted. The first request after that is not cache-warm.
+
+The user-message lineage cannot see an assistant answer or tool round added by another provider: the user sequence is
+unchanged, so only the assistant message's own model tells the difference. On every turn the registry reads
+`ctx.session.context` and keeps the ids of assistant messages whose `model.providerID` is not `vibe-agent`, comparing
+them with the `foreign` ids persisted on the session row. A new id is caught up in the existing session, and only the
+ids the prompt actually carried are recorded — the context can hold a message the request no longer renders. An
+assistant Vibe produced itself (`model.providerID === "vibe-agent"`) is never counted, so a Vibe-only conversation does
+not catch up or reseed. A row written before `foreign` existed has none, so an existing session catches up once on
+upgrade. A history read that fails is logged and treated as no foreign history; the turn still runs, and the failure is
+not one of the fail-closed cases. The read is the host's latest visible window; a provider-native compaction, which
+§3.3 leaves to Vibe and the host, may keep older assistant rows out of that window.
 
 What `seen` counts and hashes is a **lineage key** per user message, not the text the model reads. For a message with no
 images the key *is* that text, so a record written before images were forwarded still matches and keeps extending. A
