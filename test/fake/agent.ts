@@ -1157,7 +1157,12 @@ async function handle(line: string): Promise<void> {
         send({ id, error: { code: -32000, message: `Session not found: ${source}` } })
         return
       }
-      const messageId = typeof params.messageId === "string" ? params.messageId : undefined
+      // Vibe 3.2.0's ACP `ForkSessionRequest` has no `messageId`: the router
+      // drops unknown top-level fields and forwards only `_meta` to the
+      // handler's **kwargs. Read it there so the fixture fails when the plugin
+      // only sends the top-level field, as Vibe would fork the whole session.
+      const meta = params._meta as { messageId?: unknown } | undefined
+      const messageId = typeof meta?.messageId === "string" ? meta.messageId : undefined
       const at = messageId === undefined ? entries.length - 1 : entries.findIndex((entry) => entry.messageId === messageId)
       if (at < 0) {
         send({ id, error: { code: -32602, message: `message not found: ${messageId}` } })
@@ -1167,7 +1172,7 @@ async function handle(line: string): Promise<void> {
       for (const entry of entries.slice(0, at + 1)) {
         appendFileSync(journalPath, JSON.stringify({ ...entry, sessionId }) + "\n", "utf8")
       }
-      log({ ev: "recv", method, sessionId, source, messageId })
+      log({ ev: "recv", method, sessionId, source, messageId, _meta: params._meta })
       send({
         id,
         result: { sessionId, configOptions: configOptions(), ...trustMeta(script.trust) },
