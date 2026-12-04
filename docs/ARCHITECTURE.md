@@ -140,7 +140,9 @@ nothing in the log to say so. Neither
   project file at all, and stripping the block there deletes the project's instructions instead of de-duplicating them —
   the loss a live run on an untrusted session measured. Any other status, a missing or malformed `_meta`, and a session
   that has not answered yet all keep the block, and the seed is rendered once the session is open so a first prompt is
-  decided by the `session/new` answer and a reopened one by the `load`'s. `session` trust also loads the file
+  decided by the `session/new` answer and a reopened one by the `load`'s. Nothing renders it sooner: a turn that only
+  extends the delivered messages renders their user blocks, and the system, assistant and tool blocks are built on the
+  first read of a seed and kept for every later read. `session` trust also loads the file
   (vibe/core/trusted_folders.py:359-374) and the block is kept anyway: only the durable `trusted` word is taken as proof,
   which can cost a duplicate but never a loss. `VIBE_HOME`'s file is not trust-gated — `load_user_doc` reads it whenever
   the `user` source is on (same file, 274-282), and `vibe-acp` always initialises that manager with `("user", "project")`
