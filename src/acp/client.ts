@@ -448,6 +448,9 @@ function translate(method: string, error: unknown, stderr = ""): Error {
   const suffix = text.length === 0 ? "" : `: ${text}`
   const detail = stderr.length === 0 ? "" : ` [stderr: ${stderr}]`
   const wrapped = new Error(sanitize(`vibe-acp ${method} failed${suffix}${detail}`, 1_200))
-  if (value?.code !== undefined) Object.assign(wrapped, { code: value.code, data: value.data })
+  // The code is what `PRE_ADMISSION` and `refusedBeforeAdmission` read to decide whether a
+  // turn ran. `error.data` is read by nothing, and the ACP SDK notes it can carry MCP
+  // environment and header values, so it is never copied into an Error the host keeps.
+  if (value?.code !== undefined) Object.assign(wrapped, { code: value.code })
   return wrapped
 }
