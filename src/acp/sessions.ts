@@ -280,6 +280,8 @@ interface Live {
   acknowledged?: boolean
   /** The durable write that acknowledgement issued, joined before the turn records. */
   ack?: Promise<void>
+  /** What that write stored, so the settle can tell whether its own row says anything new. */
+  ackRow?: string
   /** The prompt this turn waits on, so a cancel can be raced against it. */
   pending?: Promise<unknown>
   /** The turn's one join: every terminal path awaits this exact promise. */
@@ -1079,9 +1081,15 @@ export class Sessions {
     if (live.messages !== undefined) entry.messages = live.messages
     this.commitWakes(entry, live)
     entry.unverified = undefined
-    live.ack = this.options.store
-      .set(STORAGE_SESSION + entry.sessionID, this.rowOf(entry, vibeSessionId, seen, live.messages))
-      .catch(() => {})
+    // The row is built once and what storage took is remembered as the text it took, so the
+    // settle can tell a row that says exactly this from one a wake moved (§3.1).
+    const row = this.rowOf(entry, vibeSessionId, seen, live.messages)
+    live.ack = this.options.store.set(STORAGE_SESSION + entry.sessionID, row).then(
+      () => {
+        live.ackRow = JSON.stringify(row)
+      },
+      () => {},
+    )
   }
 
   /**
@@ -1255,8 +1263,14 @@ export class Sessions {
    * would make the next restart resend messages the loaded session already has.
    * When the removal fails as well, the row keeps its in-flight marker and the
    * session is refused in this process and after a restart alike.
+   *
+   * A row the acknowledgement already wrote exactly is not written again: the
+   * admission and the acceptance are the two facts a turn has, and repeating the second
+   * one durably would cost a write without recording anything (`live.ackRow`). The
+   * comparison is on what the row says, so anything that moved in the meantime — a
+   * background result enqueued, a pending id taken up — is written as it always was.
    */
-  private async persist(entry: Entry, seen: Seen, messages?: number): Promise<Error | undefined> {
+  private async persist(entry: Entry, seen: Seen, messages?: number, live?: Live): Promise<Error | undefined> {
     // Disposal awaits every queued turn, so this write always lands before this
     // generation is gone: a newer one cannot mark the same row in between.
     if (entry.vibeSessionId === undefined) return undefined
@@ -1264,8 +1278,10 @@ export class Sessions {
     entry.unverified = undefined
     if (messages !== undefined) entry.messages = messages
     const key = STORAGE_SESSION + entry.sessionID
+    const row = this.rowOf(entry, entry.vibeSessionId, seen, messages)
+    if (live !== undefined && JSON.stringify(row) === live.ackRow) return undefined
     try {
-      await this.options.store.set(key, this.rowOf(entry, entry.vibeSessionId, seen, messages))
+      await this.options.store.set(key, row)
       return undefined
     } catch (error) {
       try {
@@ -1451,7 +1467,10 @@ export class Sessions {
       // taken back above accepted nothing, whatever the teardown made `accepted` say.
       const taken = live.accepted === true && !spent
       if (taken) this.commitWakes(entry, live)
-      const stored = taken ? await this.persist(entry, seenOf(plan.keys), live.messages) : undefined
+      // What `mark` wrote and the acknowledgement recorded, reused instead of hashing the
+      // same lineage keys a second time. `taken` implies it: only the prompt's own answer or
+      // an update that follows the dispatch sets `accepted`, and both follow `live.seen`.
+      const stored = taken ? await this.persist(entry, live.seen ?? seenOf(plan.keys), live.messages, live) : undefined
       // A fenced turn is not over until its cancellation path has decided whether
       // the child is kept: otherwise the next turn on this session could start
       // while the retirement is in flight and reuse a child being terminated.

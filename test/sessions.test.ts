@@ -45,6 +45,15 @@ function count(h: Harness, kind: string): number {
   return h.entries("send").filter((entry) => entry.update === kind).length
 }
 
+/** Storage that counts its durable writes, so a turn's row writes are the test's to state. */
+class Writing extends MemoryStorage {
+  sets = 0
+  override async set(key: string, value: unknown): Promise<void> {
+    this.sets += 1
+    return super.set(key, value)
+  }
+}
+
 /** The session id the fake hands out first. */
 const FIRST = "sess-1"
 
@@ -885,10 +894,10 @@ describe("an unsafe mapping", () => {
     await driveTurn(h.sessions, { prompt: userPrompt("one") })
     expect(storage.values.get(STORAGE_SESSION + "session-1")).toMatchObject({ seen: { count: 1 } })
     // Turn two is delivered, but its count cannot be stored and the old row stays.
-    // Turn one used three writes (the marker, the acknowledgement and the delivered
-    // count), so turn two writes its marker, then fails to acknowledge and to record
-    // the delivered count, and the marker is what is left.
-    storage.failWritesAfter = 4
+    // Turn one used two writes (the marker, then the acknowledgement that records the
+    // delivered count), so turn two writes its marker, then fails to acknowledge and to
+    // record anything more, and the marker is what is left.
+    storage.failWritesAfter = 3
     storage.failRemoves = true
     const second = await h.settle({ prompt: conversation("one", "two") })
     expect(String((second.error as Error).message)).toContain("automatic resume is unsafe")
@@ -1004,10 +1013,10 @@ describe("crash-safe admission", () => {
     const storage = new MemoryStorage()
     const h = harness({ turns: [[{ text: "a" }], [{ text: "b" }]] }, { storage })
     await driveTurn(h.sessions, { prompt: userPrompt("one") })
-    // Turn one wrote three times (marker, acknowledgement, delivered count); turn two
-    // writes its marker and then fails both to acknowledge and to record the
-    // delivery, and the removal fails too.
-    storage.failWritesAfter = 4
+    // Turn one wrote twice (marker, then the acknowledgement that records the delivered
+    // count); turn two writes its marker and then fails both to acknowledge and to
+    // record anything more, and the removal fails too.
+    storage.failWritesAfter = 3
     storage.failRemoves = true
     const second = await h.settle({ prompt: conversation("one", "two") })
     expect(String((second.error as Error).message)).toContain("automatic resume is unsafe")
@@ -1057,6 +1066,54 @@ describe("A10 child exit", () => {
     expect(h.entries("recv").filter((entry) => entry.method === "session/load")).toHaveLength(1)
     expect(h.prompts()).toHaveLength(2)
     expect(h.prompts()[1]).toContain("two")
+    await h.dispose()
+  })
+})
+
+describe("one accepted turn's durable writes", () => {
+  // One accepted turn writes the row for its admission, and again the moment Vibe shows it
+  // took the prompt (ARCHITECTURE §3.1). Nothing is left to record at the settle once the
+  // acknowledgement already said exactly that, so the third write bought nothing.
+  test("an accepted turn writes the row on admission and on acceptance, and not again at its end", async () => {
+    const storage = new Writing()
+    const h = harness({ turns: [[{ text: "a" }]] }, { storage })
+    const prompt = userPrompt("one")
+    const result = await h.settle({ prompt })
+
+    expect(result.error).toBeUndefined()
+    expect(text(result.parts)).toBe("a")
+    // The marker before the prompt, then Vibe's acceptance: no write without a fact.
+    expect(storage.sets).toBe(2)
+    // And the row says exactly what it said when the settle wrote it too.
+    expect(storage.values.get(STORAGE_SESSION + "session-1")).toEqual({
+      vibeSessionId: FIRST,
+      seen: seenOf(prompt, 1),
+      messages: 1,
+    })
+    await h.dispose()
+  })
+
+  // The skip is on what the row says, never on the fact that an acknowledgement happened: a
+  // background result enqueued between the acknowledgement and the settle belongs in the row,
+  // and the next request publishes it from there (§3.9).
+  test("a background result enqueued before the turn ends is still written", async () => {
+    const storage = new Writing()
+    const h = harness({ turns: [[{ text: "a" }, { gate: "turn-may-end" }]] }, { storage, hostTools: [] })
+    await h.ready()
+    const turn = h.settle({ prompt: userPrompt("one") })
+    // The acknowledgement is the second write; the turn is then held before it ends.
+    await waitFor(() => (storage.sets >= 2 ? true : undefined))
+    h.sessions.inboxEvent("session.inbox.enqueued", {
+      sessionID: "session-1",
+      inboxID: "msg_w",
+      item: { type: "synthetic", payload: { metadata: { source: "subagent" } } },
+    })
+    h.open("turn-may-end")
+    const result = await turn
+
+    expect(result.error).toBeUndefined()
+    expect(storage.sets).toBe(3)
+    expect(storage.values.get(STORAGE_SESSION + "session-1")).toMatchObject({ pending: ["msg_w"] })
     await h.dispose()
   })
 })
