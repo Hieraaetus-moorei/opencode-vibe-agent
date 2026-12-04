@@ -47,7 +47,7 @@ import {
   type SessionStore,
 } from "./acp/sessions.ts"
 import type { BridgeOptions } from "./acp/bridge.ts"
-import { discover, strongest, type CatalogModel } from "./catalog.ts"
+import { discover, strongest, type CatalogModel, type Discovery } from "./catalog.ts"
 import { VibeLanguageModel } from "./model/language-model.ts"
 import { readLimits } from "./model/limits.ts"
 import { sanitize } from "./redact.ts"
@@ -388,15 +388,15 @@ export default Plugin.define({
               throw error
             }),
         )
-        if (discovered.models.length === 0) return
-        if (JSON.stringify([discovered.models, discovered.image]) === JSON.stringify([catalog, image])) return
-        catalog = [...discovered.models]
-        image = discovered.image
-        yield* ctx.storage.set(
-          STORAGE_CATALOG,
-          { models: discovered.models, image: discovered.image, fetched: Date.now(), v: CATALOG_VERSION } as never,
-        )
-        yield* ctx.provider.reload()
+        const next = catalogueRefresh({ discovered, catalog, image, now: Date.now() })
+        if (next === undefined) return
+        catalog = [...next.row.models]
+        image = next.row.image === true
+        // The row is written whether or not the catalogue moved: it is the cache's own
+        // lifetime being renewed, and a discovery that found no change is still the
+        // evidence that the next six hours need no Python cold start (§3.7).
+        yield* ctx.storage.set(STORAGE_CATALOG, next.row as never)
+        if (next.changed) yield* ctx.provider.reload()
       }).pipe(Effect.catchCause(() => Effect.void))
       // Only a missing or stale cache is refreshed; a fresh one is served as is. The spare
       // starts after that fiber finishes rather than beside it: discovery boots a runtime of
@@ -435,6 +435,45 @@ export function discoveryFailureLine(error: unknown, stopped: boolean): string |
  */
 export function warmAfterRefresh(refresh: Effect.Effect<void>, warm: () => void): Effect.Effect<void> {
   return refresh.pipe(Effect.andThen(Effect.sync(warm)))
+}
+
+/** What one refresh established, and the row the cache keeps it in. */
+export interface CatalogueRefresh {
+  /** Exactly what `STORAGE_CATALOG` is written with, so the cache and what is served cannot disagree. */
+  readonly row: CatalogCache
+  /** Whether the provider must be reloaded; renewing the row alone publishes nothing new. */
+  readonly changed: boolean
+}
+
+/**
+ * The decision a finished refresh makes (ARCHITECTURE §3.7): write the row, and republish
+ * only when the catalogue or what a prompt may carry moved.
+ *
+ * The row is written on every refresh that established a catalogue, including one that
+ * found no change. `fetched` is the cache's lifetime, and a refresh that leaves it where it
+ * was is a cache that expires after six hours and rediscovers the same runtime on every
+ * activation after that — a Python cold start in front of the spare warm (§3.1). A refresh
+ * that established no model writes nothing: the row would be served for six hours, and
+ * publishing it would leave the provider with no model at all.
+ */
+export function catalogueRefresh(input: {
+  readonly discovered: Discovery
+  readonly catalog: readonly CatalogModel[]
+  readonly image: boolean
+  readonly now: number
+}): CatalogueRefresh | undefined {
+  if (input.discovered.models.length === 0) return undefined
+  const changed =
+    JSON.stringify([input.discovered.models, input.discovered.image]) !== JSON.stringify([input.catalog, input.image])
+  return {
+    row: {
+      models: input.discovered.models,
+      image: input.discovered.image,
+      fetched: input.now,
+      v: CATALOG_VERSION,
+    },
+    changed,
+  }
 }
 
 /**

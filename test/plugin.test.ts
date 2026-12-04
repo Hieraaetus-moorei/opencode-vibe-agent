@@ -24,6 +24,7 @@ import {
   commandText,
 } from "../src/config.ts"
 import {
+  catalogueRefresh,
   discoveryFailureLine,
   modelInfo,
   modelRequest,
@@ -39,6 +40,7 @@ import {
   type CommandSubmitter,
   type ModelRequestEvent,
 } from "../src/plugin.ts"
+import type { CatalogModel } from "../src/catalog.ts"
 import { VibeLanguageModel, providerOptions } from "../src/model/language-model.ts"
 import { register } from "../src/runtime/router.ts"
 import { parts, text, userPrompt, harness, waitFor, type Harness } from "./lib/harness.ts"
@@ -376,6 +378,42 @@ describe("a failed discovery reports itself", () => {
 
   test("a value that is not an error is still reported", () => {
     expect(discoveryFailureLine("the child refused", false)).toContain("the child refused")
+  })
+})
+
+describe("a catalogue refresh", () => {
+  const models: CatalogModel[] = [{ id: "test-model", name: "Test Model", thinking: ["low", "high"] }]
+  const NOW = 1_700_000_000_000
+
+  test("an unchanged discovery renews the cache row and republishes nothing", () => {
+    // The row is what the next six hours are served from. A refresh that found the same
+    // catalogue still has to move `fetched`, or every activation past the TTL rediscovers
+    // the runtime it already knows (§3.7).
+    const next = catalogueRefresh({ discovered: { models, image: false }, catalog: models, image: false, now: NOW })
+    expect(next?.changed).toBe(false)
+    expect(next?.row.fetched).toBe(NOW)
+    expect(next?.row.models).toEqual(models)
+    expect(next?.row.image).toBe(false)
+  })
+
+  test("a different discovery is a change, and its row replaces the served one", () => {
+    const discovered = { models: [{ ...models[0]!, thinking: ["low", "high", "max"] }], image: true }
+    const next = catalogueRefresh({ discovered, catalog: models, image: false, now: NOW })
+    expect(next?.changed).toBe(true)
+    expect(next?.row.models).toEqual(discovered.models)
+    expect(next?.row.image).toBe(true)
+    expect(next?.row.fetched).toBe(NOW)
+  })
+
+  test("what a prompt may carry is part of what changed", () => {
+    const next = catalogueRefresh({ discovered: { models, image: true }, catalog: models, image: false, now: NOW })
+    expect(next?.changed).toBe(true)
+  })
+
+  test("a runtime that advertised no model writes nothing at all", () => {
+    // A refresh that established no catalogue is a failed one: a row of zero models would
+    // be served for six hours, and the provider it republishes would have no model.
+    expect(catalogueRefresh({ discovered: { models: [], image: false }, catalog: models, image: false, now: NOW })).toBeUndefined()
   })
 })
 
