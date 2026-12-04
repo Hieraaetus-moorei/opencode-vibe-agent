@@ -4,6 +4,31 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- A bridged tool call for a name this session did not advertise returns a tool error naming the tool. It used to be a
+  JSON-RPC error, which Vibe reports as `mcp_transport_failed` and whose text it drops.
+- A runtime that closes its ACP stream while the process lives is retired like an exited child: the next turn spawns a
+  new one and reopens the saved Vibe session with `session/load`, where every later turn in that session used to fail
+  with "could not be reopened".
+- A short credential whose shape names it — `sk-…`, `pk_…`, `api_key-…` — is redacted from a runtime's error message.
+  A runtime error's `data` bag is no longer copied into the error this provider shows; nothing reads it.
+- A `binary` or `args` plugin option that is not a path or a list of strings is reported through the placeholder model,
+  with a message naming the option. It used to be ignored, and `VIBE_ACP_PATH` or `PATH` decided which runtime ran.
+
+### Changed
+
+- A catalogue refresh that found nothing new still renews the cache row, so an activation past the six-hour mark no
+  longer runs full discovery — and the runtime cold start in front of it — when nothing changed.
+- A cached catalogue is tied to the runtime that discovered it: repointing `binary`, or upgrading the runtime behind the
+  same path, re-discovers models and effort levels instead of serving the previous install's for six hours.
+- Discovery's scratch-directory removal waits on a timer between attempts instead of blocking OpenCode's event loop for
+  up to three quarters of a second while a child lets go of the directory.
+- A prompt's seed is built when it is read, and each user block is rendered once, so a later turn no longer renders the
+  system, assistant and tool blocks it does not send.
+
 ## [0.3.1] — 2026-12-04
 
 ### Changed

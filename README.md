@@ -380,6 +380,22 @@ directory where they are inside it. A known action whose resource is missing is 
 answers allow, deny or its own interactive prompt; a denial is returned to Vibe as the reject option and a plain
 rejection cancels the step. The plugin never answers a session or permanent grant and never saves an approval.
 
+**A Vibe tool outside that table asks once per call.** It reaches OpenCode as the generic `vibe` action, with the
+tool's own name as the resource, so with no rule for it OpenCode asks every time the tool is invoked — a prompt per
+call for a tool Vibe uses in a loop. A rule whose resource is `*` covers them all, the form `tools/acceptance` uses to
+allow a tool in an unattended run:
+
+```json
+{ "permissions": [{ "action": "vibe", "resource": "*", "effect": "allow" }] }
+```
+
+That allows every Vibe tool this table does not map, without asking: the tools your Vibe configuration, your skills and
+your MCP servers add, and Vibe's own built-ins that have no native equivalent here. The mapped actions keep their own
+rules — `edit`, `shell`, `read`, `grep`, `webfetch`, `websearch` and `external_directory` — so a `vibe` rule does not
+allow a shell command or an edit. A narrower rule names the tool: `{ "action": "vibe", "resource": "<tool name>",
+"effect": "allow" }`, using the name the ask's resource carries. `permissions` is read at the top level of
+`opencode.json`, or on an agent for that agent alone.
+
 **OpenCode decides** whole-action rules and those resources. It does **not** reproduce its own native tool checks for
 Vibe (shell command parsing, path extraction, web redirect checks), and it never sees an operation Vibe performs without
 asking. That includes, at minimum:
@@ -548,6 +564,12 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
   `usage_update.used`; when that check fails, or a counter reset, the prompt stays unknown rather than being guessed.
   Accumulated input cannot travel beside occupancy through OpenCode's provider interface, which offers one `tokens`
   object for both. Upstream: [opencode#67166](https://github.com/anomalyco/opencode/issues/67166).
+- **Tokens per second** is OpenCode's own figure, computed per step as output plus reasoning tokens over that step's
+  streaming window — first token to end of stream (`packages/util/src/session-turn.ts`). With a direct API a step is one
+  model call, so the window is that call's generation and the tool time around it is outside. Through this provider a
+  step is one whole Vibe turn: several model calls and Vibe's own tool runs share one window, so the same model speed
+  reads as a lower figure here. The window is the same wall-clock measurement either way, so the duration is
+  comparable; the rate answers how much of a step's wall time produced text, and a turn spends part of it running tools.
 - **Output limit** is OpenCode's own default (32 000), carried so the field is not a zero. Vibe publishes no output cap:
   it is not a Vibe capability, and requests should not be sized to it.
 - **Two compactions exist, and this provider only supplies one of them.** Vibe compacts its own session, always on, when
