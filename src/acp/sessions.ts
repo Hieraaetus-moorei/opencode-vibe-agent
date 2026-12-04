@@ -14,7 +14,7 @@
 
 import { createHash, randomBytes } from "node:crypto"
 import { statSync } from "node:fs"
-import { isAbsolute } from "node:path"
+import { isAbsolute, resolve } from "node:path"
 import type { LanguageModelV3Prompt, LanguageModelV3Usage } from "@ai-sdk/provider"
 import { Effect, Fiber } from "effect"
 import {
@@ -1690,7 +1690,7 @@ export class Sessions {
    */
   private async adopt(entry: Entry, live: Live): Promise<AcpClient | undefined> {
     const spare = this.spare
-    if (spare === undefined || spare.cwd !== entry.cwd) return undefined
+    if (spare === undefined || !sameDirectory(spare.cwd, entry.cwd)) return undefined
     // It is this entry's child from here: a fence during the handshake retires it with
     // `entry.child`, exactly as it retires a freshly spawned one.
     this.spare = undefined
@@ -3086,6 +3086,20 @@ function isDirectory(path: string): boolean {
   } catch {
     return false
   }
+}
+
+/**
+ * Whether two directory strings name the same place (ARCHITECTURE §3.1). The host reports a
+ * session's directory as its own string, so a spare is matched by what that string means and
+ * not by how it is spelled: a trailing separator, a `.` or a `..` segment, and — on Windows,
+ * where the file system ignores it — another case all name one directory. A relative string
+ * names no place this side can compare, so it is taken exactly as it stands.
+ */
+function sameDirectory(left: string, right: string): boolean {
+  if (!isAbsolute(left) || !isAbsolute(right)) return left === right
+  const mine = resolve(left)
+  const theirs = resolve(right)
+  return process.platform === "win32" ? mine.toLowerCase() === theirs.toLowerCase() : mine === theirs
 }
 
 /**

@@ -9,7 +9,7 @@ import { describe, expect, test } from "bun:test"
 import { createHash } from "node:crypto"
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { join, sep } from "node:path"
 import { AGENT_HEADER, KIND_HEADER, ROUTE_HEADER, SESSION_HEADER, STORAGE_SESSION } from "../src/config.ts"
 import { NOTICE, followUp, transcript } from "../src/model/prompt.ts"
 import { finishReason, type FinishReason } from "../src/model/convert.ts"
@@ -1081,6 +1081,36 @@ describe("the pre-started spare", () => {
     )
     // One spare starts behind it, so the next session's first turn is warm too.
     expect(await waitFor(() => (h.entries("start").length === 2 ? true : undefined))).toBe(true)
+    await h.dispose()
+  })
+
+  // The spare is warmed for the location's directory and adopted by the session that reports
+  // that same place (§3.1). The host reports its own string, so what decides is what the
+  // string means, not how it is spelled.
+  test("a directory spelled with a trailing separator adopts the spare", async () => {
+    const h = harness({ turns: [[{ text: "warm" }]] }, { directory: async () => h.cwd + sep })
+    h.sessions.warm(h.cwd)
+    await waitFor(() => h.entries("start")[0])
+    const result = await driveTurn(h.sessions, { prompt: userPrompt("go") })
+
+    expect(text(result)).toBe("warm")
+    expect(h.events.filter((event) => event.event === "child.adopted")).toHaveLength(1)
+    expect(h.events.filter((event) => event.event === "child.started")).toHaveLength(0)
+    await h.dispose()
+  })
+
+  // Windows paths are case-insensitive, so a session reported in another case is the
+  // directory the spare was warmed for — and on POSIX, where the two are different
+  // directories, the exact comparison is what keeps them apart.
+  test.skipIf(!WINDOWS)("a directory reported in another case adopts the spare", async () => {
+    const h = harness({ turns: [[{ text: "warm" }]] }, { directory: async () => h.cwd.toUpperCase() })
+    h.sessions.warm(h.cwd)
+    await waitFor(() => h.entries("start")[0])
+    const result = await driveTurn(h.sessions, { prompt: userPrompt("go") })
+
+    expect(text(result)).toBe("warm")
+    expect(h.events.filter((event) => event.event === "child.adopted")).toHaveLength(1)
+    expect(h.events.filter((event) => event.event === "child.started")).toHaveLength(0)
     await h.dispose()
   })
 
