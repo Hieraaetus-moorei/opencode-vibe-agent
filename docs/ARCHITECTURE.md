@@ -55,7 +55,10 @@ or an `args` option that is not a list of strings, is a resolution failure of th
 option: falling through to `VIBE_ACP_PATH` or `PATH` there would run an install the operator did not point at, with
 nothing in the log to say so. Neither
   message downloads anything. An unparsed version is logged and accepted: §2.4 fails closed for credentials and
-  containment, not for a fact the runtime reports about itself.
+  containment, not for a fact the runtime reports about itself. A connection that closes under a live child — a runtime
+  that closes or is denied its stdout — retires that child the way an exit does: the entry drops it, and the next turn
+  spawns one and reopens the saved session with `session/load`, because an ACP connection never reopens and every
+  request written into the old one fails.
 - One spare `vibe-acp` is started ahead of the sessions it serves, unless the `prestart` option is `false`: at
   activation, once the runtime resolves and any catalogue refresh has finished, one child is started for the location's
   directory and driven through `initialize`. A session adopts it instead of spawning when the cwd matches, and a new

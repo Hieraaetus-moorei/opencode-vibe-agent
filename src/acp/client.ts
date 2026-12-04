@@ -219,6 +219,18 @@ export class AcpClient {
       client.exitHandler?.()
       client.connection.close(new Error("vibe-acp exited"))
     })
+    // A runtime can close the ACP stream and stay alive — a denied or closed stdout leaves
+    // exactly that — and this connection never reopens: every later request is rejected on
+    // a stream that is gone, so a reused child fails every turn from there on. The owner
+    // hears about the close the way it hears about an exit, retires this child, and the next
+    // turn spawns one and reopens the session with `session/load` (§3.1).
+    //
+    // Both signals can fire for one end: the exit handler closes the connection, which
+    // resolves `closed`. The handler is guarded by client identity in the owner, so the
+    // second call is a no-op, and a discovery client registers none at all.
+    void client.connection.closed.then(() => {
+      client.exitHandler?.()
+    })
     return client
   }
 
