@@ -512,6 +512,62 @@ describe("delivery accounting", () => {
     await h.dispose()
   })
 
+  // §3.1: a refusal is Vibe's word that no turn started, so acceptance read off the abandoned
+  // turn's teardown — which lands inside a refused attempt, before the refusal is answered — is
+  // never this prompt's. A steer that arrives while the wait runs therefore has nothing it may
+  // cancel: it is recorded, and the first update of the attempt Vibe does admit fires it.
+  test("a steer during the wait cancels the turn the resend runs, never one nothing runs", async () => {
+    const h = harness(
+      {
+        // The teardown lands while the very first attempt is in flight: the arrival the plugin
+        // cannot tell from an acceptance of its own, having issued the prompt and heard nothing.
+        // It is a settled tool call, which accepts on its own and streams nothing, so the case
+        // is about what the plugin reads rather than about what it shows.
+        staleTurn: {
+          refusals: 2,
+          teardown: [{ update: { id: "stale-1", status: "completed" } }],
+          teardownAt: 1,
+        },
+        // The resend's first update waits for the test, so the steer is sent while that attempt
+        // is admitted and has streamed nothing: the window the record has to cover, with no
+        // race against the fixture's own start-up.
+        turns: [[{ text: "a" }, { exit: 1 }], [{ gate: "resend-may-stream" }, { text: "b" }]],
+      },
+      { cancelSettleMs: 1_000 },
+    )
+    const first = await h.settle({ prompt: userPrompt("one") })
+    expect(first.error).toBeDefined()
+    await waitFor(() => (h.events.some((event) => event.event === "child.exited") ? true : undefined))
+
+    const steered = () => h.events.filter((event) => event.event === "turn.steered").length
+    const second = h.settle({ prompt: conversation("one", "two") })
+    // The first resend is being issued: one attempt is on the wire, and it is held before its
+    // first update.
+    await waitFor(() => (h.events.some((event) => event.event === "turn.orphan_retry") ? true : undefined))
+    h.sessions.inboxEvent("session.inbox.enqueued", {
+      sessionID: "session-1",
+      inboxID: "in_1",
+      item: { type: "user", delivery: "steer", payload: {} },
+    })
+
+    // Nothing Vibe is running can be ended here, so the steer is recorded: no cancel beside the
+    // one the recovery issued, and no turn left closing while it runs.
+    expect(steered()).toBe(0)
+    expect(h.entries("cancel")).toHaveLength(1)
+
+    // The attempt Vibe admits streams its own update first, and that — not the teardown — is
+    // what makes the recorded steer fire.
+    h.open("resend-may-stream")
+    await waitFor(() => (steered() === 1 ? true : undefined), 3_000)
+    const result = await second
+    expect(result.error).toBeUndefined()
+    expect(steered()).toBe(1)
+    expect(h.entries("cancel")).toHaveLength(2)
+    expect(text(result.parts)).toBe("b")
+    expect(finish(result.parts)?.finishReason.unified).toBe("stop")
+    await h.dispose()
+  })
+
   test("a fence during the wait leaves the row the turn before it wrote", async () => {
     const { h, storage } = await afterCrash({ refusals: "always", teardown: TEARDOWN })
     const before = storage.values.get(STORAGE_SESSION + "session-1")

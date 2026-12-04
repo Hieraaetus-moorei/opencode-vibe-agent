@@ -1539,6 +1539,11 @@ export class Sessions {
       // other refusal is what the user has to read.
       if (live.fenced.value || !turnStillRunning(error)) throw error
       this.note("turn.orphaned", { sessionID: entry.sessionID })
+      // A refusal is Vibe's word that no turn started, so no acceptance this turn has read is
+      // its own: the teardown of the abandoned turn lands inside a refused attempt, before the
+      // refusal answers, and §3.1 drops it only from the refusal onward. Retracting it here is
+      // what keeps a steer arriving during the wait from cancelling a turn nothing runs.
+      live.accepted = false
       // From here until an attempt is admitted, this session's updates belong to the turn
       // the cancel is ending, not to this one: the runtime forwards a turn no prompt waits
       // on as ordinary updates of the same session (`vibe/acp/agent.py:857-861`), and none
@@ -1569,6 +1574,10 @@ export class Sessions {
           return await client.prompt(sessionId, prompt)
         } catch (retry) {
           if (live.fenced.value || !turnStillRunning(retry)) throw retry
+          // This attempt was refused too, so whatever it was read as accepting belongs to the
+          // turn being torn down: the same retraction as the first refusal, for the one window
+          // §3.1 leaves — the instant of a refused attempt, between its recovery and this.
+          live.accepted = false
           live.recovering = true
           refusal = retry
         }
