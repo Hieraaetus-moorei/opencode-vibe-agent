@@ -683,24 +683,30 @@ describe("the bridge attach", () => {
     await h.dispose()
   })
 
-  test("a tools/call for a name the session does not advertise is a protocol error, not a park", async () => {
+  test("a tools/call for a name the session does not advertise is refused with an isError result", async () => {
     const h = harness(
       { turns: [[{ text: "a" }], [{ mcpCall: { tool: "nope", input: {} } }, { text: "done" }]] },
       { hostTools: [] },
     )
     await h.ready()
-    // A call that precedes the served list is parked and refused as a result; only a call
-    // after `tools/list` can be a protocol error, so the list is awaited first.
+    // The served list is what makes the call a refusal rather than a park: only a call after
+    // `tools/list` can name something this session does not advertise.
     await h.drive({ prompt: userPrompt("one"), tools: PASSED })
     await waitFor(() => (h.entries("mcp-tools").length > 0 ? true : undefined))
     await h.drive({ prompt: conversation("one", "two"), tools: PASSED })
-    const error = await waitFor(() => h.entries("mcp-error")[0]?.error as string | undefined)
-    expect(error).toContain("unknown tool: nope")
-    // It never carried a call, so no result and no park exist for it.
-    expect(h.entries("mcp-result")).toHaveLength(0)
+    // ARCHITECTURE §4.6: "A call for a tool the session does not advertise is refused with an
+    // `isError` result and a diagnostic, so a stale `tools/list` fails closed." A JSON-RPC
+    // error becomes `mcp_transport_failed` in Vibe with the text dropped, so the model would
+    // be told nothing it can act on.
+    const result = await waitFor(() => (h.entries("mcp-result").length > 0 ? mcpResult(h) : undefined))
+    expect(result.isError).toBe(true)
+    expect(result.content[0]?.text).toContain("nope")
+    expect(result.content[0]?.text).toContain("not advertised")
+    // Nothing carried the call: no native tool ran, and no park can be answered later.
+    expect(h.entries("mcp-error")).toHaveLength(0)
     expect(h.sessions.parkCount).toBe(0)
     await h.dispose()
-  })
+  }, 30_000)
 
   test("a host descriptor that cannot be an MCP tool is skipped, and the rest are kept", async () => {
     const tools = [
