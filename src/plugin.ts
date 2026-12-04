@@ -58,6 +58,7 @@ import {
   resolveRuntime,
   type Runtime,
   type RuntimeFailure,
+  type RuntimeResolution,
 } from "./runtime/locate.ts"
 import { register, retire } from "./runtime/router.ts"
 
@@ -94,9 +95,16 @@ export default Plugin.define({
   effect: (ctx) =>
     Effect.gen(function* () {
       const options = ctx.options as Record<string, unknown>
+      // An option that cannot name a runtime is reported before anything is looked up: a
+      // fallback to `VIBE_ACP_PATH` or `PATH` would run an install the operator did not
+      // point at, and look like a working setup (§3.1, README "Options").
+      const refused = optionFailure(options)
       // The `--version` probe runs inside Effect.promise: awaited, never blocking the
       // host's event loop while the runtime answers.
-      const resolved = yield* Effect.promise(() => resolveRuntime({ binary: stringOption(options.binary) }))
+      const resolved: RuntimeResolution =
+        refused === undefined
+          ? yield* Effect.promise(() => resolveRuntime({ binary: stringOption(options.binary) }))
+          : refused
       // One line per activation, before anything else can fail: which runtime this
       // process runs on, or why there is none. A support report starts with this line.
       console.error(
@@ -705,6 +713,54 @@ async function readCache(ctx: Plugin.Context, runtime: Runtime): Promise<Catalog
   // `catalogueFromCache` checks every field it reads before any of it is served.
   const row = (await Effect.runPromise(ctx.storage.get(STORAGE_CATALOG))) as CatalogCache | undefined
   return catalogueFromCache(row, runtime)
+}
+
+/**
+ * The two options a runtime resolution reads, as the host hands them over. Nothing about
+ * them is assumed: each is checked where it is used.
+ */
+export interface RuntimeOptions {
+  readonly binary?: unknown
+  readonly args?: unknown
+}
+
+/**
+ * A plugin option that cannot name a runtime, as the resolution failure it is
+ * (ARCHITECTURE §3.1, README "Options").
+ *
+ * `binary` is documented as the absolute path of the executable and `args` as a list of
+ * extra arguments. A value of another type used to fall through to `VIBE_ACP_PATH` and
+ * `PATH`, so the operator's own configuration was ignored and some other install ran, with
+ * no sign of it in the log. The report uses the existing soft failure (§2.4, D8): one
+ * placeholder model naming the fix, activation still succeeding, no child started.
+ *
+ * A value that is absent — or null, which a JSON configuration often uses for "no value" —
+ * is not a mistake, and a path that is simply not usable is `locate`'s own failure, which
+ * already names the install command.
+ */
+export function optionFailure(options: RuntimeOptions): RuntimeFailure | undefined {
+  const binary = options.binary
+  if (binary !== undefined && binary !== null && stringOption(binary) === undefined) {
+    return {
+      reason: "missing",
+      error:
+        "vibe-agent: the plugin option `binary` is not a path, so no runtime is used. Set it to the absolute path " +
+        "of the `vibe-acp` executable, or leave it unset so `VIBE_ACP_PATH` and `PATH` are searched, then restart " +
+        "OpenCode. This plugin never downloads a runtime.",
+    }
+  }
+  const args = options.args
+  // What `argsOption` keeps is compared with what the option holds: a list that loses an
+  // entry is a list this build cannot honour in full, so it is reported rather than narrowed.
+  if (args !== undefined && args !== null && !(Array.isArray(args) && (argsOption(args)?.length ?? 0) === args.length)) {
+    return {
+      reason: "missing",
+      error:
+        "vibe-agent: the plugin option `args` is not an array of strings, so no runtime is used. Set it to the extra " +
+        "arguments `vibe-acp` should start with, or leave it unset, then restart OpenCode.",
+    }
+  }
+  return undefined
 }
 
 function stringOption(value: unknown): string | undefined {

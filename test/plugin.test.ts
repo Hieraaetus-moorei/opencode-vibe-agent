@@ -29,6 +29,7 @@ import {
   discoveryFailureLine,
   modelInfo,
   modelRequest,
+  optionFailure,
   placeholders,
   registerCommands,
   sessionDirectory,
@@ -380,6 +381,51 @@ describe("a failed discovery reports itself", () => {
 
   test("a value that is not an error is still reported", () => {
     expect(discoveryFailureLine("the child refused", false)).toContain("the child refused")
+  })
+})
+
+describe("a plugin option that cannot be a runtime", () => {
+  test("a `binary` that is not a string is reported, not skipped", () => {
+    // Falling through to VIBE_ACP_PATH and PATH here runs a runtime the user did not point
+    // at, and the activation looks like a working setup (README "Options").
+    const failure = optionFailure({ binary: 42 })
+    expect(failure?.reason).toBe("missing")
+    expect(failure?.error).toContain("`binary`")
+    expect(failure?.error).toContain("absolute path")
+  })
+
+  test("an `args` that is not a list of strings is reported the same way", () => {
+    for (const args of ["--verbose", ["ok", 7], { 0: "--verbose" }]) {
+      const failure = optionFailure({ args })
+      expect(failure?.reason).toBe("missing")
+      expect(failure?.error).toContain("`args`")
+    }
+  })
+
+  test("what is absent or well-typed decides nothing", () => {
+    for (const options of [
+      {},
+      { binary: undefined, args: undefined },
+      { binary: null, args: null },
+      { args: [] },
+      { binary: "C:/tools/vibe-acp.exe", args: ["--verbose"] },
+    ]) {
+      expect(optionFailure(options)).toBeUndefined()
+    }
+  })
+
+  test("an empty `binary` cannot name a runtime either", () => {
+    // The value is present and cannot be a path. Reported through the same failure, because
+    // falling through to PATH here runs an install the operator did not point at.
+    expect(optionFailure({ binary: "" })?.error).toContain("`binary`")
+  })
+
+  test("the failure registers the placeholder model, so activation still succeeds", () => {
+    // The existing soft-failure path (§2.4, D8): one placeholder model, whose answer is the
+    // command that fixes it and no child. A broken option is not a failed activation.
+    const failure = optionFailure({ binary: 42 })
+    if (failure === undefined) throw new Error("a wrong-typed binary must be a failure")
+    expect(placeholders(failure)[0]?.id).toBe(VIBE_NOT_INSTALLED)
   })
 })
 

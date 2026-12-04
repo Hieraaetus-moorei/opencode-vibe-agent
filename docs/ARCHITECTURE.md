@@ -50,7 +50,10 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   mistral-vibe` — and neither throws. Activation still succeeds: the provider publishes exactly one
   placeholder model (`vibe-agent/vibe-not-installed` or `vibe-agent/vibe-outdated`), discovery and the catalogue cache
   are skipped, and a request to that model streams that message as ordinary assistant text and finishes with `stop`, so
-  the fix reads the same in the TUI and the GUI. A TUI entrypoint (§3.10) is meant to toast the same sentence at startup; in OpenCode 2.4.3 it does not. Neither
+  the fix reads the same in the TUI and the GUI. A TUI entrypoint (§3.10) is meant to toast the same sentence at startup; in OpenCode 2.4.3 it does not. A `binary` option that is no path,
+or an `args` option that is not a list of strings, is a resolution failure of the same kind, and its message names the
+option: falling through to `VIBE_ACP_PATH` or `PATH` there would run an install the operator did not point at, with
+nothing in the log to say so. Neither
   message downloads anything. An unparsed version is logged and accepted: §2.4 fails closed for credentials and
   containment, not for a fact the runtime reports about itself.
 - One spare `vibe-acp` is started ahead of the sessions it serves, unless the `prestart` option is `false`: at
