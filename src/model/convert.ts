@@ -301,10 +301,13 @@ export function carryCounters(fresh: Counts | undefined, previous: Counts | unde
   return carried as Counts
 }
 
-/** One counter's delta, or `undefined` when either side is unknown. */
+/**
+ * One counter's delta, or `undefined` when either side is unknown. A missing baseline is
+ * unknown, never zero: the whole session's count is not this turn's, and reporting it as one
+ * charges a single message for a history nothing measured (§3.6).
+ */
 function delta(cumulative: number | undefined, baseline: number | undefined): number | undefined {
-  if (cumulative === undefined) return undefined
-  if (baseline === undefined) return cumulative
+  if (cumulative === undefined || baseline === undefined) return undefined
   // A counter below its baseline is a reset, so the whole count is this turn's.
   return cumulative >= baseline ? cumulative - baseline : cumulative
 }

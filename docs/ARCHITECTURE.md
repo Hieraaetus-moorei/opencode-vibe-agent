@@ -236,10 +236,12 @@ turn's `at_start` before answering (`vibe/acp/agent.py:1043,1906-1914`). A turn'
 snapshots, and the reply speaks only for the output of a turn that reported none. A turn reports two different kinds of
 number, because OpenCode reads two different things from one message.
 
-`outputTokens` is the turn's accumulated output: the difference from a baseline initialised at `session/new` or
-`session/load`, tolerant of absent counters, errors and resets. A fresh Vibe session's baseline is a known zero, while a
-prompt with no usage measurement stays unknown, never guessed. Output does not repeat from call to call, so this is also
-its consumption.
+`outputTokens` is the turn's accumulated output: the difference from a baseline, tolerant of absent counters, errors
+and resets. The baseline is a known zero at `session/new` and whatever counters a `session/load` reports; a reopened
+session that reports none leaves that turn's numbers unknown instead of charging the whole session to one message.
+Output does not repeat from call to call, so this is also its consumption. A turn that reported no snapshot is counted
+from what its reply reported — Vibe measures that reply from the same cumulative counters — and that number is added to
+the baseline, so the snapshot arriving next finds it accounted for rather than charging it again.
 
 `inputTokens` is context occupancy, not consumption. OpenCode shows occupancy from one assistant message's token sum and
 compacts on that same anchor (`packages/tui/src/util/session.ts:46-60`,

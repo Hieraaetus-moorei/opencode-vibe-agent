@@ -422,6 +422,12 @@ interface Script {
     readonly usageAfterReply?: boolean
     /** The load's own trust status, when it differs from `trust`. */
     readonly trust?: string
+    /**
+     * Report no cumulative counters on this load at all, as a runtime that measured nothing
+     * does. A client then has no baseline: what it may report about the turn it starts is
+     * unknown rather than the session's whole history (ARCHITECTURE §3.6).
+     */
+    readonly omitCounters?: boolean
   }
   /** Answer a mode write with an error, as a runtime that refuses it does. */
   readonly rejectMode?: boolean
@@ -1070,7 +1076,7 @@ async function handle(line: string): Promise<void> {
       // The cumulative counters and the history replay both arrive *during* the
       // load, which is what the client has to suppress. `usageAfterReply` moves the
       // counters past the reply, which is the other legal order.
-      if (script.load?.usageAfterReply !== true) usage()
+      if (script.load?.usageAfterReply !== true && script.load?.omitCounters !== true) usage()
       // What this session holds: the steps the script names, or the journal this fixture
       // wrote as it accepted prompts. A command prompt is not in that journal, exactly as
       // the runtime's own history does not hold it.
@@ -1095,7 +1101,7 @@ async function handle(line: string): Promise<void> {
         }
       }
       send({ id, result: { configOptions: configOptions(), ...trustMeta(script.load?.trust ?? script.trust) } })
-      if (script.load?.usageAfterReply === true) usage()
+      if (script.load?.usageAfterReply === true && script.load?.omitCounters !== true) usage()
       return
     }
     case "session/set_config_option": {

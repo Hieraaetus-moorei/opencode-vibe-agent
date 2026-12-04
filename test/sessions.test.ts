@@ -1881,6 +1881,61 @@ describe("A9 streaming and usage", () => {
 // A turn Vibe ends deliberately — cancelled, refused, or out of turn budget — is a
 // normal stop for the host: `other` reads there as an unknown finish reason and is
 // reported as a provider failure (ARCHITECTURE §6).
+  // §3.6: a turn that reports no snapshot is counted from its reply, which Vibe takes from the
+  // same cumulative counters — so the snapshot that arrives next must not charge those tokens
+  // again. Turn one ends before any `usage_update` reaches the client, which is legal: Vibe
+  // sends them fire-and-forget (`vibe/acp/agent.py:1947`).
+  test("output a turn reported from its reply is not counted again by the next snapshot", async () => {
+    const h = harness({
+      usages: [
+        { inputTokens: 100, outputTokens: 5 },
+        { inputTokens: 60, outputTokens: 5 },
+      ],
+      turns: [
+        [{ text: "a" }],
+        [{ usage: { promptTokens: 160, completionTokens: 5, used: 105 } }, { text: "b" }],
+      ],
+    })
+    const first = await driveTurn(h.sessions, { prompt: userPrompt("one") })
+    const second = await driveTurn(h.sessions, { prompt: conversation("one", "two") })
+    const reported = [finish(first)!.usage.outputTokens.total, finish(second)!.usage.outputTokens.total]
+    // Vibe's cumulative output for the session after both turns is five: what the reply said
+    // once is the whole of it, and the snapshot found nothing left to charge.
+    expect(reported).toEqual([5, 0])
+    // The count it did grow by brackets no call — `used` measures one, and this delta is the
+    // session's — so the prompt stays unknown rather than being guessed.
+    expect(finish(second)!.usage.inputTokens.total).toBeUndefined()
+    await h.dispose()
+  })
+
+  // §3.6: the baseline is a measurement. A session reopened with no counters has none, so its
+  // first turn's numbers are unknown — never the whole session charged to one message.
+  test("a reopened session that reports no counters leaves the turn's usage unknown", async () => {
+    const storage = new MemoryStorage()
+    const first = harness({ turns: [[{ text: "a" }]] }, { storage })
+    await driveTurn(first.sessions, { prompt: userPrompt("one") })
+    await first.dispose()
+
+    // The same storage, a new plugin instance: the saved session is reopened and reports
+    // neither a `usage_update` during the load nor one this turn.
+    const second = harness(
+      {
+        load: { omitCounters: true },
+        usages: [null],
+        turns: [[{ usage: { promptTokens: 900, completionTokens: 100, used: 1000 } }, { text: "b" }]],
+      },
+      { storage },
+    )
+    const result = await driveTurn(second.sessions, { prompt: conversation("one", "two") })
+    expect(text(result)).toBe("b")
+    // 900 prompt tokens are the session's history. Without a baseline nothing says how much
+    // of it was already counted, so both sides stay unknown.
+    expect(finish(result)!.usage.inputTokens.total).toBeUndefined()
+    expect(finish(result)!.usage.outputTokens.total).toBeUndefined()
+    expect(finish(result)!.usage.inputTokens.cacheRead).toBeUndefined()
+    await second.dispose()
+  })
+
 describe("stop reasons", () => {
   const rows: ReadonlyArray<[string | undefined, FinishReason]> = [
     ["end_turn", "stop"],

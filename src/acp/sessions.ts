@@ -1490,15 +1490,23 @@ export class Sessions {
       // The reply holds that turn's own delta, never the session's counters
       // (`vibe/acp/agent.py:1906-1914`), so it can only speak for the output of a turn
       // that reported no snapshot at all.
-      const usage =
-        lastCallUsage(cumulative, live.before, live.context, baseline) ??
-        outputUsage(countsFromResponse(response?.usage)) ??
-        EMPTY_USAGE
+      const snapshot = lastCallUsage(cumulative, live.before, live.context, baseline)
+      const usage = snapshot ?? outputUsage(countsFromResponse(response?.usage)) ?? EMPTY_USAGE
+      // What the reply counted is measured from the same cumulative counters as a snapshot,
+      // so it is accounted for in the baseline: the snapshot that arrives next then finds
+      // those tokens already reported instead of charging them a second time (§3.6). A turn
+      // that reported no snapshot has no other baseline to move, which is why only that path
+      // advances one.
+      const fromReply = snapshot === undefined ? usage.outputTokens.total : undefined
+      const advanced =
+        fromReply === undefined || baseline === undefined
+          ? baseline
+          : { ...baseline, output: (baseline.output ?? 0) + fromReply }
       // A snapshot that omits a counter leaves that counter's baseline where it
       // was, so the omission never becomes a spike in a later turn. Only a child that is
       // still there keeps this turn's counters: a retirement reset the baseline on
       // purpose, and writing a dead child's counters back would override that reset.
-      if (child !== undefined && entry.child === child) entry.baseline = carryCounters(cumulative, baseline)
+      if (child !== undefined && entry.child === child) entry.baseline = carryCounters(cumulative, advanced)
       // The finish is emitted from the state the turn ended in: a fence that raced
       // the closing path still reports a normal stop, never `other`, which OpenCode
       // reads as an unknown finish reason and reports as a provider failure.
