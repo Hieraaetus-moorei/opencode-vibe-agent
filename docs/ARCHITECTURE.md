@@ -293,7 +293,11 @@ removal attempt each, best effort, never a reason to withhold a catalogue, and r
 parent that is a link, a file or another user's is neither swept nor entered, and discovery falls back to the plain
 `vibe-agent-discovery-*` directory 0.1.1 created, so an unusable parent never costs a provider. A host that exited
 mid-refresh therefore costs one empty directory, and only until the next refresh. Removing that directory retries,
-because Bun's `fs.rmSync` ignores `maxRetries` and `retryDelay` (`src/temp.ts`).
+because Bun's `fs.rmSync` ignores `maxRetries` and `retryDelay` (`src/temp.ts`), and the wait between attempts is a
+timer: a blocking sleep there froze the host's event loop for as long as a child took to let go, which is exactly the
+window this removal exists for. The timers are unref'd, so a retry never holds the process open, and the backoff is
+bounded at 750 ms across five attempts. Discovery awaits the removal before it reports, so a catalogue is never handed
+out beside a teardown still in flight.
 
 ### 3.8 Plugin reload and generation routing
 OpenCode caches one language model per location and serves it again after this plugin's hooks are replaced, so a model

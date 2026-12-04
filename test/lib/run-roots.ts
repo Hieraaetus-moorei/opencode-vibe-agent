@@ -12,9 +12,8 @@
 // bound and that earlier failure.
 
 import { randomBytes } from "node:crypto"
-import { lstatSync, readdirSync } from "node:fs"
+import { lstatSync, readdirSync, rmSync } from "node:fs"
 import { join } from "node:path"
-import { rmWithRetry } from "../../src/temp.ts"
 
 /** The one parent a run's root lives under. */
 export const RUN_ROOT_PARENT = "ova-tests"
@@ -76,7 +75,7 @@ export interface Swept {
  * only be judged by age, and is kept while it is recent for the same reason. Only a plain
  * directory is considered: a link planted in the parent is skipped, not removed.
  */
-export function sweepRunRoots(parent: string, discard: (path: string) => void = rmWithRetry): Swept {
+export function sweepRunRoots(parent: string, discard: (path: string) => void = oneAttempt): Swept {
   let names: string[]
   try {
     names = readdirSync(parent)
@@ -107,4 +106,9 @@ export function sweepRunRoots(parent: string, discard: (path: string) => void = 
     }
   }
   return note === undefined ? { removed } : { removed, note }
+}
+
+/** The preload's own removal: one attempt, because a start must not wait on a lock. */
+function oneAttempt(path: string): void {
+  rmSync(path, { recursive: true, force: true })
 }
