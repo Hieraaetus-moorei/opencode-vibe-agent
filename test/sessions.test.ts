@@ -949,10 +949,9 @@ describe("an unsafe mapping", () => {
     const h = harness({ turns: [[{ text: "a" }], [{ text: "b" }], [{ text: "c" }]] }, { storage })
     await driveTurn(h.sessions, { prompt: userPrompt("one") })
     expect(storage.values.get(STORAGE_SESSION + "session-1")).toMatchObject({ seen: { count: 1 } })
-    // Turn two is delivered, but its count cannot be stored and the old row stays.
-    // Turn one used two writes (the marker, then the acknowledgement that records the
-    // delivered count), so turn two writes its marker, then fails to acknowledge and to
-    // record anything more, and the marker is what is left.
+    // Turn two is delivered, and none of it can be stored: turn one spent the allowance in
+    // two writes, so this turn's marker is the last one that lands and the old row is what
+    // survives — carrying that marker, because the attempt never reported back.
     storage.failWritesAfter = 3
     storage.failRemoves = true
     const second = await h.settle({ prompt: conversation("one", "two") })
@@ -1069,19 +1068,18 @@ describe("crash-safe admission", () => {
     const storage = new MemoryStorage()
     const h = harness({ turns: [[{ text: "a" }], [{ text: "b" }]] }, { storage })
     await driveTurn(h.sessions, { prompt: userPrompt("one") })
-    // Turn one wrote twice (marker, then the acknowledgement that records the delivered
-    // count); turn two writes its marker and then fails both to acknowledge and to
-    // record anything more, and the removal fails too.
+    // The write that should replace this turn's marker is refused, and the invalidation
+    // that follows it fails as well. The marker therefore outlives the turn and the host.
     storage.failWritesAfter = 3
     storage.failRemoves = true
     const second = await h.settle({ prompt: conversation("one", "two") })
-    expect(String((second.error as Error).message)).toContain("automatic resume is unsafe")
-    const row = storage.values.get(STORAGE_SESSION + "session-1") as {
-      seen: { count: number }
-      inflight?: { count: number }
-    }
-    expect(row.seen.count).toBe(1)
-    expect(row.inflight?.count).toBe(2)
+    const message = String((second.error as Error).message)
+    expect(message).toContain("automatic resume is unsafe")
+    // The row keeps the count it already had, with the marker this attempt wrote on top.
+    expect(storage.values.get(STORAGE_SESSION + "session-1")).toMatchObject({
+      seen: { count: 1 },
+      inflight: { count: 2 },
+    })
     await h.dispose()
 
     const revived = harness({ turns: [[{ text: "wrong" }]] }, { storage })
@@ -1175,6 +1173,47 @@ describe("one accepted turn's durable writes", () => {
 })
 
 describe("the pre-started spare", () => {
+  /** What the instance says about the children a case arranged, as its trace counts them. */
+  function spareTrace(h: Harness) {
+    const count = (event: string) => h.events.filter((entry) => entry.event === event).length
+    return {
+      adopted: count("child.adopted"),
+      started: count("child.started"),
+      warmed: count("child.warmed"),
+      retired: count("child.spare-retired"),
+    }
+  }
+
+  /** One session's first turn in this instance, reported as the text it streamed. */
+  async function firstTurn(h: Harness, sessionID: string, value: string): Promise<string> {
+    return text(await driveTurn(h.sessions, { sessionID, prompt: userPrompt(value) }))
+  }
+
+  /**
+   * One spare warmed for the harness's own directory, and one session reporting what `report`
+   * spells: the facts of that turn, so a case about spelling states only the spelling.
+   */
+  async function adoption(report: (cwd: string) => string) {
+    const h = harness({ turns: [[{ text: "warm" }]] }, { directory: async (): Promise<string> => report(h.cwd) })
+    h.sessions.warm(h.cwd)
+    await waitFor(() => h.entries("start")[0])
+    const reply = await driveTurn(h.sessions, { prompt: userPrompt("go") })
+    const facts = { reply: text(reply), ...spareTrace(h) }
+    await h.dispose()
+    return facts
+  }
+
+  /** What a session that adopts the warmed spare leaves behind: its reply, and no spawn. */
+  const ADOPTED = { reply: "warm", adopted: 1, started: 0, warmed: 2, retired: 0 }
+
+  /** Warms one spare and kills it, as a runtime that dies between activation and a turn does. */
+  async function warmThenKill(h: Harness): Promise<void> {
+    h.sessions.warm(h.cwd)
+    const spare = await waitFor(() => h.entries("start")[0])
+    process.kill(Number(spare.pid))
+    await waitFor(() => (h.events.some((event) => event.event === "child.spare-exited") ? true : undefined))
+  }
+
   test("a warmed spare is adopted by the first turn", async () => {
     const h = harness({
       turns: [[{ retrying: { category: "rate_limit", detail: "slow down" } }, { text: "warm answer" }]],
@@ -1201,30 +1240,14 @@ describe("the pre-started spare", () => {
   // that same place (§3.1). The host reports its own string, so what decides is what the
   // string means, not how it is spelled.
   test("a directory spelled with a trailing separator adopts the spare", async () => {
-    const h = harness({ turns: [[{ text: "warm" }]] }, { directory: async () => h.cwd + sep })
-    h.sessions.warm(h.cwd)
-    await waitFor(() => h.entries("start")[0])
-    const result = await driveTurn(h.sessions, { prompt: userPrompt("go") })
-
-    expect(text(result)).toBe("warm")
-    expect(h.events.filter((event) => event.event === "child.adopted")).toHaveLength(1)
-    expect(h.events.filter((event) => event.event === "child.started")).toHaveLength(0)
-    await h.dispose()
+    expect(await adoption((cwd) => cwd + sep)).toEqual(ADOPTED)
   })
 
   // Windows paths are case-insensitive, so a session reported in another case is the
   // directory the spare was warmed for — and on POSIX, where the two are different
   // directories, the exact comparison is what keeps them apart.
   test.skipIf(!WINDOWS)("a directory reported in another case adopts the spare", async () => {
-    const h = harness({ turns: [[{ text: "warm" }]] }, { directory: async () => h.cwd.toUpperCase() })
-    h.sessions.warm(h.cwd)
-    await waitFor(() => h.entries("start")[0])
-    const result = await driveTurn(h.sessions, { prompt: userPrompt("go") })
-
-    expect(text(result)).toBe("warm")
-    expect(h.events.filter((event) => event.event === "child.adopted")).toHaveLength(1)
-    expect(h.events.filter((event) => event.event === "child.started")).toHaveLength(0)
-    await h.dispose()
+    expect(await adoption((cwd) => cwd.toUpperCase())).toEqual(ADOPTED)
   })
 
   test("a spare still initializing is awaited, not duplicated", async () => {
@@ -1292,6 +1315,81 @@ describe("the pre-started spare", () => {
     await h.dispose()
   })
 
+  // §3.1: the pre-start follows where sessions actually spawn. A spare that dies takes the head
+  // start with it — and nothing warms one — so the session that spawns next is the one that
+  // pays the cold start; the session after it should not. Splitting the difference is what this
+  // case pins: the spawn warms the spare, and no exit re-warms one on its own.
+  test("the spawn a lost spare leaves behind is adopted by the next session", async () => {
+    const h = harness({ turns: [[{ text: "one" }], [{ text: "two" }]] })
+    await warmThenKill(h)
+    // A dead spare is not replaced on its own: a runtime that keeps dying must not be restarted
+    // in a loop, so the slot stays empty until a session spawns.
+    expect(spareTrace(h)).toEqual({ adopted: 0, started: 0, warmed: 1, retired: 0 })
+
+    // This session spawns, because there is nothing to adopt, and leaves a spare behind it …
+    expect(await firstTurn(h, "session-1", "one")).toBe("one")
+    // … which the next session in the same directory adopts.
+    expect(await firstTurn(h, "session-2", "two")).toBe("two")
+
+    expect(spareTrace(h)).toEqual({ adopted: 1, started: 1, warmed: 3, retired: 0 })
+    // Two session children and one spare: the idle process a pre-start is, and no more.
+    expect(running()).toBe(3)
+    await h.dispose()
+  })
+
+  // §3.1: one spare per instance, kept for the directory sessions spawn in. A spare warmed for
+  // the activation directory is retired when a session spawns elsewhere — through the same
+  // termination a session's child gets, never by dropping the reference — so the slot serves
+  // the next session and the instance never holds two.
+  test("a session in another directory moves the spare there", async () => {
+    const elsewhere = join(mkdtempSync(join(tmpdir(), "vibe-elsewhere-")), "work")
+    mkdirSync(elsewhere, { recursive: true })
+    const h = harness({ turns: [[{ text: "one" }], [{ text: "two" }]] }, { directory: async () => elsewhere })
+    h.sessions.warm(h.cwd)
+    await waitFor(() => h.entries("start")[0])
+
+    // This session's directory is not the one the spare was warmed for, so it spawns — and the
+    // slot then follows it rather than standing idle for a directory this instance left behind.
+    expect(await firstTurn(h, "session-1", "one")).toBe("one")
+    expect(spareTrace(h)).toEqual({ adopted: 0, started: 1, warmed: 2, retired: 1 })
+
+    // The next session in that directory is warm.
+    expect(await firstTurn(h, "session-2", "two")).toBe("two")
+    expect(spareTrace(h)).toEqual({ adopted: 1, started: 1, warmed: 3, retired: 1 })
+    // Two session children and one spare: the retired one is gone, not held beside them.
+    expect(running()).toBe(3)
+    await h.dispose()
+  })
+
+  // Two first turns racing for one spare: exactly one adopts it, and neither discards the other's
+  // chance at the one warmed behind the adoption (§3.1 keeps at most one idle spare per instance).
+  test("two sessions racing for one spare adopt it once and leave one behind", async () => {
+    const h = harness({ turns: [[{ text: "a" }], [{ text: "b" }]] })
+    h.sessions.warm(h.cwd)
+    await waitFor(() => h.entries("start")[0])
+    const [first, second] = await Promise.all([
+      settleTurn(h.sessions, { sessionID: "session-1", prompt: userPrompt("one") }),
+      settleTurn(h.sessions, { sessionID: "session-2", prompt: userPrompt("two") }),
+    ])
+
+    expect([first.error, second.error]).toEqual([undefined, undefined])
+    // One adopts, one spawns, and the adoption warms the spare the spawn does not duplicate.
+    expect(spareTrace(h)).toEqual({ adopted: 1, started: 1, warmed: 2, retired: 0 })
+    expect(running()).toBe(3)
+    await h.dispose()
+  })
+
+  // The pre-start is the plugin's ask, made once at activation while `prestart` is on. An
+  // instance nobody asked never starts one on any path, a session's own spawn included.
+  test("an instance nobody warmed starts no spare, even after a spawn", async () => {
+    const h = harness({ turns: [[{ text: "one" }]] })
+
+    expect(await firstTurn(h, "session-1", "one")).toBe("one")
+    expect(spareTrace(h)).toEqual({ adopted: 0, started: 1, warmed: 0, retired: 0 })
+    expect(running()).toBe(1)
+    await h.dispose()
+  })
+
   const NOT_ADOPTED: ReadonlyArray<readonly [string, (h: Harness) => Promise<void> | void]> = [
     [
       "cwd differs",
@@ -1303,13 +1401,8 @@ describe("the pre-started spare", () => {
     ],
     [
       "spare exited",
-      async (h) => {
-        h.sessions.warm(h.cwd)
-        const spare = await waitFor(() => h.entries("start")[0])
-        process.kill(Number(spare.pid))
-        // The spare is dropped rather than kept as a corpse a turn could adopt.
-        await waitFor(() => (h.events.some((event) => event.event === "child.spare-exited") ? true : undefined))
-      },
+      // The spare is dropped rather than kept as a corpse a turn could adopt.
+      (h) => warmThenKill(h),
     ],
   ]
 
@@ -1896,15 +1989,16 @@ describe("A9 streaming and usage", () => {
         [{ usage: { promptTokens: 160, completionTokens: 5, used: 105 } }, { text: "b" }],
       ],
     })
-    const first = await driveTurn(h.sessions, { prompt: userPrompt("one") })
-    const second = await driveTurn(h.sessions, { prompt: conversation("one", "two") })
-    const reported = [finish(first)!.usage.outputTokens.total, finish(second)!.usage.outputTokens.total]
+    const first = await h.settle({ prompt: userPrompt("one") })
+    const second = await h.settle({ prompt: conversation("one", "two") })
+    expect([first.error, second.error]).toEqual([undefined, undefined])
+    const reported = [finish(first.parts)!.usage.outputTokens.total, finish(second.parts)!.usage.outputTokens.total]
     // Vibe's cumulative output for the session after both turns is five: what the reply said
     // once is the whole of it, and the snapshot found nothing left to charge.
     expect(reported).toEqual([5, 0])
     // The count it did grow by brackets no call — `used` measures one, and this delta is the
     // session's — so the prompt stays unknown rather than being guessed.
-    expect(finish(second)!.usage.inputTokens.total).toBeUndefined()
+    expect(finish(second.parts)!.usage.inputTokens.total).toBeUndefined()
     await h.dispose()
   })
 

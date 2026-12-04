@@ -53,16 +53,25 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   the fix reads the same in the TUI and the GUI. A TUI entrypoint (§3.10) is meant to toast the same sentence at startup; in OpenCode 2.4.3 it does not. Neither
   message downloads anything. An unparsed version is logged and accepted: §2.4 fails closed for credentials and
   containment, not for a fact the runtime reports about itself.
-- One spare `vibe-acp` is started ahead of the sessions it serves, unless the `prestart` option is `false`: at
+- One spare `vibe-acp` is kept ahead of the sessions it serves, unless the `prestart` option is `false`: at
   activation, once the runtime resolves and any catalogue refresh has finished, one child is started for the location's
-  directory and driven through `initialize`. A session adopts it instead of spawning when the cwd matches, and a new
-  spare is warmed immediately behind the adoption — before the adopted child's own session is opened — so it can
-  overlap that turn's startup; a spare still initializing is awaited rather than duplicated, and one warmed for another
-  directory, one that exited, and one whose handshake failed are all dropped, so the session spawns as it always did.
-  Containment is unchanged and owes the spare nothing new: it is inside its job or process group before the first ACP
-  byte, its `session/update`, `_session/retrying` and permission callbacks are routed through the entry that adopted it
-  and dropped before that, and dispose ends it with every other tree of that instance. It costs one idle process per
-  activation (README).
+  directory and driven through `initialize`. A session adopts it instead of spawning when its directory means that same
+  place — compared by what the path resolves to, and case-insensitively on Windows, because the host reports its own
+  spelling — and a new spare is warmed immediately behind the adoption, before the adopted child's own session is
+  opened, so it can overlap that turn's startup. A spare still initializing is awaited rather than duplicated; one
+  warmed for another directory, one that exited, and one whose handshake failed are never adopted, so the session
+  spawns as it always did.
+
+  The spare then follows where sessions actually spawn: once a fresh child is established for a session in directory
+  D, a spare warmed for another directory is terminated and closed through the same teardown a session's child gets,
+  and one is started for D. A worktree session therefore costs one cold start and leaves the next session in that
+  worktree warm, and the instance still holds at most one idle child — the session that spawned is the one that
+  re-warms, so two first turns in one directory cannot discard each other's spare. Nothing re-warms a spare on its
+  own: one that exited or failed its handshake is replaced by the next real spawn, which is what keeps a runtime that
+  keeps failing from being restarted in a loop. Containment is unchanged and owes the spare nothing new: it is inside
+  its job or process group before the first ACP byte, its `session/update`, `_session/retrying` and permission
+  callbacks are routed through the entry that adopted it and dropped before that, and dispose ends it with every other
+  tree of that instance. It costs one idle process per activation (README).
 - One persistent ACP session per OpenCode session (`session/new`, `cwd` = the session directory).
   `clientCapabilities` advertises no fs or terminal, so Vibe keeps its native tools.
 - The child uses the user's ordinary Vibe home (`~/.vibe`, or the user's `VIBE_HOME`). No generated home, no tool

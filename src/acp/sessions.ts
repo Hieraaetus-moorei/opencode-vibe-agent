@@ -688,6 +688,12 @@ export class Sessions {
   private disposed = false
   /** The one pre-started child this instance holds, until a session adopts it (§3.1). */
   private spare?: Spare
+  /**
+   * Whether this instance was asked for a pre-started child at all. The plugin asks once, at
+   * activation and only while its `prestart` option is on, so an instance nobody asked never
+   * starts a spare on any path — a session's own spawn included (§3.1).
+   */
+  private spareWanted = false
 
   constructor(private readonly options: SessionOptions) {
     if (options.hostTools !== undefined) {
@@ -1658,7 +1664,31 @@ export class Sessions {
       await this.retire(entry, "immediate")
       throw error
     }
+    // The child is established, so this turn's directory is where this instance is serving: the
+    // idle spare follows it (§3.1). Never before that point — a spare warmed beside a spawn that
+    // then fails its handshake would be a second process next to a refusal — and never for an
+    // instance nobody asked for one.
+    this.followSpare(entry.cwd)
     return client
+  }
+
+  /**
+   * Keeps the one spare where sessions actually spawn (§3.1). A session whose directory has no
+   * spare spawns — and this is what keeps the next one from having to: a spare warmed for
+   * another directory is ended through the same termination a session's child gets, and one is
+   * started for the directory that just spawned. A spare that exits, or whose handshake fails,
+   * is not replaced here: that is the next real spawn's job, so a runtime that keeps dying is
+   * not restarted in a loop.
+   */
+  private followSpare(cwd: string): void {
+    if (!this.spareWanted) return
+    const spare = this.spare
+    if (spare !== undefined && !sameDirectory(spare.cwd, cwd)) {
+      this.spare = undefined
+      this.note("child.spare-retired", { cwd: spare.cwd, for: cwd })
+      this.endSpare(spare)
+    }
+    this.warm(cwd)
   }
 
   /**
@@ -1673,6 +1703,9 @@ export class Sessions {
    * child meets the same refusal itself, and it is the one that must fail closed.
    */
   warm(cwd: string): void {
+    // The call is the ask (`prestart`), so an instance that never gets one starts no spare
+    // anywhere: `followSpare` reads this.
+    this.spareWanted = true
     const launcher = this.options.launcher
     if (this.spare !== undefined || this.disposed || launcher.binary === undefined) return
     // Declared before the client so its callbacks can name it: they read `spare.target`,
@@ -1762,10 +1795,18 @@ export class Sessions {
     if (spare?.client !== client) return
     this.spare = undefined
     this.note("child.spare-exited", { cwd: spare.cwd })
-    // A dead child can still leave a tree behind, so it is ended like any other and its
-    // outcome reported the way a session's child reports it (§3.5).
-    client.terminate()
-    void client.close().then(
+    this.endSpare(spare)
+  }
+
+  /**
+   * Ends one spare's tree, the way a session's child is retired (§3.5): a dead child can still
+   * leave a tree behind, and one this instance will not adopt is a tree it has to end. The
+   * outcome is reported as a session's is, so a teardown that cannot be confirmed is visible
+   * wherever it happens.
+   */
+  private endSpare(spare: Spare): void {
+    spare.client.terminate()
+    void spare.client.close().then(
       (teardown) => {
         if (!teardown.confirmed) this.note("teardown.unconfirmed", { cwd: spare.cwd, note: teardown.note })
       },
