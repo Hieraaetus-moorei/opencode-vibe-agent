@@ -345,6 +345,12 @@ interface Script {
   readonly accountByModel?: Readonly<Record<string, Record<string, unknown>>>
   readonly failIdentity?: boolean
   readonly failAccount?: boolean
+  /**
+   * Hold the `_identity/read` answer until `_account/read` has been received, so a test can
+   * tell a client that issues §5's two reads together from one that asks them in turn: the
+   * hold expires (`identity-hold-timeout`) only for the client that waits.
+   */
+  readonly holdIdentityUntilAccount?: boolean
   /** Switch to this model, pushed unsolicited, before answering `_account/read`. */
   readonly switchOnAccount?: string
   readonly onCancel?: "hang" | "answer"
@@ -1250,6 +1256,14 @@ async function handle(line: string): Promise<void> {
     }
     case "_identity/read": {
       log({ ev: "recv", method, sessionId: params.sessionId })
+      if (script.holdIdentityUntilAccount === true) {
+        // The two §5 reads answer different questions, so a client that issues them together
+        // has both on the wire before either answers. This holds the first answer until the
+        // second request is seen, and says which happened: a client that asks them one after
+        // the other is answered late instead of deadlocking, so its test fails on the fact.
+        if (await waitForFile(join(stateDir, "account-read"), 2_000)) log({ ev: "identity-released" })
+        else log({ ev: "identity-hold-timeout" })
+      }
       if (script.failIdentity) {
         send({ id, error: { code: -32000, message: "identity unavailable" } })
         return
@@ -1261,6 +1275,9 @@ async function handle(line: string): Promise<void> {
       return
     }
     case "_account/read": {
+      // Written before the answer, whatever the script says: it is the marker
+      // `holdIdentityUntilAccount` waits on, so it records the arrival of this request.
+      writeFileSync(join(stateDir, "account-read"), "received", "utf8")
       log({ ev: "recv", method, sessionId: params.sessionId, model: currentModel })
       if (script.switchOnAccount !== undefined && currentModel !== script.switchOnAccount) {
         currentModel = script.switchOnAccount

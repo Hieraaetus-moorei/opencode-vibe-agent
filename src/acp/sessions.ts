@@ -1996,8 +1996,21 @@ export class Sessions {
     if (entry.checkedModel === key) return
     const sessionId = entry.vibeSessionId ?? ""
     try {
-      requireIdentity(await client.readIdentity(sessionId))
-      decideAllowance(await client.readAccount(sessionId))
+      // The two reads answer different questions — who the account is, and what allowance the
+      // session's active model runs on — so neither waits for the other (§5). They are issued
+      // together, and the identity is still required before the account answer is read, so a
+      // failure reads the same down either route. The account's rejection is taken here rather
+      // than left to the eventual await, so a turn refused on the identity does not leave one
+      // behind as an unhandled rejection.
+      const identity = client.readIdentity(sessionId)
+      const account = client.readAccount(sessionId).then(
+        (value) => ({ ok: true as const, value }),
+        (error: unknown) => ({ ok: false as const, error }),
+      )
+      requireIdentity(await identity)
+      const answer = await account
+      if (!answer.ok) throw answer.error
+      decideAllowance(answer.value)
     } catch (error) {
       if (live.fenced.value) throw cancelled()
       if (error instanceof Refused) throw error
