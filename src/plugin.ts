@@ -56,6 +56,7 @@ import {
   canonicalPath,
   locateNode,
   resolveRuntime,
+  type Runtime,
   type RuntimeFailure,
 } from "./runtime/locate.ts"
 import { register, retire } from "./runtime/router.ts"
@@ -69,6 +70,10 @@ interface CatalogCache {
   readonly image?: boolean
   /** The shape this plugin wrote; a cache from another shape is re-discovered. */
   readonly v?: number
+  /** The runtime that discovered it: another install serves another catalogue (§3.7). */
+  readonly binary?: string
+  /** The version that runtime reported, when it reported one. */
+  readonly version?: string
 }
 
 /** How long a cached catalogue is trusted before discovery runs again. */
@@ -78,8 +83,11 @@ const CATALOG_TTL_MS = 6 * 60 * 60 * 1000
  * Bumped whenever what a catalogue entry holds changes. A cache written by an
  * older plugin carries no limits and no default effort, and serving it would keep
  * publishing the old values for six hours.
+ *
+ * 5: the row names the runtime that discovered it, so another install's catalogue is
+ * never served for this one.
  */
-const CATALOG_VERSION = 4
+const CATALOG_VERSION = 5
 
 export default Plugin.define({
   id: PLUGIN_ID,
@@ -217,7 +225,8 @@ export default Plugin.define({
       // A placeholder catalogue is never read from the cache and never written to it:
       // the cache belongs to a runtime that exists, and a failed resolution must not
       // overwrite what a working install discovered.
-      const cached = resolved.runtime === undefined ? undefined : yield* Effect.promise(() => readCache(ctx))
+      const runtime = resolved.runtime
+      const cached = runtime === undefined ? undefined : yield* Effect.promise(() => readCache(ctx, runtime))
       let catalog: CatalogModel[] = resolved.runtime === undefined ? placeholders(resolved) : [...(cached?.models ?? [])]
       // What this runtime accepts, as its own `initialize` reported it. A cache
       // written before the flag existed is text-only until discovery runs again.
@@ -366,10 +375,10 @@ export default Plugin.define({
       // A refresh that starts after teardown must not spawn a child, so the
       // controller is aborted by the finalizer above (which also joins it).
       const refresh = Effect.gen(function* () {
-        if (!binary) return
+        if (runtime === undefined) return
         const discovered = yield* Effect.promise(() =>
           discover({
-            binary,
+            binary: runtime.binary,
             ...(args ? { args } : {}),
             env,
             limits: readLimits({ env }),
@@ -388,7 +397,7 @@ export default Plugin.define({
               throw error
             }),
         )
-        const next = catalogueRefresh({ discovered, catalog, image, now: Date.now() })
+        const next = catalogueRefresh({ discovered, catalog, image, now: Date.now(), runtime })
         if (next === undefined) return
         catalog = [...next.row.models]
         image = next.row.image === true
@@ -455,12 +464,17 @@ export interface CatalogueRefresh {
  * activation after that — a Python cold start in front of the spare warm (§3.1). A refresh
  * that established no model writes nothing: the row would be served for six hours, and
  * publishing it would leave the provider with no model at all.
+ *
+ * The row also carries the runtime it came from. A `binary` the user repointed, or a
+ * version that changed under the same path, is a different set of models and effort
+ * levels, so its cache is not this activation's to serve.
  */
 export function catalogueRefresh(input: {
   readonly discovered: Discovery
   readonly catalog: readonly CatalogModel[]
   readonly image: boolean
   readonly now: number
+  readonly runtime: Runtime
 }): CatalogueRefresh | undefined {
   if (input.discovered.models.length === 0) return undefined
   const changed =
@@ -471,8 +485,32 @@ export function catalogueRefresh(input: {
       image: input.discovered.image,
       fetched: input.now,
       v: CATALOG_VERSION,
+      binary: input.runtime.binary,
+      ...(input.runtime.version === undefined ? {} : { version: input.runtime.version }),
     },
     changed,
+  }
+}
+
+/**
+ * The catalogue a stored row serves this runtime, or `undefined` when the row is not this
+ * activation's to serve (ARCHITECTURE §3.7): another shape (a build that wrote no limits),
+ * another binary, or another version of the same binary. Anything else is re-discovered,
+ * because a cache is only worth its lifetime while it describes the runtime serving it —
+ * and a runtime whose `--version` does not parse keeps its row, since nothing says the
+ * install moved.
+ */
+export function catalogueFromCache(row: CatalogCache | undefined, runtime: Runtime): CatalogCache | undefined {
+  // Every field is checked here before it is served: a row another build wrote, or a row
+  // from another runtime, is re-discovered instead of trusted.
+  if (!row || !Array.isArray(row.models) || row.v !== CATALOG_VERSION) return undefined
+  if (row.binary !== runtime.binary || row.version !== runtime.version) return undefined
+  return {
+    models: row.models,
+    fetched: typeof row.fetched === "number" ? row.fetched : 0,
+    image: row.image === true,
+    binary: row.binary,
+    version: row.version,
   }
 }
 
@@ -662,10 +700,11 @@ export function placeholders(failure: RuntimeFailure): CatalogModel[] {
   return [{ id, name, thinking: [] }]
 }
 
-async function readCache(ctx: Plugin.Context): Promise<CatalogCache | undefined> {
-  const value = (await Effect.runPromise(ctx.storage.get(STORAGE_CATALOG))) as CatalogCache | undefined
-  if (!value || !Array.isArray(value.models) || value.v !== CATALOG_VERSION) return undefined
-  return { models: value.models, fetched: typeof value.fetched === "number" ? value.fetched : 0, image: value.image === true }
+async function readCache(ctx: Plugin.Context, runtime: Runtime): Promise<CatalogCache | undefined> {
+  // SAFETY: storage answers the row this plugin wrote under STORAGE_CATALOG, and
+  // `catalogueFromCache` checks every field it reads before any of it is served.
+  const row = (await Effect.runPromise(ctx.storage.get(STORAGE_CATALOG))) as CatalogCache | undefined
+  return catalogueFromCache(row, runtime)
 }
 
 function stringOption(value: unknown): string | undefined {
