@@ -10,11 +10,12 @@ All notable changes to this project are documented here. The format follows
 
 - A failed discovery no longer leaves a provider registered with an empty model list and no explanation. The refresh's
   catch printed `discovery.failed` only when the error's own message could be read, so a rejection with an unreadable
-  shape reached the silent catch around the refresh and left nothing in the server log. Every failure now yields exactly
-  one `[vibe-agent] discovery.failed ` line — the specific message and its cleanup cause when it can be read, otherwise a
-  bounded `sanitize(error, 400)` fallback. A resolved runtime that activates with no cache and no discovered model also
-  logs one `[vibe-agent] catalog.empty ` line, so an empty model list is visible without waiting for a refresh. A
-  discovery aborted by teardown still reports nothing.
+  shape — a null prototype, a throwing `cause` getter, an empty message — reached the silent catch around the refresh and
+  left nothing in the server log. Every failure now yields exactly one `[vibe-agent] discovery.failed ` line: the specific
+  message and its cleanup cause when it can be read, otherwise a bounded `sanitize(cause, 400)` fallback. A discovery that
+  returns no model logs one `[vibe-agent] catalog.empty ` line, and a catalogue that is discovered but cannot be written or
+  reloaded logs one `[vibe-agent] catalog.failed ` line, so an empty model list is visible in both cases. A discovery
+  aborted by teardown still reports nothing.
 
 ## [0.3.1] — 2026-12-04
 

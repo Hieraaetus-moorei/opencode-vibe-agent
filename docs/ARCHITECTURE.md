@@ -275,11 +275,15 @@ ones Vibe reports, with `Default` meaning no variant. A model's levels are read 
 switching to it (`vibe/acp/utils.py:190-208`). A discovery therefore writes the model option once, to load the remote
 catalogue. A runtime that names no levels on the entry is still made current and its selector read back: no write for
 the model the session is already on, and one round trip for each other model that advertises none. `CATALOG_VERSION` is bumped whenever the shape changes, so a cache
-written without limits is discarded instead of served. A refresh that fails publishes no provider and therefore no route,
-and the refresh itself is silent, so it reports exactly one `discovery.failed` line with the failure and its cleanup
-cause, or a bounded generic reason for an error shape it cannot read — the only trace such an activation leaves — and a
-resolved runtime that activates with no cache and no discovered model reports `catalog.empty`, so a provider registered
-with no models is never silent. A scratch directory that cannot be removed is reported as `discovery.cleanup` and costs no
+written without limits is discarded instead of served. The refresh publishes no provider when it fails, and its own catch
+is silent, so each way it can end without a published catalogue reports itself in exactly one line. A failure reports
+`discovery.failed` with the failure and its cleanup cause, or a bounded `sanitize(cause, 400)` for a shape it cannot
+read — a null-prototype rejection and a throwing `cause` getter included, and an empty or whitespace-only reason counted
+as unreadable, because a line that names nothing is as invisible as no line. A discovery that returns no model reports
+`catalog.empty` and leaves the list the cache already held, and a catalogue that cannot be persisted, or a provider that
+cannot be reloaded after a successful discovery, reports `catalog.failed`. Activation reports neither: there the condition
+is "no cache yet", which every fresh start has for a second before the models arrive. A refresh aborted by teardown
+reports nothing. A scratch directory that cannot be removed is reported as `discovery.cleanup` and costs no
 catalogue: on Windows a background child that inherited the directory as its cwd makes the removal throw `EBUSY`, and the
 directory is left in place either way, so withholding the catalogue would only turn a hygiene failure into no provider.
 Every discovery scratch directory lives under one parent, `<os temp>/opencode-vibe-agent/`, which is used only when it is
