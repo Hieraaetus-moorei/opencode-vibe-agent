@@ -569,9 +569,11 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
 - **Tokens per second** is OpenCode's own figure, computed per step as output plus reasoning tokens over that step's
   streaming window — first token to end of stream (`packages/util/src/session-turn.ts`). With a direct API a step is one
   model call, so the window is that call's generation and the tool time around it is outside. Through this provider a
-  step is one whole Vibe turn: several model calls and Vibe's own tool runs share one window, so the same model speed
-  reads as a lower figure here. The window is the same wall-clock measurement either way, so the duration is
-  comparable; the rate answers how much of a step's wall time produced text, and a turn spends part of it running tools.
+  step is a Vibe turn, or the stretch of one up to a call to an OpenCode tool, which ends the step: several model calls
+  and Vibe's own tool runs share one window, so the same model speed reads as a lower figure here. The window is the
+  same wall-clock measurement either way, so the duration is comparable; the rate answers how much of a step's wall
+  time produced text, and a turn spends part of it running tools. Vibe counts reasoning tokens inside its output count
+  and reports no split, so the figure includes them and OpenCode shows reasoning as zero.
 - **Output limit** is OpenCode's own default (32 000), carried so the field is not a zero. Vibe publishes no output cap:
   it is not a Vibe capability, and requests should not be sized to it.
 - **Two compactions exist, and this provider only supplies one of them.** Vibe compacts its own session, always on, when
