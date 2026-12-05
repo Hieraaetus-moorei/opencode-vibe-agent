@@ -331,13 +331,16 @@ export type PlaceholderID = typeof VIBE_NOT_INSTALLED | typeof VIBE_OUTDATED
  */
 export const PLACEHOLDER_TEXT: Readonly<Record<PlaceholderID, string>> = {
   [VIBE_NOT_INSTALLED]:
-    "This provider has no model yet, because no `vibe-acp` runtime was found on this machine.\n\n" +
-    "Fix it in one command, then restart OpenCode:\n\n" +
+    "This provider has no model yet, because no usable `vibe-acp` runtime was configured: either none was found on " +
+    "this machine, or a `binary` or `args` plugin option cannot name one. The `runtime.placeholder` line OpenCode " +
+    "logged at startup says which.\n\n" +
+    "To install the runtime, in one command, then restart OpenCode:\n\n" +
     "    uv tool install mistral-vibe\n" +
     "    vibe --setup\n\n" +
     "If your runtime lives somewhere else — another drive, a pinned version, a venv — set the plugin option " +
-    "`binary` to its absolute path, or set `VIBE_ACP_PATH` in the environment OpenCode starts from. " +
-    "`uv tool upgrade mistral-vibe` updates an existing install. This plugin never downloads a runtime.",
+    "`binary` to its absolute path, or set `VIBE_ACP_PATH` in the environment OpenCode starts from. A plugin option " +
+    "that cannot name a runtime is corrected the same way. `uv tool upgrade mistral-vibe` updates an existing " +
+    "install. This plugin never downloads a runtime.",
   [VIBE_OUTDATED]:
     "This provider has no model yet, because the `vibe-acp` runtime installed here is older than the version " +
     "this build is written against.\n\n" +
