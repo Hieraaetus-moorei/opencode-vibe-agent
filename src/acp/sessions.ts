@@ -14,7 +14,7 @@
 
 import { createHash, randomBytes } from "node:crypto"
 import { statSync } from "node:fs"
-import { isAbsolute } from "node:path"
+import { isAbsolute, resolve } from "node:path"
 import type { LanguageModelV3Prompt, LanguageModelV3Usage } from "@ai-sdk/provider"
 import { Effect, Fiber } from "effect"
 import {
@@ -280,6 +280,8 @@ interface Live {
   acknowledged?: boolean
   /** The durable write that acknowledgement issued, joined before the turn records. */
   ack?: Promise<void>
+  /** What that write stored, so the settle can tell whether its own row says anything new. */
+  ackRow?: string
   /** The prompt this turn waits on, so a cancel can be raced against it. */
   pending?: Promise<unknown>
   /** The turn's one join: every terminal path awaits this exact promise. */
@@ -686,6 +688,12 @@ export class Sessions {
   private disposed = false
   /** The one pre-started child this instance holds, until a session adopts it (§3.1). */
   private spare?: Spare
+  /**
+   * Whether this instance was asked for a pre-started child at all. The plugin asks once, at
+   * activation and only while its `prestart` option is on, so an instance nobody asked never
+   * starts a spare on any path — a session's own spawn included (§3.1).
+   */
+  private spareWanted = false
 
   constructor(private readonly options: SessionOptions) {
     if (options.hostTools !== undefined) {
@@ -1079,9 +1087,15 @@ export class Sessions {
     if (live.messages !== undefined) entry.messages = live.messages
     this.commitWakes(entry, live)
     entry.unverified = undefined
-    live.ack = this.options.store
-      .set(STORAGE_SESSION + entry.sessionID, this.rowOf(entry, vibeSessionId, seen, live.messages))
-      .catch(() => {})
+    // The row is built once and what storage took is remembered as the text it took, so the
+    // settle can tell a row that says exactly this from one a wake moved (§3.1).
+    const row = this.rowOf(entry, vibeSessionId, seen, live.messages)
+    live.ack = this.options.store.set(STORAGE_SESSION + entry.sessionID, row).then(
+      () => {
+        live.ackRow = JSON.stringify(row)
+      },
+      () => {},
+    )
   }
 
   /**
@@ -1255,8 +1269,14 @@ export class Sessions {
    * would make the next restart resend messages the loaded session already has.
    * When the removal fails as well, the row keeps its in-flight marker and the
    * session is refused in this process and after a restart alike.
+   *
+   * A row the acknowledgement already wrote exactly is not written again: the
+   * admission and the acceptance are the two facts a turn has, and repeating the second
+   * one durably would cost a write without recording anything (`live.ackRow`). The
+   * comparison is on what the row says, so anything that moved in the meantime — a
+   * background result enqueued, a pending id taken up — is written as it always was.
    */
-  private async persist(entry: Entry, seen: Seen, messages?: number): Promise<Error | undefined> {
+  private async persist(entry: Entry, seen: Seen, messages?: number, live?: Live): Promise<Error | undefined> {
     // Disposal awaits every queued turn, so this write always lands before this
     // generation is gone: a newer one cannot mark the same row in between.
     if (entry.vibeSessionId === undefined) return undefined
@@ -1264,8 +1284,10 @@ export class Sessions {
     entry.unverified = undefined
     if (messages !== undefined) entry.messages = messages
     const key = STORAGE_SESSION + entry.sessionID
+    const row = this.rowOf(entry, entry.vibeSessionId, seen, messages)
+    if (live !== undefined && JSON.stringify(row) === live.ackRow) return undefined
     try {
-      await this.options.store.set(key, this.rowOf(entry, entry.vibeSessionId, seen, messages))
+      await this.options.store.set(key, row)
       return undefined
     } catch (error) {
       try {
@@ -1451,7 +1473,10 @@ export class Sessions {
       // taken back above accepted nothing, whatever the teardown made `accepted` say.
       const taken = live.accepted === true && !spent
       if (taken) this.commitWakes(entry, live)
-      const stored = taken ? await this.persist(entry, seenOf(plan.keys), live.messages) : undefined
+      // What `mark` wrote and the acknowledgement recorded, reused instead of hashing the
+      // same lineage keys a second time. `taken` implies it: only the prompt's own answer or
+      // an update that follows the dispatch sets `accepted`, and both follow `live.seen`.
+      const stored = taken ? await this.persist(entry, live.seen ?? seenOf(plan.keys), live.messages, live) : undefined
       // A fenced turn is not over until its cancellation path has decided whether
       // the child is kept: otherwise the next turn on this session could start
       // while the retirement is in flight and reuse a child being terminated.
@@ -1471,15 +1496,23 @@ export class Sessions {
       // The reply holds that turn's own delta, never the session's counters
       // (`vibe/acp/agent.py:1906-1914`), so it can only speak for the output of a turn
       // that reported no snapshot at all.
-      const usage =
-        lastCallUsage(cumulative, live.before, live.context, baseline) ??
-        outputUsage(countsFromResponse(response?.usage)) ??
-        EMPTY_USAGE
+      const snapshot = lastCallUsage(cumulative, live.before, live.context, baseline)
+      const usage = snapshot ?? outputUsage(countsFromResponse(response?.usage)) ?? EMPTY_USAGE
+      // What the reply counted is measured from the same cumulative counters as a snapshot,
+      // so it is accounted for in the baseline: the snapshot that arrives next then finds
+      // those tokens already reported instead of charging them a second time (§3.6). A turn
+      // that reported no snapshot has no other baseline to move, which is why only that path
+      // advances one.
+      const fromReply = snapshot === undefined ? usage.outputTokens.total : undefined
+      const advanced =
+        fromReply === undefined || baseline === undefined
+          ? baseline
+          : { ...baseline, output: (baseline.output ?? 0) + fromReply }
       // A snapshot that omits a counter leaves that counter's baseline where it
       // was, so the omission never becomes a spike in a later turn. Only a child that is
       // still there keeps this turn's counters: a retirement reset the baseline on
       // purpose, and writing a dead child's counters back would override that reset.
-      if (child !== undefined && entry.child === child) entry.baseline = carryCounters(cumulative, baseline)
+      if (child !== undefined && entry.child === child) entry.baseline = carryCounters(cumulative, advanced)
       // The finish is emitted from the state the turn ended in: a fence that raced
       // the closing path still reports a normal stop, never `other`, which OpenCode
       // reads as an unknown finish reason and reports as a provider failure.
@@ -1520,6 +1553,11 @@ export class Sessions {
       // other refusal is what the user has to read.
       if (live.fenced.value || !turnStillRunning(error)) throw error
       this.note("turn.orphaned", { sessionID: entry.sessionID })
+      // A refusal is Vibe's word that no turn started, so no acceptance this turn has read is
+      // its own: the teardown of the abandoned turn lands inside a refused attempt, before the
+      // refusal answers, and §3.1 drops it only from the refusal onward. Retracting it here is
+      // what keeps a steer arriving during the wait from cancelling a turn nothing runs.
+      live.accepted = false
       // From here until an attempt is admitted, this session's updates belong to the turn
       // the cancel is ending, not to this one: the runtime forwards a turn no prompt waits
       // on as ordinary updates of the same session (`vibe/acp/agent.py:857-861`), and none
@@ -1550,6 +1588,10 @@ export class Sessions {
           return await client.prompt(sessionId, prompt)
         } catch (retry) {
           if (live.fenced.value || !turnStillRunning(retry)) throw retry
+          // This attempt was refused too, so whatever it was read as accepting belongs to the
+          // turn being torn down: the same retraction as the first refusal, for the one window
+          // §3.1 leaves — the instant of a refused attempt, between its recovery and this.
+          live.accepted = false
           live.recovering = true
           refusal = retry
         }
@@ -1622,7 +1664,31 @@ export class Sessions {
       await this.retire(entry, "immediate")
       throw error
     }
+    // The child is established, so this turn's directory is where this instance is serving: the
+    // idle spare follows it (§3.1). Never before that point — a spare warmed beside a spawn that
+    // then fails its handshake would be a second process next to a refusal — and never for an
+    // instance nobody asked for one.
+    this.followSpare(entry.cwd)
     return client
+  }
+
+  /**
+   * Keeps the one spare where sessions actually spawn (§3.1). A session whose directory has no
+   * spare spawns — and this is what keeps the next one from having to: a spare warmed for
+   * another directory is ended through the same termination a session's child gets, and one is
+   * started for the directory that just spawned. A spare that exits, or whose handshake fails,
+   * is not replaced here: that is the next real spawn's job, so a runtime that keeps dying is
+   * not restarted in a loop.
+   */
+  private followSpare(cwd: string): void {
+    if (!this.spareWanted) return
+    const spare = this.spare
+    if (spare !== undefined && !sameDirectory(spare.cwd, cwd)) {
+      this.spare = undefined
+      this.note("child.spare-retired", { cwd: spare.cwd, for: cwd })
+      this.endSpare(spare)
+    }
+    this.warm(cwd)
   }
 
   /**
@@ -1637,6 +1703,9 @@ export class Sessions {
    * child meets the same refusal itself, and it is the one that must fail closed.
    */
   warm(cwd: string): void {
+    // The call is the ask (`prestart`), so an instance that never gets one starts no spare
+    // anywhere: `followSpare` reads this.
+    this.spareWanted = true
     const launcher = this.options.launcher
     if (this.spare !== undefined || this.disposed || launcher.binary === undefined) return
     // Declared before the client so its callbacks can name it: they read `spare.target`,
@@ -1690,7 +1759,7 @@ export class Sessions {
    */
   private async adopt(entry: Entry, live: Live): Promise<AcpClient | undefined> {
     const spare = this.spare
-    if (spare === undefined || spare.cwd !== entry.cwd) return undefined
+    if (spare === undefined || !sameDirectory(spare.cwd, entry.cwd)) return undefined
     // It is this entry's child from here: a fence during the handshake retires it with
     // `entry.child`, exactly as it retires a freshly spawned one.
     this.spare = undefined
@@ -1726,10 +1795,18 @@ export class Sessions {
     if (spare?.client !== client) return
     this.spare = undefined
     this.note("child.spare-exited", { cwd: spare.cwd })
-    // A dead child can still leave a tree behind, so it is ended like any other and its
-    // outcome reported the way a session's child reports it (§3.5).
-    client.terminate()
-    void client.close().then(
+    this.endSpare(spare)
+  }
+
+  /**
+   * Ends one spare's tree, the way a session's child is retired (§3.5): a dead child can still
+   * leave a tree behind, and one this instance will not adopt is a tree it has to end. The
+   * outcome is reported as a session's is, so a teardown that cannot be confirmed is visible
+   * wherever it happens.
+   */
+  private endSpare(spare: Spare): void {
+    spare.client.terminate()
+    void spare.client.close().then(
       (teardown) => {
         if (!teardown.confirmed) this.note("teardown.unconfirmed", { cwd: spare.cwd, note: teardown.note })
       },
@@ -1996,8 +2073,21 @@ export class Sessions {
     if (entry.checkedModel === key) return
     const sessionId = entry.vibeSessionId ?? ""
     try {
-      requireIdentity(await client.readIdentity(sessionId))
-      decideAllowance(await client.readAccount(sessionId))
+      // The two reads answer different questions — who the account is, and what allowance the
+      // session's active model runs on — so neither waits for the other (§5). They are issued
+      // together, and the identity is still required before the account answer is read, so a
+      // failure reads the same down either route. The account's rejection is taken here rather
+      // than left to the eventual await, so a turn refused on the identity does not leave one
+      // behind as an unhandled rejection.
+      const identity = client.readIdentity(sessionId)
+      const account = client.readAccount(sessionId).then(
+        (value) => ({ ok: true as const, value }),
+        (error: unknown) => ({ ok: false as const, error }),
+      )
+      requireIdentity(await identity)
+      const answer = await account
+      if (!answer.ok) throw answer.error
+      decideAllowance(answer.value)
     } catch (error) {
       if (live.fenced.value) throw cancelled()
       if (error instanceof Refused) throw error
@@ -3086,6 +3176,20 @@ function isDirectory(path: string): boolean {
   } catch {
     return false
   }
+}
+
+/**
+ * Whether two directory strings name the same place (ARCHITECTURE §3.1). The host reports a
+ * session's directory as its own string, so a spare is matched by what that string means and
+ * not by how it is spelled: a trailing separator, a `.` or a `..` segment, and — on Windows,
+ * where the file system ignores it — another case all name one directory. A relative string
+ * names no place this side can compare, so it is taken exactly as it stands.
+ */
+function sameDirectory(left: string, right: string): boolean {
+  if (!isAbsolute(left) || !isAbsolute(right)) return left === right
+  const mine = resolve(left)
+  const theirs = resolve(right)
+  return process.platform === "win32" ? mine.toLowerCase() === theirs.toLowerCase() : mine === theirs
 }
 
 /**

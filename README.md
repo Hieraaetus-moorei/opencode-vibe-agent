@@ -101,12 +101,14 @@ A user with no usable runtime can still select that model and read the fix.
 
 `prestart` is on by default: at activation, once the runtime resolves, the plugin starts one `vibe-acp` for the
 directory this OpenCode instance opened and drives it through `initialize`, so the runtime's boot is already paid when
-the first message arrives. A session whose directory matches adopts that process rather than spawning one, and the
-plugin starts the next spare behind it; a session in another directory, as a worktree session usually is, adopts
-nothing. A spare that exits, or whose handshake fails, is dropped and the session spawns as it always did: the
-pre-start is a head start, never a dependency. The cost is one idle `vibe-acp` per activation — one per OpenCode
-location — for as long as the plugin runs, even when every message goes to another provider, because the plugin
-cannot know at activation whether any message will use Vibe. `false` turns it off.
+the first message arrives. A session whose directory is that one adopts the process rather than spawning one, and the
+plugin starts the next spare behind it. A session elsewhere — a worktree session, usually — spawns as it always did,
+and the spare then moves to the directory that spawned, so the next session there is warm too. A spare that exits, or
+whose handshake fails, is not restarted in its place; the next session's own spawn replaces it, so a runtime that keeps
+failing is never restarted in a loop. The pre-start is a head start, never a dependency. The cost is at most one idle
+`vibe-acp` per activation — one per OpenCode location — for as long as the plugin runs, even when every message goes
+to another provider, because the plugin cannot know at activation whether any message will use Vibe. `false` turns it
+off and starts nothing.
 
 `hostTools` is on by default and exposes whatever OpenCode passes this provider on each request, minus the tools Vibe
 already has natively: bridging `bash` or `read` would only give the model two ways to do one thing. What is left is
