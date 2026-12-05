@@ -293,6 +293,20 @@ own default effort. Put the effort on the agent, or pick it in the model menu, w
 A fifth path exists — writing Vibe models into an OMO Slim preset — and it is covered in
 [its own section](#using-vibe-models-with-omo-slim-optional). It is optional; nothing here depends on it.
 
+### When a model is missing
+
+`vibe-agent/vibe-not-installed` and `vibe-agent/vibe-outdated` are the two placeholder models: either one means the
+plugin found no `vibe-acp`, or found one below 3.2.0, instead of a catalogue. Install or upgrade the runtime with the
+command that model's reply prints, then restart OpenCode, which runs activation again and resolves the runtime once
+more. Activation logs the runtime it settled on — `[vibe-agent] runtime.resolved <binary> v<version>`, or
+`runtime.placeholder` with the failure — which is the line a support report starts with ([Diagnostics](#diagnostics)).
+
+With a current runtime, what OpenCode shows may be the cached catalogue rather than what discovery would publish now. A
+cache due for a refresh is served while that refresh runs, and the new model appears when it publishes. To see what
+discovery finds with no cache in the way, start OpenCode on an in-memory database from the same project folder:
+`OPENCODE_DB=:memory: opencode --standalone`, or in PowerShell `$env:OPENCODE_DB=":memory:"; opencode --standalone`.
+That run reads and writes a cache of its own and leaves your usual one as it was.
+
 ## Images
 
 Attach an image in OpenCode's composer and it reaches Vibe as an ACP image block, so the model sees the pixels. The
