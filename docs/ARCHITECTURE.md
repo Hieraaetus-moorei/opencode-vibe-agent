@@ -29,7 +29,10 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
 2. The plugin writes no Vibe configuration and never answers a permission request with a Vibe grant.
 3. OpenCode evaluates every approval request Vibe sends (§4). Nothing is presented as enforced that is not enforced;
    what bypasses OpenCode is documented at setup.
-4. Fail closed only where the design requires it: credentials and billing (§5), containment (§3.5).
+4. Fail closed only where the design requires it: credentials and billing (§5), containment (§3.5). Containment still
+   fails closed by default — a Windows child that cannot be assigned to a Job Object is never started — and the
+   `containment: "taskkill"` option is the one documented opt-out, available only on Windows where it also gives up the
+   guarantee that a crashed host takes the tree with it.
 5. No second permission engine, no agent harness, no flags or dormant modes.
 
 ## 3. Architecture
@@ -246,6 +249,13 @@ the model reads the text render alone.
   taken back: that turn is closing on it, and the host sends the message next.
 - `session.deleted`, dispose and child crash terminate the job; kill-on-close covers a plugin crash. No Vibe process the
   plugin did not start is ever signalled.
+- `containment: "taskkill"` is the explicit Windows opt-in for a host whose runtime cannot create a Job Object (no
+  `bun:ffi`). The child is started without one, and teardown runs `taskkill /PID <pid> /T /F` and reports it gone only
+  when its own exit was observed; a missing Windows Job Object is otherwise the §2.4 refusal, unchanged. `taskkill`
+  finds the tree by pid, so a root that exits before the command runs can leave a pid Windows has already reused, and
+  the kill reaches a process this plugin never started. The opt-in gives up kill-on-close: a host that crashes
+  leaves the job-less child and its descendants running, and the plugin says so at activation
+  (`containment.taskkill`). POSIX spawning is unchanged, because its process group is the owner there.
 
 ### 3.6 Streaming and usage
 ACP updates map to OpenCode stream parts once each: text, reasoning, provider-executed tool calls (announced on first
@@ -297,9 +307,15 @@ ones Vibe reports, with `Default` meaning no variant. A model's levels are read 
 switching to it (`vibe/acp/utils.py:190-208`). A discovery therefore writes the model option once, to load the remote
 catalogue. A runtime that names no levels on the entry is still made current and its selector read back: no write for
 the model the session is already on, and one round trip for each other model that advertises none. `CATALOG_VERSION` is bumped whenever the shape changes, so a cache
-written without limits is discarded instead of served. A refresh that fails publishes no provider and therefore no route,
-and the refresh itself is silent, so it reports `discovery.failed` with the failure and its cleanup cause — the only trace
-such an activation leaves. A scratch directory that cannot be removed is reported as `discovery.cleanup` and costs no
+written without limits is discarded instead of served. The refresh publishes no provider when it fails, and its own catch
+is silent, so each way it can end without a published catalogue reports itself in exactly one line. A failure reports
+`discovery.failed` with the failure and its cleanup cause, or a bounded `sanitize(cause, 400)` for a shape it cannot
+read — a null-prototype rejection and a throwing `cause` getter included, and an empty or whitespace-only reason counted
+as unreadable, because a line that names nothing is as invisible as no line. A discovery that returns no model reports
+`catalog.empty` and leaves the list the cache already held, and a catalogue that cannot be persisted, or a provider that
+cannot be reloaded after a successful discovery, reports `catalog.failed`. Activation reports neither: there the condition
+is "no cache yet", which every fresh start has for a second before the models arrive. A refresh aborted by teardown
+reports nothing. A scratch directory that cannot be removed is reported as `discovery.cleanup` and costs no
 catalogue: on Windows a background child that inherited the directory as its cwd makes the removal throw `EBUSY`, and the
 directory is left in place either way, so withholding the catalogue would only turn a hygiene failure into no provider.
 Every discovery scratch directory lives under one parent, `<os temp>/opencode-vibe-agent/`, which is used only when it is

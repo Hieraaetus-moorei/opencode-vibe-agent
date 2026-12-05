@@ -84,6 +84,13 @@ restart. The provider appears as **Vibe Agent** (`vibe-agent`).
 | `prestart` | boolean | On by default. Starts one `vibe-acp` at activation and completes its handshake, so a session's first message does not wait for the runtime to boot. See below, including what it costs. |
 | `hostTools` | string array, or `null` | On by default, and by default it exposes whatever tools OpenCode passes the provider, minus the ones Vibe already has (`bash`, `shell`, `read`, `write`, `edit`, `patch`, `multiedit`, `apply_patch`, `grep`, `glob`, `list`, `webfetch`, `websearch`, `task`). An explicit array is an allowlist by name. `[]` or `null` turns off the bridge and only the bridge: no bridge process, no MCP server, no host-tool hooks. The AGENTS.md de-dup, the 3.2.0 floor and the `thought_level` lookup apply either way. See below. |
 | `bridgeBinary` | absolute path | The JavaScript runtime that runs the private host-tool bridge. Must be an absolute path to an existing file — anything else fails activation. Defaults to `node` on `PATH`; with no runtime at all the bridge is disabled with a `hostTools.disabled` log line and everything else keeps working. |
+| `containment` | `"job"`, or `"taskkill"` | `"job"` by default. On Windows the child is assigned to a Job Object before the first ACP byte, and a child that cannot be contained is never started. `"taskkill"` opts into a job-less spawn on Windows, for a host without `bun:ffi`: teardown then runs `taskkill /PID <pid> /T /F` and the child's own exit is the only confirmation. That gives up kill-on-close, so a host that crashes leaves the child and its descendants running. POSIX ignores the option. Any value other than `"job"` or `"taskkill"` fails activation. |
+
+`containment` keeps the default fail-closed: on a Windows host without `bun:ffi` a Vibe child is refused unless
+`containment: "taskkill"` is set. The option changes only how Windows owns and ends the tree; it never relaxes a
+permission, the budget gate or the runtime floor. `taskkill` finds the tree by pid, so a root that exits before the
+command runs can leave a pid Windows has already handed to another process, and the kill reaches that process's tree
+instead.
 
 When `binary` is unset the plugin looks, in order, at `VIBE_ACP_PATH`, the absolute entries of `PATH`, and the `uv`
 tool directory: `UV_TOOL_BIN_DIR` when it is set, else `XDG_BIN_HOME`, then `$XDG_DATA_HOME/../bin`, then
@@ -287,6 +294,20 @@ own default effort. Put the effort on the agent, or pick it in the model menu, w
 
 A fifth path exists — writing Vibe models into an OMO Slim preset — and it is covered in
 [its own section](#using-vibe-models-with-omo-slim-optional). It is optional; nothing here depends on it.
+
+### When a model is missing
+
+`vibe-agent/vibe-not-installed` and `vibe-agent/vibe-outdated` are the two placeholder models: either one means the
+plugin found no `vibe-acp`, or found one below 3.2.0, instead of a catalogue. Install or upgrade the runtime with the
+command that model's reply prints, then restart OpenCode, which runs activation again and resolves the runtime once
+more. Activation logs the runtime it settled on — `[vibe-agent] runtime.resolved <binary> v<version>`, or
+`runtime.placeholder` with the failure — which is the line a support report starts with ([Diagnostics](#diagnostics)).
+
+With a current runtime, what OpenCode shows may be the cached catalogue rather than what discovery would publish now. A
+cache due for a refresh is served while that refresh runs, and the new model appears when it publishes. To see what
+discovery finds with no cache in the way, start OpenCode on an in-memory database from the same project folder:
+`OPENCODE_DB=:memory: opencode --standalone`, or in PowerShell `$env:OPENCODE_DB=":memory:"; opencode --standalone`.
+That run reads and writes a cache of its own and leaves your usual one as it was.
 
 ## Images
 
@@ -720,8 +741,12 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
 ### Diagnostics
 
 One line is printed at every activation whatever `VIBE_AGENT_DEBUG` says: `runtime.resolved <binary> v<version>`, or
-`runtime.placeholder` with the failure. Set `VIBE_AGENT_DEBUG=1` in the OpenCode process environment to print one line
-per lifecycle event to stderr as well (`child.started`, `session.created|loaded|reused`, `config.selected`,
+`runtime.placeholder` with the failure. The catalogue reports itself as well, because an activation that offers no model
+is otherwise silent: one `discovery.failed` line carrying the reason and its cleanup cause, or a bounded reason for an
+error shape it cannot read; `catalog.empty` when discovery returned no models, so the list the cache held stays as it
+was; and `catalog.failed` when a discovered catalogue could not be written, or the provider could not be reloaded after
+it. A refresh aborted by teardown reports nothing. Set `VIBE_AGENT_DEBUG=1` in the OpenCode process environment to print
+one line per lifecycle event to stderr as well (`child.started`, `session.created|loaded|reused`, `config.selected`,
 `permission.answered`, `turn.fenced`, `turn.orphaned`, `turn.orphan_retry`, `turn.orphan_update`, `session.retired`,
 `tools.received`,
 `tools.advertised`, `tools.skipped`, `tools.no-delegation`, `wake.enqueued`,

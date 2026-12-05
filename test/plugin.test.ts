@@ -24,9 +24,12 @@ import {
   commandText,
 } from "../src/config.ts"
 import {
+  catalogEmptyLine,
+  catalogPublishLine,
   catalogueFromCache,
   catalogueRefresh,
   discoveryFailureLine,
+  discoveryFailureLog,
   modelInfo,
   modelRequest,
   optionFailure,
@@ -381,6 +384,68 @@ describe("a failed discovery reports itself", () => {
 
   test("a value that is not an error is still reported", () => {
     expect(discoveryFailureLine("the child refused", false)).toContain("the child refused")
+  })
+
+  test("an error shape the specific line cannot read still yields one line via the fallback", () => {
+    // A `cause` that throws while it is read is not a shape `discoveryFailureLine`
+    // names: without the fallback the error would reach the silent catch around the
+    // refresh and leave no trace at all.
+    const error = {
+      toString: () => "the child refused its scratch directory",
+      get cause(): never {
+        throw new Error("cause getter throws")
+      },
+    }
+    expect(discoveryFailureLog(error, false)).toBe(
+      "[vibe-agent] discovery.failed the child refused its scratch directory",
+    )
+  })
+
+  test("the fallback is bounded and sanitised, never the raw value", () => {
+    // `String()` cannot convert a null-prototype object, so the specific line throws
+    // and the fallback's own `sanitize` decides what is printable.
+    const line = discoveryFailureLog(Object.create(null), false)
+    expect(line).toBe("[vibe-agent] discovery.failed unprintable value")
+  })
+
+  test("the log line is the specific line when one is named", () => {
+    const error = Object.assign(new Error("vibe-agent: the discovery child could not be closed"), {
+      cause: new Error("EBUSY: resource busy or locked"),
+    })
+    expect(discoveryFailureLog(error, false)).toBe(discoveryFailureLine(error, false))
+  })
+
+  test("a stopped discovery logs nothing through the fallback either", () => {
+    expect(discoveryFailureLog(Object.create(null), true)).toBeUndefined()
+  })
+
+  test.each(["", "   ", "\t\n"])("a reason of %p is unreadable, so the line still says the failure", (message) => {
+    // `new Error("")` used to produce `discovery.failed ` with nothing after it: a line
+    // that names no reason is as invisible as no line at all.
+    expect(discoveryFailureLog(new Error(message), false)).toBe("[vibe-agent] discovery.failed no reason reported")
+  })
+})
+
+describe("a refresh reports what it published", () => {
+  test("a discovery that returns no model says so, in the one line that names the condition", () => {
+    // Activation cannot know this: at activation the only condition is "no cache yet",
+    // which is the ordinary first start. The refresh is where an empty catalogue is known.
+    expect(catalogEmptyLine()).toBe(
+      "[vibe-agent] catalog.empty discovery returned no models; the provider keeps the model list it had",
+    )
+  })
+
+  test("a catalogue that could not be published carries its reason", () => {
+    expect(catalogPublishLine(new Error("the storage rejected the write"))).toBe(
+      "[vibe-agent] catalog.failed the storage rejected the write",
+    )
+  })
+
+  test("the publish line is bounded and sanitised like every other note", () => {
+    const line = catalogPublishLine("the storage rejected the write ".repeat(40))
+    expect(line.length).toBe("[vibe-agent] catalog.failed ".length + 401)
+    expect(line.endsWith("…")).toBe(true)
+    expect(catalogPublishLine(Object.create(null))).toBe("[vibe-agent] catalog.failed unprintable value")
   })
 })
 
