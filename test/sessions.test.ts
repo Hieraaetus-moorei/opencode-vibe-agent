@@ -1173,6 +1173,19 @@ describe("one accepted turn's durable writes", () => {
 })
 
 describe("the pre-started spare", () => {
+  /** The child of the one spare this instance holds, as the registry keeps it. */
+  interface SpareClient {
+    readonly connection: { close(reason?: Error): void }
+    close(): Promise<{ readonly confirmed: boolean; readonly note?: string }>
+  }
+
+  function spareOf(h: Harness): SpareClient | undefined {
+    const sessions: unknown = h.sessions
+    // SAFETY: `Sessions` holds at most one spare at a time, and its client is the `AcpClient`
+    // that spare started; these cases read the connection it publishes and hold its close.
+    return (sessions as { spare?: { readonly client: SpareClient } }).spare?.client
+  }
+
   /** What the instance says about the children a case arranged, as its trace counts them. */
   function spareTrace(h: Harness) {
     const count = (event: string) => h.events.filter((entry) => entry.event === event).length
@@ -1312,6 +1325,27 @@ describe("the pre-started spare", () => {
     const second = await driveTurn(h.sessions, { prompt: conversation("one", "two") })
     expect(text(second)).toBe("second")
     expect(h.entries("recv").filter((entry) => entry.method === "session/load")).toHaveLength(1)
+    await h.dispose()
+  })
+
+  // §3.1: a spare is contained and kept alive for the session that adopts it, and a connection
+  // that closes under a live process is a child no session can use — `initialize` already ran on
+  // a stream that is gone, and every request on it fails. The owner hears the close the way it
+  // hears an exit, so the slot is emptied and the tree ended, and the turn spawns instead of
+  // adopting what is left of it.
+  test("a spare whose connection closed is retired, and the turn spawns", async () => {
+    const h = harness({ turns: [[{ text: "spawned" }]] })
+    h.sessions.warm(h.cwd)
+    const spare = await waitFor(() => h.entries("start")[0])
+
+    // Closing the connection leaves the process alive, exactly as a denied or closed stdout does.
+    spareOf(h)?.connection.close(new Error("stream closed under it"))
+    await waitFor(() => (h.events.some((event) => event.event === "child.spare-exited") ? true : undefined))
+    // The tree is ended rather than kept as a corpse, so no idle process is left behind.
+    await waitFor(() => (alive(Number(spare.pid)) ? undefined : true))
+
+    expect(await firstTurn(h, "session-1", "go")).toBe("spawned")
+    expect(spareTrace(h)).toEqual({ adopted: 0, started: 1, warmed: 2, retired: 0 })
     await h.dispose()
   })
 
