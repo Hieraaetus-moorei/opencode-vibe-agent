@@ -47,7 +47,7 @@ import {
   type SessionStore,
 } from "./acp/sessions.ts"
 import type { BridgeOptions } from "./acp/bridge.ts"
-import { discover, strongest, type CatalogModel } from "./catalog.ts"
+import { discover, strongest, type CatalogModel, type Discovery } from "./catalog.ts"
 import { VibeLanguageModel } from "./model/language-model.ts"
 import { readLimits } from "./model/limits.ts"
 import { sanitize } from "./redact.ts"
@@ -56,7 +56,9 @@ import {
   canonicalPath,
   locateNode,
   resolveRuntime,
+  type Runtime,
   type RuntimeFailure,
+  type RuntimeResolution,
 } from "./runtime/locate.ts"
 import { register, retire } from "./runtime/router.ts"
 
@@ -69,6 +71,10 @@ interface CatalogCache {
   readonly image?: boolean
   /** The shape this plugin wrote; a cache from another shape is re-discovered. */
   readonly v?: number
+  /** The runtime that discovered it: another install serves another catalogue (§3.7). */
+  readonly binary?: string
+  /** The version that runtime reported, when it reported one. */
+  readonly version?: string
 }
 
 /** How long a cached catalogue is trusted before discovery runs again. */
@@ -78,17 +84,27 @@ const CATALOG_TTL_MS = 6 * 60 * 60 * 1000
  * Bumped whenever what a catalogue entry holds changes. A cache written by an
  * older plugin carries no limits and no default effort, and serving it would keep
  * publishing the old values for six hours.
+ *
+ * 5: the row names the runtime that discovered it, so another install's catalogue is
+ * never served for this one.
  */
-const CATALOG_VERSION = 4
+const CATALOG_VERSION = 5
 
 export default Plugin.define({
   id: PLUGIN_ID,
   effect: (ctx) =>
     Effect.gen(function* () {
       const options = ctx.options as Record<string, unknown>
+      // An option that cannot name a runtime is reported before anything is looked up: a
+      // fallback to `VIBE_ACP_PATH` or `PATH` would run an install the operator did not
+      // point at, and look like a working setup (§3.1, README "Options").
+      const refused = optionFailure(options)
       // The `--version` probe runs inside Effect.promise: awaited, never blocking the
       // host's event loop while the runtime answers.
-      const resolved = yield* Effect.promise(() => resolveRuntime({ binary: stringOption(options.binary) }))
+      const resolved: RuntimeResolution =
+        refused === undefined
+          ? yield* Effect.promise(() => resolveRuntime({ binary: stringOption(options.binary) }))
+          : refused
       // One line per activation, before anything else can fail: which runtime this
       // process runs on, or why there is none. A support report starts with this line.
       console.error(
@@ -217,7 +233,8 @@ export default Plugin.define({
       // A placeholder catalogue is never read from the cache and never written to it:
       // the cache belongs to a runtime that exists, and a failed resolution must not
       // overwrite what a working install discovered.
-      const cached = resolved.runtime === undefined ? undefined : yield* Effect.promise(() => readCache(ctx))
+      const runtime = resolved.runtime
+      const cached = runtime === undefined ? undefined : yield* Effect.promise(() => readCache(ctx, runtime))
       let catalog: CatalogModel[] = resolved.runtime === undefined ? placeholders(resolved) : [...(cached?.models ?? [])]
       // What this runtime accepts, as its own `initialize` reported it. A cache
       // written before the flag existed is text-only until discovery runs again.
@@ -366,10 +383,10 @@ export default Plugin.define({
       // A refresh that starts after teardown must not spawn a child, so the
       // controller is aborted by the finalizer above (which also joins it).
       const refresh = Effect.gen(function* () {
-        if (!binary) return
+        if (runtime === undefined) return
         const discovered = yield* Effect.promise(() =>
           discover({
-            binary,
+            binary: runtime.binary,
             ...(args ? { args } : {}),
             env,
             limits: readLimits({ env }),
@@ -388,15 +405,15 @@ export default Plugin.define({
               throw error
             }),
         )
-        if (discovered.models.length === 0) return
-        if (JSON.stringify([discovered.models, discovered.image]) === JSON.stringify([catalog, image])) return
-        catalog = [...discovered.models]
-        image = discovered.image
-        yield* ctx.storage.set(
-          STORAGE_CATALOG,
-          { models: discovered.models, image: discovered.image, fetched: Date.now(), v: CATALOG_VERSION } as never,
-        )
-        yield* ctx.provider.reload()
+        const next = catalogueRefresh({ discovered, catalog, image, now: Date.now(), runtime })
+        if (next === undefined) return
+        catalog = [...next.row.models]
+        image = next.row.image === true
+        // The row is written whether or not the catalogue moved: it is the cache's own
+        // lifetime being renewed, and a discovery that found no change is still the
+        // evidence that the next six hours need no Python cold start (§3.7).
+        yield* ctx.storage.set(STORAGE_CATALOG, next.row as never)
+        if (next.changed) yield* ctx.provider.reload()
       }).pipe(Effect.catchCause(() => Effect.void))
       // Only a missing or stale cache is refreshed; a fresh one is served as is. The spare
       // starts after that fiber finishes rather than beside it: discovery boots a runtime of
@@ -435,6 +452,74 @@ export function discoveryFailureLine(error: unknown, stopped: boolean): string |
  */
 export function warmAfterRefresh(refresh: Effect.Effect<void>, warm: () => void): Effect.Effect<void> {
   return refresh.pipe(Effect.andThen(Effect.sync(warm)))
+}
+
+/** What one refresh established, and the row the cache keeps it in. */
+export interface CatalogueRefresh {
+  /** Exactly what `STORAGE_CATALOG` is written with, so the cache and what is served cannot disagree. */
+  readonly row: CatalogCache
+  /** Whether the provider must be reloaded; renewing the row alone publishes nothing new. */
+  readonly changed: boolean
+}
+
+/**
+ * The decision a finished refresh makes (ARCHITECTURE §3.7): write the row, and republish
+ * only when the catalogue or what a prompt may carry moved.
+ *
+ * The row is written on every refresh that established a catalogue, including one that
+ * found no change. `fetched` is the cache's lifetime, and a refresh that leaves it where it
+ * was is a cache that expires after six hours and rediscovers the same runtime on every
+ * activation after that — a Python cold start in front of the spare warm (§3.1). A refresh
+ * that established no model writes nothing: the row would be served for six hours, and
+ * publishing it would leave the provider with no model at all.
+ *
+ * The row also carries the runtime it came from. A `binary` the user repointed, or a
+ * version that changed under the same path, is a different set of models and effort
+ * levels, so its cache is not this activation's to serve.
+ */
+export function catalogueRefresh(input: {
+  readonly discovered: Discovery
+  readonly catalog: readonly CatalogModel[]
+  readonly image: boolean
+  readonly now: number
+  readonly runtime: Runtime
+}): CatalogueRefresh | undefined {
+  if (input.discovered.models.length === 0) return undefined
+  const changed =
+    JSON.stringify([input.discovered.models, input.discovered.image]) !== JSON.stringify([input.catalog, input.image])
+  return {
+    row: {
+      models: input.discovered.models,
+      image: input.discovered.image,
+      fetched: input.now,
+      v: CATALOG_VERSION,
+      binary: input.runtime.binary,
+      ...(input.runtime.version === undefined ? {} : { version: input.runtime.version }),
+    },
+    changed,
+  }
+}
+
+/**
+ * The catalogue a stored row serves this runtime, or `undefined` when the row is not this
+ * activation's to serve (ARCHITECTURE §3.7): another shape (a build that wrote no limits),
+ * another binary, or another version of the same binary. Anything else is re-discovered,
+ * because a cache is only worth its lifetime while it describes the runtime serving it —
+ * and a runtime whose `--version` does not parse keeps its row, since nothing says the
+ * install moved.
+ */
+export function catalogueFromCache(row: CatalogCache | undefined, runtime: Runtime): CatalogCache | undefined {
+  // Every field is checked here before it is served: a row another build wrote, or a row
+  // from another runtime, is re-discovered instead of trusted.
+  if (!row || !Array.isArray(row.models) || row.v !== CATALOG_VERSION) return undefined
+  if (row.binary !== runtime.binary || row.version !== runtime.version) return undefined
+  return {
+    models: row.models,
+    fetched: typeof row.fetched === "number" ? row.fetched : 0,
+    image: row.image === true,
+    binary: row.binary,
+    version: row.version,
+  }
 }
 
 /**
@@ -623,10 +708,59 @@ export function placeholders(failure: RuntimeFailure): CatalogModel[] {
   return [{ id, name, thinking: [] }]
 }
 
-async function readCache(ctx: Plugin.Context): Promise<CatalogCache | undefined> {
-  const value = (await Effect.runPromise(ctx.storage.get(STORAGE_CATALOG))) as CatalogCache | undefined
-  if (!value || !Array.isArray(value.models) || value.v !== CATALOG_VERSION) return undefined
-  return { models: value.models, fetched: typeof value.fetched === "number" ? value.fetched : 0, image: value.image === true }
+async function readCache(ctx: Plugin.Context, runtime: Runtime): Promise<CatalogCache | undefined> {
+  // SAFETY: storage answers the row this plugin wrote under STORAGE_CATALOG, and
+  // `catalogueFromCache` checks every field it reads before any of it is served.
+  const row = (await Effect.runPromise(ctx.storage.get(STORAGE_CATALOG))) as CatalogCache | undefined
+  return catalogueFromCache(row, runtime)
+}
+
+/**
+ * The two options a runtime resolution reads, as the host hands them over. Nothing about
+ * them is assumed: each is checked where it is used.
+ */
+export interface RuntimeOptions {
+  readonly binary?: unknown
+  readonly args?: unknown
+}
+
+/**
+ * A plugin option that cannot name a runtime, as the resolution failure it is
+ * (ARCHITECTURE §3.1, README "Options").
+ *
+ * `binary` is documented as the absolute path of the executable and `args` as a list of
+ * extra arguments. A value of another type used to fall through to `VIBE_ACP_PATH` and
+ * `PATH`, so the operator's own configuration was ignored and some other install ran, with
+ * no sign of it in the log. The report uses the existing soft failure (§2.4, D8): one
+ * placeholder model naming the fix, activation still succeeding, no child started.
+ *
+ * A value that is absent — or null, which a JSON configuration often uses for "no value" —
+ * is not a mistake, and a path that is simply not usable is `locate`'s own failure, which
+ * already names the install command.
+ */
+export function optionFailure(options: RuntimeOptions): RuntimeFailure | undefined {
+  const binary = options.binary
+  if (binary !== undefined && binary !== null && stringOption(binary) === undefined) {
+    return {
+      reason: "missing",
+      error:
+        "vibe-agent: the plugin option `binary` is not a path, so no runtime is used. Set it to the absolute path " +
+        "of the `vibe-acp` executable, or leave it unset so `VIBE_ACP_PATH` and `PATH` are searched, then restart " +
+        "OpenCode. This plugin never downloads a runtime.",
+    }
+  }
+  const args = options.args
+  // What `argsOption` keeps is compared with what the option holds: a list that loses an
+  // entry is a list this build cannot honour in full, so it is reported rather than narrowed.
+  if (args !== undefined && args !== null && !(Array.isArray(args) && (argsOption(args)?.length ?? 0) === args.length)) {
+    return {
+      reason: "missing",
+      error:
+        "vibe-agent: the plugin option `args` is not an array of strings, so no runtime is used. Set it to the extra " +
+        "arguments `vibe-acp` should start with, or leave it unset, then restart OpenCode.",
+    }
+  }
+  return undefined
 }
 
 function stringOption(value: unknown): string | undefined {

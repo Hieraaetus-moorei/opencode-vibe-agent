@@ -35,7 +35,7 @@ if (root !== undefined && Number.isInteger(watched) && Number.isInteger(cap)) {
   // A run that outlived the cap keeps its root rather than lose it mid-test.
   if (!alive(watched)) {
     try {
-      rmWithRetry(root)
+      await rmWithRetry(root)
     } catch {
       // The next run sweeps it.
     }

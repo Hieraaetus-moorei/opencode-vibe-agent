@@ -313,6 +313,8 @@ interface Step {
   readonly failPrompt?: string
   /** The code `failPrompt` answers with; `-32000` unless a test needs another one. */
   readonly failCode?: number
+  /** The error's `data`, which a runtime may use to carry detail a caller must not keep. */
+  readonly failData?: unknown
   /** Start a grandchild that outlives this process, writing its pid there. */
   readonly spawnDescendant?: string
   /**
@@ -923,7 +925,8 @@ async function runSteps(steps: ReadonlyArray<Step>, sessionId: string, promptId:
       continue
     }
     if (step.failPrompt !== undefined) {
-      send({ id: promptId, error: { code: step.failCode ?? -32000, message: step.failPrompt } })
+      const error = { code: step.failCode ?? -32000, message: step.failPrompt }
+      send(step.failData === undefined ? { id: promptId, error } : { id: promptId, error: { ...error, data: step.failData } })
       continue
     }
     if (step.permissions) {

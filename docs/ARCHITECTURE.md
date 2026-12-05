@@ -50,9 +50,15 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   mistral-vibe` — and neither throws. Activation still succeeds: the provider publishes exactly one
   placeholder model (`vibe-agent/vibe-not-installed` or `vibe-agent/vibe-outdated`), discovery and the catalogue cache
   are skipped, and a request to that model streams that message as ordinary assistant text and finishes with `stop`, so
-  the fix reads the same in the TUI and the GUI. A TUI entrypoint (§3.10) is meant to toast the same sentence at startup; in OpenCode 2.4.3 it does not. Neither
+  the fix reads the same in the TUI and the GUI. A TUI entrypoint (§3.10) is meant to toast the same sentence at startup; in OpenCode 2.4.3 it does not. A `binary` option that is no path,
+  or an `args` option that is not a list of strings, is a resolution failure of the same kind, and its message names
+  the option: falling through to `VIBE_ACP_PATH` or `PATH` there would run an install the operator did not point at,
+  with nothing in the log to say so. Neither
   message downloads anything. An unparsed version is logged and accepted: §2.4 fails closed for credentials and
-  containment, not for a fact the runtime reports about itself.
+  containment, not for a fact the runtime reports about itself. A connection that closes under a live child — a runtime
+  that closes or is denied its stdout — retires that child the way an exit does: the entry drops it, and the next turn
+  spawns one and reopens the saved session with `session/load`, because an ACP connection never reopens and every
+  request written into the old one fails.
 - One spare `vibe-acp` is kept ahead of the sessions it serves, unless the `prestart` option is `false`: at
   activation, once the runtime resolves and any catalogue refresh has finished, one child is started for the location's
   directory and driven through `initialize`. A session adopts it instead of spawning when its directory means that same
@@ -143,7 +149,9 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   project file at all, and stripping the block there deletes the project's instructions instead of de-duplicating them —
   the loss a live run on an untrusted session measured. Any other status, a missing or malformed `_meta`, and a session
   that has not answered yet all keep the block, and the seed is rendered once the session is open so a first prompt is
-  decided by the `session/new` answer and a reopened one by the `load`'s. `session` trust also loads the file
+  decided by the `session/new` answer and a reopened one by the `load`'s. Nothing renders it sooner: a turn that only
+  extends the delivered messages renders their user blocks, and the system, assistant and tool blocks are built on the
+  first read of a seed and kept for every later read. `session` trust also loads the file
   (vibe/core/trusted_folders.py:359-374) and the block is kept anyway: only the durable `trusted` word is taken as proof,
   which can cost a duplicate but never a loss. `VIBE_HOME`'s file is not trust-gated — `load_user_doc` reads it whenever
   the `user` source is on (same file, 274-282), and `vibe-acp` always initialises that manager with `("user", "project")`
@@ -298,7 +306,11 @@ removal attempt each, best effort, never a reason to withhold a catalogue, and r
 parent that is a link, a file or another user's is neither swept nor entered, and discovery falls back to the plain
 `vibe-agent-discovery-*` directory 0.1.1 created, so an unusable parent never costs a provider. A host that exited
 mid-refresh therefore costs one empty directory, and only until the next refresh. Removing that directory retries,
-because Bun's `fs.rmSync` ignores `maxRetries` and `retryDelay` (`src/temp.ts`).
+because Bun's `fs.rmSync` ignores `maxRetries` and `retryDelay` (`src/temp.ts`), and the wait between attempts is a
+timer: a blocking sleep there froze the host's event loop for as long as a child took to let go, which is exactly the
+window this removal exists for. The timers are unref'd, so a retry never holds the process open, and the backoff is
+bounded at 750 ms across five attempts. Discovery awaits the removal before it reports, so a catalogue is never handed
+out beside a teardown still in flight.
 
 ### 3.8 Plugin reload and generation routing
 OpenCode caches one language model per location and serves it again after this plugin's hooks are replaced, so a model

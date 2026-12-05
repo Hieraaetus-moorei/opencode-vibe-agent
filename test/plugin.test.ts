@@ -24,9 +24,12 @@ import {
   commandText,
 } from "../src/config.ts"
 import {
+  catalogueFromCache,
+  catalogueRefresh,
   discoveryFailureLine,
   modelInfo,
   modelRequest,
+  optionFailure,
   placeholders,
   registerCommands,
   sessionDirectory,
@@ -39,6 +42,8 @@ import {
   type CommandSubmitter,
   type ModelRequestEvent,
 } from "../src/plugin.ts"
+import type { CatalogModel } from "../src/catalog.ts"
+import type { Runtime } from "../src/runtime/locate.ts"
 import { VibeLanguageModel, providerOptions } from "../src/model/language-model.ts"
 import { register } from "../src/runtime/router.ts"
 import { parts, text, userPrompt, harness, waitFor, type Harness } from "./lib/harness.ts"
@@ -376,6 +381,136 @@ describe("a failed discovery reports itself", () => {
 
   test("a value that is not an error is still reported", () => {
     expect(discoveryFailureLine("the child refused", false)).toContain("the child refused")
+  })
+})
+
+describe("a plugin option that cannot be a runtime", () => {
+  test("a `binary` that is not a string is reported, not skipped", () => {
+    // Falling through to VIBE_ACP_PATH and PATH here runs a runtime the user did not point
+    // at, and the activation looks like a working setup (README "Options").
+    const failure = optionFailure({ binary: 42 })
+    expect(failure?.reason).toBe("missing")
+    expect(failure?.error).toContain("`binary`")
+    expect(failure?.error).toContain("absolute path")
+  })
+
+  test("an `args` that is not a list of strings is reported the same way", () => {
+    for (const args of ["--verbose", ["ok", 7], { 0: "--verbose" }]) {
+      const failure = optionFailure({ args })
+      expect(failure?.reason).toBe("missing")
+      expect(failure?.error).toContain("`args`")
+    }
+  })
+
+  test("what is absent or well-typed decides nothing", () => {
+    for (const options of [
+      {},
+      { binary: undefined, args: undefined },
+      { binary: null, args: null },
+      { args: [] },
+      { binary: "C:/tools/vibe-acp.exe", args: ["--verbose"] },
+    ]) {
+      expect(optionFailure(options)).toBeUndefined()
+    }
+  })
+
+  test("an empty `binary` cannot name a runtime either", () => {
+    // The value is present and cannot be a path. Reported through the same failure, because
+    // falling through to PATH here runs an install the operator did not point at.
+    expect(optionFailure({ binary: "" })?.error).toContain("`binary`")
+  })
+
+  test("the failure registers the placeholder model, so activation still succeeds", () => {
+    // The existing soft-failure path (§2.4, D8): one placeholder model, whose answer is the
+    // command that fixes it and no child. A broken option is not a failed activation.
+    const failure = optionFailure({ binary: 42 })
+    if (failure === undefined) throw new Error("a wrong-typed binary must be a failure")
+    expect(placeholders(failure)[0]?.id).toBe(VIBE_NOT_INSTALLED)
+  })
+})
+
+describe("a catalogue refresh", () => {
+  const models: CatalogModel[] = [{ id: "test-model", name: "Test Model", thinking: ["low", "high"] }]
+  const NOW = 1_700_000_000_000
+  const RUNTIME: Runtime = { binary: "C:/tools/vibe-acp.exe", version: "3.2.0" }
+
+  test("an unchanged discovery renews the cache row and republishes nothing", () => {
+    // The row is what the next six hours are served from. A refresh that found the same
+    // catalogue still has to move `fetched`, or every activation past the TTL rediscovers
+    // the runtime it already knows (§3.7).
+    const next = catalogueRefresh({ discovered: { models, image: false }, catalog: models, image: false, now: NOW, runtime: RUNTIME })
+    expect(next?.changed).toBe(false)
+    expect(next?.row.fetched).toBe(NOW)
+    expect(next?.row.models).toEqual(models)
+    expect(next?.row.image).toBe(false)
+  })
+
+  test("a different discovery is a change, and its row replaces the served one", () => {
+    const discovered = { models: [{ ...models[0]!, thinking: ["low", "high", "max"] }], image: true }
+    const next = catalogueRefresh({ discovered, catalog: models, image: false, now: NOW, runtime: RUNTIME })
+    expect(next?.changed).toBe(true)
+    expect(next?.row.models).toEqual(discovered.models)
+    expect(next?.row.image).toBe(true)
+    expect(next?.row.fetched).toBe(NOW)
+  })
+
+  test("what a prompt may carry is part of what changed", () => {
+    const next = catalogueRefresh({ discovered: { models, image: true }, catalog: models, image: false, now: NOW, runtime: RUNTIME })
+    expect(next?.changed).toBe(true)
+  })
+
+  test("a runtime that advertised no model writes nothing at all", () => {
+    // A refresh that established no catalogue is a failed one: a row of zero models would
+    // be served for six hours, and the provider it republishes would have no model.
+    expect(catalogueRefresh({ discovered: { models: [], image: false }, catalog: models, image: false, now: NOW, runtime: RUNTIME })).toBeUndefined()
+  })
+})
+
+describe("the catalogue cache", () => {
+  const models: CatalogModel[] = [{ id: "test-model", name: "Test Model", thinking: ["low", "high"] }]
+  const RUNTIME: Runtime = { binary: "C:/tools/vibe-acp.exe", version: "3.2.0" }
+
+  /** The row this activation would write for `runtime`, built the way the refresh builds it. */
+  function rowFor(runtime: Runtime) {
+    const next = catalogueRefresh({
+      discovered: { models, image: false },
+      catalog: [],
+      image: false,
+      now: 1_700_000_000_000,
+      runtime,
+    })
+    if (next === undefined) throw new Error("the fixture must establish a catalogue")
+    return next.row
+  }
+
+  test("the row this runtime wrote is served", () => {
+    const served = catalogueFromCache(rowFor(RUNTIME), RUNTIME)
+    expect(served?.models).toEqual(models)
+    expect(served?.fetched).toBe(1_700_000_000_000)
+  })
+
+  test("a row from another binary is not served", () => {
+    // A user who points `binary` at a second install gets that install's catalogue, not the
+    // one an earlier runtime discovered: its models and effort levels are its own (§3.7).
+    const other = { ...rowFor(RUNTIME), binary: "C:/elsewhere/vibe-acp.exe" }
+    expect(catalogueFromCache(other, RUNTIME)).toBeUndefined()
+  })
+
+  test("a row from another version is not served", () => {
+    // An upgrade is a different catalogue, and it is not trusted on the strength of a path
+    // that did not change.
+    const older = { ...rowFor(RUNTIME), version: "3.1.0" }
+    expect(catalogueFromCache(older, RUNTIME)).toBeUndefined()
+    const newer = { ...rowFor(RUNTIME), version: "3.3.0" }
+    expect(catalogueFromCache(newer, RUNTIME)).toBeUndefined()
+  })
+
+  test("a runtime whose banner does not parse keeps its row", () => {
+    // §3.7 accepts an unparsed version. There is no upgrade to see, so the row is served —
+    // and a row that recorded a version stops being served once the banner stops parsing.
+    const unparsed: Runtime = { binary: RUNTIME.binary }
+    expect(catalogueFromCache(rowFor(unparsed), unparsed)).toBeDefined()
+    expect(catalogueFromCache(rowFor(RUNTIME), unparsed)).toBeUndefined()
   })
 })
 
