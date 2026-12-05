@@ -1395,6 +1395,111 @@ describe("the pre-started spare", () => {
     await h.dispose()
   })
 
+  // §3.1: the instance holds at most one idle child. A spare displaced by a spawn elsewhere is
+  // closed first, and only then is one started for the directory that spawned — otherwise two
+  // trees stand beside each other for as long as the teardown takes.
+  test("the replacement spare starts only once the displaced one's close has settled", async () => {
+    const elsewhere = join(mkdtempSync(join(tmpdir(), "vibe-elsewhere-")), "work")
+    mkdirSync(elsewhere, { recursive: true })
+    const h = harness({ turns: [[{ text: "one" }]] }, { directory: async () => elsewhere })
+    h.sessions.warm(h.cwd)
+    await waitFor(() => h.entries("start")[0])
+    // The close is held, the way a teardown that takes a while is: `endSpare` terminates first,
+    // so without the wait the replacement starts while this tree is still being verified.
+    const spare = spareOf(h)
+    if (spare === undefined) throw new Error("the spare must be there before a session spawns")
+    const real = spare.close.bind(spare)
+    let release = () => {}
+    const held = new Promise<void>((resolve) => (release = resolve))
+    spare.close = async () => {
+      await held
+      return real()
+    }
+
+    expect(await firstTurn(h, "session-1", "one")).toBe("one")
+    await waitFor(() => (h.events.some((event) => event.event === "child.spare-retired") ? true : undefined))
+    // The slot is empty while that close is pending, and nothing is started into it.
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(spareTrace(h)).toEqual({ adopted: 0, started: 1, warmed: 1, retired: 1 })
+
+    release()
+    // The spare's own child is the third this instance started: the one it retired, the child
+    // the turn spawned, and this replacement.
+    expect(await waitFor(() => h.entries("start")[2])).toBeDefined()
+    expect(spareTrace(h)).toEqual({ adopted: 0, started: 1, warmed: 2, retired: 1 })
+    await h.dispose()
+  })
+
+  // §3.1, §3.5: dispose ends every tree of this instance, and the continuation that closes a
+  // displaced spare is still one of them. It may not warm after the instance is gone: nothing
+  // would adopt that child, and the host is tearing the rest down beside it.
+  test("a close that settles after dispose warms nothing", async () => {
+    const elsewhere = join(mkdtempSync(join(tmpdir(), "vibe-elsewhere-")), "work")
+    mkdirSync(elsewhere, { recursive: true })
+    const h = harness({ turns: [[{ text: "one" }]] }, { directory: async () => elsewhere })
+    h.sessions.warm(h.cwd)
+    await waitFor(() => h.entries("start")[0])
+    const spare = spareOf(h)
+    if (spare === undefined) throw new Error("the spare must be there before a session spawns")
+    const real = spare.close.bind(spare)
+    let release = () => {}
+    const held = new Promise<void>((resolve) => (release = resolve))
+    spare.close = async () => {
+      await held
+      return real()
+    }
+
+    expect(await firstTurn(h, "session-1", "one")).toBe("one")
+    await waitFor(() => (h.events.some((event) => event.event === "child.spare-retired") ? true : undefined))
+    // Teardown joins the same close, so it waits for the release too.
+    const disposing = h.dispose()
+    release()
+    await disposing
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(spareTrace(h)).toEqual({ adopted: 0, started: 1, warmed: 1, retired: 1 })
+    expect(running()).toBe(0)
+  })
+
+  // The same gap from the other side: a second spawn asks for a spare while the displaced one is
+  // still closing. The newest spawn is where the slot belongs, and the instance still ends with
+  // one spare rather than one per ask.
+  test("a spawn during that close starts no second spare", async () => {
+    const first = join(mkdtempSync(join(tmpdir(), "vibe-first-")), "work")
+    const second = join(mkdtempSync(join(tmpdir(), "vibe-second-")), "work")
+    mkdirSync(first, { recursive: true })
+    mkdirSync(second, { recursive: true })
+    const h = harness(
+      { turns: [[{ text: "one" }], [{ text: "two" }]] },
+      { directory: async (sessionID) => (sessionID === "session-1" ? first : second) },
+    )
+    h.sessions.warm(h.cwd)
+    await waitFor(() => h.entries("start")[0])
+    const spare = spareOf(h)
+    if (spare === undefined) throw new Error("the spare must be there before a session spawns")
+    const real = spare.close.bind(spare)
+    let release = () => {}
+    const held = new Promise<void>((resolve) => (release = resolve))
+    spare.close = async () => {
+      await held
+      return real()
+    }
+
+    // Two sessions spawn in two directories while that close is pending: each has to move the
+    // slot, and neither may start a spare beside the tree still being closed.
+    expect(await firstTurn(h, "session-1", "one")).toBe("one")
+    expect(await firstTurn(h, "session-2", "two")).toBe("two")
+    expect(h.events.filter((event) => event.event === "child.spare-retired")).toHaveLength(1)
+    expect(spareTrace(h)).toEqual({ adopted: 0, started: 2, warmed: 1, retired: 1 })
+
+    release()
+    // One replacement, not one per ask: the fourth child this instance started is the only one
+    // standing idle beside the two session children.
+    expect(await waitFor(() => h.entries("start")[3])).toBeDefined()
+    expect(spareTrace(h)).toEqual({ adopted: 0, started: 2, warmed: 2, retired: 1 })
+    expect(running()).toBe(3)
+    await h.dispose()
+  })
+
   // Two first turns racing for one spare: exactly one adopts it, and neither discards the other's
   // chance at the one warmed behind the adoption (§3.1 keeps at most one idle spare per instance).
   test("two sessions racing for one spare adopt it once and leave one behind", async () => {

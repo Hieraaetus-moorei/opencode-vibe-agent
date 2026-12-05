@@ -689,6 +689,11 @@ export class Sessions {
   /** The one pre-started child this instance holds, until a session adopts it (§3.1). */
   private spare?: Spare
   /**
+   * The spare whose tree is still being closed. The instance holds one idle child at a time, so
+   * the replacement waits for the tree it displaced rather than standing beside it (§3.1).
+   */
+  private displaced?: Promise<void>
+  /**
    * Whether this instance was asked for a pre-started child at all. The plugin asks once, at
    * activation and only while its `prestart` option is on, so an instance nobody asked never
    * starts a spare on any path — a session's own spawn included (§3.1).
@@ -1676,11 +1681,11 @@ export class Sessions {
 
   /**
    * Keeps the one spare where sessions actually spawn (§3.1). A session whose directory has no
-   * spare spawns — and this is what keeps the next one from having to: a spare warmed for
-   * another directory is ended through the same termination a session's child gets, and one is
-   * started for the directory that just spawned. A spare that exits, or whose handshake fails,
-   * is not replaced here: that is the next real spawn's job, so a runtime that keeps dying is
-   * not restarted in a loop.
+   * spare spawns — and this is what keeps the next one from having to: a spare warmed for another
+   * directory is ended through the same termination a session's child gets, and one is started for
+   * the directory that just spawned once that teardown has settled. A spare that exits, or whose
+   * handshake fails, is not replaced here: that is the next real spawn's job, so a runtime that
+   * keeps dying is not restarted in a loop.
    */
   private followSpare(cwd: string): void {
     if (!this.spareWanted) return
@@ -1688,15 +1693,36 @@ export class Sessions {
     if (spare !== undefined && !sameDirectory(spare.cwd, cwd)) {
       this.spare = undefined
       this.note("child.spare-retired", { cwd: spare.cwd, for: cwd })
-      this.endSpare(spare)
+      this.displace(spare, cwd)
+      return
     }
     this.warm(cwd)
+  }
+
+  /**
+   * Ends a displaced spare and starts the replacement only after its close has settled, either
+   * outcome (§3.1, §3.5): two trees standing beside each other for as long as a teardown takes is
+   * what one idle child is not. The wait costs the turn nothing — its spawn already returned — and
+   * it is the same wait a session's next child takes on `entry.closing`.
+   */
+  private displace(spare: Spare, cwd: string): void {
+    const closing = this.endSpare(spare)
+    this.displaced = closing
+    void closing.then(() => {
+      if (this.displaced === closing) this.displaced = undefined
+      // An ask that arrived during the gap is answered here, out of the directory the last spawn
+      // left behind, and never beside the tree this close was ending.
+      this.warm(cwd)
+    })
   }
 
   /**
    * Starts one spare child for `cwd`, so the first turn of a session there does not wait
    * for the runtime to boot (§3.1). Nothing happens while this instance already holds a
    * spare, after dispose, or with no runtime to start.
+   *
+   * An ask that arrives while a displaced spare is still closing starts nothing: that close's
+   * continuation warms instead, so the instance never holds two (§3.1).
    *
    * The child is contained by `AcpClient.start` before anything is sent, exactly as a
    * spawned child is, and `stopAll(this.owner)` in `dispose` ends it. A child that cannot
@@ -1708,6 +1734,10 @@ export class Sessions {
     // The call is the ask (`prestart`), so an instance that never gets one starts no spare
     // anywhere: `followSpare` reads this.
     this.spareWanted = true
+    // A displaced spare's tree is still being closed. This ask is answered by that close's own
+    // continuation: starting here would stand a second idle child beside the one being ended, and
+    // the continuation is what keeps it to one.
+    if (this.displaced !== undefined) return
     const launcher = this.options.launcher
     if (this.spare !== undefined || this.disposed || launcher.binary === undefined) return
     // Declared before the client so its callbacks can name it: they read `spare.target`,
@@ -1797,7 +1827,7 @@ export class Sessions {
     if (spare?.client !== client) return
     this.spare = undefined
     this.note("child.spare-exited", { cwd: spare.cwd })
-    this.endSpare(spare)
+    void this.endSpare(spare)
   }
 
   /**
@@ -1805,10 +1835,14 @@ export class Sessions {
    * leave a tree behind, and one this instance will not adopt is a tree it has to end. The
    * outcome is reported as a session's is, so a teardown that cannot be confirmed is visible
    * wherever it happens.
+   *
+   * The answer is that teardown, settled either way, so a caller that must not start a
+   * replacement beside it can wait: a pile of trees that could not be confirmed is still more
+   * than the one idle child this instance keeps, and two starting at once only obscures it.
    */
-  private endSpare(spare: Spare): void {
+  private endSpare(spare: Spare): Promise<void> {
     spare.client.terminate()
-    void spare.client.close().then(
+    return spare.client.close().then(
       (teardown) => {
         if (!teardown.confirmed) this.note("teardown.unconfirmed", { cwd: spare.cwd, note: teardown.note })
       },
