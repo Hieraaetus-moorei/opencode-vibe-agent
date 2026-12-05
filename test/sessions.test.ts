@@ -2030,6 +2030,49 @@ describe("A9 streaming and usage", () => {
     await second.dispose()
   })
 
+  // §3.6: a snapshot measured with no baseline has no output of its own — how much of the
+  // session's output was already counted is what the missing counters would have said — while
+  // the bracket still measures the final call's prompt. The reply carries exactly this turn's
+  // output, so it fills that one number instead of the turn reporting a prompt and no output.
+  test("a snapshot with no baseline still reports the output its reply measured", async () => {
+    const storage = new MemoryStorage()
+    const first = harness({ turns: [[{ text: "a" }]] }, { storage })
+    await driveTurn(first.sessions, { prompt: userPrompt("one") })
+    await first.dispose()
+
+    // The reopened session reports no counters, so this turn's first snapshot is its only
+    // baseline and cannot be subtracted from. Its two snapshots still bracket the final call:
+    // prompt 1,100 − 1,000, output 107 − 100, and `used` says one call of 100 + 7.
+    const second = harness(
+      {
+        load: { omitCounters: true },
+        usages: [
+          { inputTokens: 1_100, outputTokens: 7 },
+          { inputTokens: 1_200, outputTokens: 5 },
+        ],
+        turns: [
+          [
+            { usage: { promptTokens: 1_000, completionTokens: 100 } },
+            { usage: { promptTokens: 1_100, completionTokens: 107, used: 107 } },
+            { text: "b" },
+          ],
+          [{ usage: { promptTokens: 1_200, completionTokens: 112, used: 105 } }, { text: "c" }],
+        ],
+      },
+      { storage },
+    )
+    const result = await driveTurn(second.sessions, { prompt: conversation("one", "two") })
+    expect(finish(result)!.usage.inputTokens.total).toBe(100)
+    expect(finish(result)!.usage.outputTokens.total).toBe(7)
+
+    // The counters that turn ended on are the next turn's baseline, so it reports its own
+    // growth — 112 − 107 — and the reply's seven are not charged a second time.
+    const third = await driveTurn(second.sessions, { prompt: conversation("one", "two", "three") })
+    expect(finish(third)!.usage.inputTokens.total).toBe(100)
+    expect(finish(third)!.usage.outputTokens.total).toBe(5)
+    await second.dispose()
+  })
+
 describe("stop reasons", () => {
   const rows: ReadonlyArray<[string | undefined, FinishReason]> = [
     ["end_turn", "stop"],

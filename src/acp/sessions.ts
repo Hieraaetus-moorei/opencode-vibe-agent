@@ -75,8 +75,8 @@ import {
   countsFromUpdate,
   finishReason,
   lastCallUsage,
-  outputUsage,
   sameCounts,
+  withOutput,
   type Counts,
   type TurnEvent,
 } from "../model/convert.ts"
@@ -1494,16 +1494,18 @@ export class Sessions {
       // entry's copy away with the child, so `retire` leaves it on the turn (§3.6).
       const baseline = live.baseline ?? entry.baseline
       // The reply holds that turn's own delta, never the session's counters
-      // (`vibe/acp/agent.py:1906-1914`), so it can only speak for the output of a turn
-      // that reported no snapshot at all.
+      // (`vibe/acp/agent.py:1906-1914`), so output is the only number it can speak for — and it
+      // is the only measurement of that number when the snapshot has none. A turn after a
+      // retirement keeps the final call's prompt from its bracket while the counters it was
+      // loaded with said nothing to subtract from, and reporting one without the other drops a
+      // number the reply carried (§3.6).
+      const reply = countsFromResponse(response?.usage)
       const snapshot = lastCallUsage(cumulative, live.before, live.context, baseline)
-      const usage = snapshot ?? outputUsage(countsFromResponse(response?.usage)) ?? EMPTY_USAGE
+      const fromReply = snapshot?.outputTokens.total === undefined ? reply?.output : undefined
+      const usage = withOutput(snapshot, fromReply) ?? EMPTY_USAGE
       // What the reply counted is measured from the same cumulative counters as a snapshot,
       // so it is accounted for in the baseline: the snapshot that arrives next then finds
-      // those tokens already reported instead of charging them a second time (§3.6). A turn
-      // that reported no snapshot has no other baseline to move, which is why only that path
-      // advances one.
-      const fromReply = snapshot === undefined ? usage.outputTokens.total : undefined
+      // those tokens already reported instead of charging them a second time (§3.6).
       const advanced =
         fromReply === undefined || baseline === undefined
           ? baseline
