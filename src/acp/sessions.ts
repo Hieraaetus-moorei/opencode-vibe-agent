@@ -2133,14 +2133,10 @@ export class Sessions {
       // than left to the eventual await, so a turn refused on the identity does not leave one
       // behind as an unhandled rejection.
       const identity = client.readIdentity(sessionId)
-      const account = client.readAccount(sessionId).then(
-        (value) => ({ ok: true as const, value }),
-        (error: unknown) => ({ ok: false as const, error }),
-      )
+      const account = client.readAccount(sessionId)
+      void account.catch(() => {})
       requireIdentity(await identity)
-      const answer = await account
-      if (!answer.ok) throw answer.error
-      decideAllowance(answer.value)
+      decideAllowance(await account)
     } catch (error) {
       if (live.fenced.value) throw cancelled()
       if (error instanceof Refused) throw error

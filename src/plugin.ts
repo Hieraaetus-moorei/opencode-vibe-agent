@@ -487,17 +487,15 @@ export function catalogueRefresh(input: {
   if (input.discovered.models.length === 0) return undefined
   const changed =
     JSON.stringify([input.discovered.models, input.discovered.image]) !== JSON.stringify([input.catalog, input.image])
-  return {
-    row: {
-      models: input.discovered.models,
-      image: input.discovered.image,
-      fetched: input.now,
-      v: CATALOG_VERSION,
-      binary: input.runtime.binary,
-      ...(input.runtime.version === undefined ? {} : { version: input.runtime.version }),
-    },
-    changed,
+  const row = {
+    models: input.discovered.models,
+    image: input.discovered.image,
+    fetched: input.now,
+    v: CATALOG_VERSION,
+    binary: input.runtime.binary,
   }
+  const version = input.runtime.version
+  return { row: version === undefined ? row : { ...row, version }, changed }
 }
 
 /**

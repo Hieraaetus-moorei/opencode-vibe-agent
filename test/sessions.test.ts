@@ -48,7 +48,7 @@ function count(h: Harness, kind: string): number {
 /** Storage that counts its durable writes, so a turn's row writes are the test's to state. */
 class Writing extends MemoryStorage {
   sets = 0
-  override async set(key: string, value: unknown): Promise<void> {
+  override async set(key: string, value: Parameters<MemoryStorage["set"]>[1]): Promise<void> {
     this.sets += 1
     return super.set(key, value)
   }
