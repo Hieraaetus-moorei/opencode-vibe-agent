@@ -253,12 +253,12 @@ sight, settled on completion), a `plan` as a `todowrite`, usage. OpenCode's todo
 so its `todos` carry each entry's `content` and `status` (`packages/tui/src/util/todo.ts`). The `usage_update` `_meta`
 counters are cumulative for the session; `PromptResponse.usage` is that turn's own delta, because Vibe subtracts the
 turn's `at_start` before answering (`vibe/acp/agent.py:1043,1906-1914`). A turn's numbers therefore come from its
-snapshots, and the reply speaks only for the output of a turn that reported none. A turn reports two different kinds of
+snapshots, and the reply speaks only for output, when the snapshots carry none. A turn reports two different kinds of
 number, because OpenCode reads two different things from one message.
 
 `outputTokens` is the turn's accumulated output: the difference from a baseline, tolerant of absent counters, errors
 and resets. The baseline is a known zero at `session/new` and whatever counters a `session/load` reports; a reopened
-session that reports none leaves that turn's numbers unknown instead of charging the whole session to one message.
+session that reports none leaves the output baseline unknown instead of charging the whole session to one message, and that turn's output is the one its reply measured.
 Output does not repeat from call to call, so this is also its consumption. A turn that reported no snapshot is counted
 from what its reply reported — Vibe measures that reply from the same cumulative counters — and that number is added to
 the baseline, so the snapshot arriving next finds it accounted for rather than charging it again.
@@ -310,8 +310,7 @@ parent that is a link, a file or another user's is neither swept nor entered, an
 `vibe-agent-discovery-*` directory 0.1.1 created, so an unusable parent never costs a provider. A host that exited
 mid-refresh therefore costs one empty directory, and only until the next refresh. Removing that directory retries,
 because Bun's `fs.rmSync` ignores `maxRetries` and `retryDelay` (`src/temp.ts`), and the wait between attempts is a
-timer: a blocking sleep there froze the host's event loop for as long as a child took to let go, which is exactly the
-window this removal exists for. The timers are unref'd, so a retry never holds the process open, and the backoff is
+timer, so the host's event loop keeps running while a child lets go. The timers are unref'd, so a retry never holds the process open, and the backoff is
 bounded at 750 ms across five attempts. Discovery awaits the removal before it reports, so a catalogue is never handed
 out beside a teardown still in flight.
 

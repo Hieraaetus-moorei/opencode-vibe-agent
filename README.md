@@ -384,8 +384,7 @@ rejection cancels the step. The plugin never answers a session or permanent gran
 
 **A Vibe tool outside that table asks once per call.** It reaches OpenCode as the generic `vibe` action, with the
 tool's own name as the resource, so with no rule for it OpenCode asks every time the tool is invoked — a prompt per
-call for a tool Vibe uses in a loop. A rule whose resource is `*` covers them all, the form `tools/acceptance` uses to
-allow a tool in an unattended run:
+call for a tool Vibe uses in a loop. A rule whose resource is `*` covers them all:
 
 ```json
 { "permissions": [{ "action": "vibe", "resource": "*", "effect": "allow" }] }
