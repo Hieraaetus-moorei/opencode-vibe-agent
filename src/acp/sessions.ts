@@ -694,6 +694,13 @@ export class Sessions {
    */
   private displaced?: Promise<void>
   /**
+   * The directory of the last child this instance actually spawned, if any. The pre-start belongs
+   * where the sessions are, so a later ask warms this place instead of the one it names: the
+   * plugin asks at activation, and a catalogue refresh can defer that ask until after a first
+   * turn has spawned somewhere else (§3.1).
+   */
+  private spawned?: string
+  /**
    * Whether this instance was asked for a pre-started child at all. The plugin asks once, at
    * activation and only while its `prestart` option is on, so an instance nobody asked never
    * starts a spare on any path — a session's own spawn included (§3.1).
@@ -1674,7 +1681,9 @@ export class Sessions {
     // The child is established, so this turn's directory is where this instance is serving: the
     // idle spare follows it (§3.1). Never before that point — a spare warmed beside a spawn that
     // then fails its handshake would be a second process next to a refusal — and never for an
-    // instance nobody asked for one.
+    // instance nobody asked for one. The directory is kept even when no spare is wanted yet: the
+    // plugin's own ask can arrive long after, and it must then warm this place.
+    this.spawned = entry.cwd
     this.followSpare(entry.cwd)
     return client
   }
@@ -1721,8 +1730,11 @@ export class Sessions {
    * for the runtime to boot (§3.1). Nothing happens while this instance already holds a
    * spare, after dispose, or with no runtime to start.
    *
-   * An ask that arrives while a displaced spare is still closing starts nothing: that close's
-   * continuation warms instead, so the instance never holds two (§3.1).
+   * `cwd` is where the ask came from — the location's directory, at activation — and a child
+   * this instance spawned since then is where its sessions actually are, so that directory wins:
+   * a catalogue refresh can defer the ask until after a first turn has spawned elsewhere (§3.1).
+   * An ask that arrives while a displaced spare is still closing starts nothing either; that
+   * close's continuation warms the place above instead, so the instance never holds two.
    *
    * The child is contained by `AcpClient.start` before anything is sent, exactly as a
    * spawned child is, and `stopAll(this.owner)` in `dispose` ends it. A child that cannot
@@ -1734,9 +1746,12 @@ export class Sessions {
     // The call is the ask (`prestart`), so an instance that never gets one starts no spare
     // anywhere: `followSpare` reads this.
     this.spareWanted = true
+    // Where the sessions actually are, once one has spawned here. The ask names the location's
+    // directory, and a deferred one can arrive after a first turn spawned somewhere else (§3.1).
+    const place = this.spawned ?? cwd
     // A displaced spare's tree is still being closed. This ask is answered by that close's own
-    // continuation: starting here would stand a second idle child beside the one being ended, and
-    // the continuation is what keeps it to one.
+    // continuation, which reads `spawned` then: starting here would stand a second idle child
+    // beside the one being ended, and the continuation is what keeps it to one.
     if (this.displaced !== undefined) return
     const launcher = this.options.launcher
     if (this.spare !== undefined || this.disposed || launcher.binary === undefined) return
@@ -1747,7 +1762,7 @@ export class Sessions {
       const client = AcpClient.start({
         binary: launcher.binary,
         args: launcher.args,
-        cwd,
+        cwd: place,
         env: launcher.env,
         owner: this.owner,
         seam: launcher.seam,
@@ -1773,12 +1788,12 @@ export class Sessions {
       // An unadopted spare's failure is read by `adopt`, if a session ever asks for it.
       // Rejecting here with no adopter would be an unhandled rejection, not a diagnosis.
       void ready.catch(() => {})
-      spare = { client, cwd, ready }
+      spare = { client, cwd: place, ready }
       this.spare = spare
-      this.note("child.warmed", { cwd })
+      this.note("child.warmed", { cwd: place })
       client.onExit(() => this.spareExited(client))
     } catch (error) {
-      this.note("child.spare-failed", { cwd, reason: error instanceof Error ? error.message : String(error) })
+      this.note("child.spare-failed", { cwd: place, reason: error instanceof Error ? error.message : String(error) })
     }
   }
 

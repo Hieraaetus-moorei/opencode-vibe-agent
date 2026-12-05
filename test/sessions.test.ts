@@ -1395,6 +1395,28 @@ describe("the pre-started spare", () => {
     await h.dispose()
   })
 
+  // §3.1: the pre-start is asked once at activation, and only after the catalogue refresh when
+  // that refresh is what is running. A session that spawns while the ask is still pending decides
+  // where the spare belongs, so the ask may not warm the location's directory over it.
+  test("a warm that arrives after a spawn starts the spare where that session spawned", async () => {
+    const elsewhere = join(mkdtempSync(join(tmpdir(), "vibe-elsewhere-")), "work")
+    mkdirSync(elsewhere, { recursive: true })
+    const h = harness({ turns: [[{ text: "one" }], [{ text: "two" }]] }, { directory: async () => elsewhere })
+
+    // Nobody has asked for a spare yet: the plugin's ask is behind its refresh.
+    expect(await firstTurn(h, "session-1", "one")).toBe("one")
+    expect(spareTrace(h)).toEqual({ adopted: 0, started: 1, warmed: 0, retired: 0 })
+
+    // The ask names the activation directory, and this instance is serving elsewhere.
+    h.sessions.warm(h.cwd)
+    expect(await waitFor(() => h.entries("start")[1])).toBeDefined()
+
+    // So the session there adopts the spare rather than spawning a second child.
+    expect(await firstTurn(h, "session-2", "two")).toBe("two")
+    expect(spareTrace(h)).toEqual({ adopted: 1, started: 1, warmed: 2, retired: 0 })
+    await h.dispose()
+  })
+
   // §3.1: the instance holds at most one idle child. A spare displaced by a spawn elsewhere is
   // closed first, and only then is one started for the directory that spawned — otherwise two
   // trees stand beside each other for as long as the teardown takes.
@@ -1469,7 +1491,7 @@ describe("the pre-started spare", () => {
     mkdirSync(first, { recursive: true })
     mkdirSync(second, { recursive: true })
     const h = harness(
-      { turns: [[{ text: "one" }], [{ text: "two" }]] },
+      { turns: [[{ text: "one" }], [{ text: "two" }], [{ text: "three" }]] },
       { directory: async (sessionID) => (sessionID === "session-1" ? first : second) },
     )
     h.sessions.warm(h.cwd)
@@ -1492,11 +1514,16 @@ describe("the pre-started spare", () => {
     expect(spareTrace(h)).toEqual({ adopted: 0, started: 2, warmed: 1, retired: 1 })
 
     release()
-    // One replacement, not one per ask: the fourth child this instance started is the only one
-    // standing idle beside the two session children.
+    // One replacement, not one per ask, and in the directory that spawned last: the fourth child
+    // this instance started is the only one standing idle beside the two session children.
     expect(await waitFor(() => h.entries("start")[3])).toBeDefined()
     expect(spareTrace(h)).toEqual({ adopted: 0, started: 2, warmed: 2, retired: 1 })
-    expect(running()).toBe(3)
+
+    // The session there adopts it, rather than spawning beside it: three session children, one of
+    // them the adopted spare, and the spare the adoption warms behind it.
+    expect(await firstTurn(h, "session-3", "three")).toBe("three")
+    expect(spareTrace(h)).toEqual({ adopted: 1, started: 2, warmed: 3, retired: 1 })
+    expect(running()).toBe(4)
     await h.dispose()
   })
 
