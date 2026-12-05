@@ -1186,6 +1186,41 @@ describe("the pre-started spare", () => {
     return (sessions as { spare?: { readonly client: SpareClient } }).spare?.client
   }
 
+  /**
+   * Holds the spare's own close open until the returned release is called, the way a teardown that
+   * takes a while does: `endSpare` terminates first, so what the release opens is the window the
+   * replacement must not start in.
+   */
+  function holdClose(h: Harness): () => void {
+    const spare = spareOf(h)
+    if (spare === undefined) throw new Error("the spare must be there before it can be displaced")
+    const real = spare.close.bind(spare)
+    let release = () => {}
+    const held = new Promise<void>((resolve) => (release = resolve))
+    spare.close = async () => {
+      await held
+      return real()
+    }
+    return release
+  }
+
+  /**
+   * One spare warmed for the harness's own directory, and one session spawned elsewhere with that
+   * spare's close held open: the slot has been displaced and its replacement is still pending.
+   */
+  async function displacedElsewhere(): Promise<{ readonly h: Harness; readonly release: () => void }> {
+    const elsewhere = join(mkdtempSync(join(tmpdir(), "vibe-elsewhere-")), "work")
+    mkdirSync(elsewhere, { recursive: true })
+    const h = harness({ turns: [[{ text: "one" }]] }, { directory: async () => elsewhere })
+    h.sessions.warm(h.cwd)
+    await waitFor(() => h.entries("start")[0])
+    const release = holdClose(h)
+
+    expect(await firstTurn(h, "session-1", "one")).toBe("one")
+    await waitFor(() => (h.events.some((event) => event.event === "child.spare-retired") ? true : undefined))
+    return { h, release }
+  }
+
   /** What the instance says about the children a case arranged, as its trace counts them. */
   function spareTrace(h: Harness) {
     const count = (event: string) => h.events.filter((entry) => entry.event === event).length
@@ -1421,25 +1456,7 @@ describe("the pre-started spare", () => {
   // closed first, and only then is one started for the directory that spawned — otherwise two
   // trees stand beside each other for as long as the teardown takes.
   test("the replacement spare starts only once the displaced one's close has settled", async () => {
-    const elsewhere = join(mkdtempSync(join(tmpdir(), "vibe-elsewhere-")), "work")
-    mkdirSync(elsewhere, { recursive: true })
-    const h = harness({ turns: [[{ text: "one" }]] }, { directory: async () => elsewhere })
-    h.sessions.warm(h.cwd)
-    await waitFor(() => h.entries("start")[0])
-    // The close is held, the way a teardown that takes a while is: `endSpare` terminates first,
-    // so without the wait the replacement starts while this tree is still being verified.
-    const spare = spareOf(h)
-    if (spare === undefined) throw new Error("the spare must be there before a session spawns")
-    const real = spare.close.bind(spare)
-    let release = () => {}
-    const held = new Promise<void>((resolve) => (release = resolve))
-    spare.close = async () => {
-      await held
-      return real()
-    }
-
-    expect(await firstTurn(h, "session-1", "one")).toBe("one")
-    await waitFor(() => (h.events.some((event) => event.event === "child.spare-retired") ? true : undefined))
+    const { h, release } = await displacedElsewhere()
     // The slot is empty while that close is pending, and nothing is started into it.
     await new Promise((resolve) => setTimeout(resolve, 50))
     expect(spareTrace(h)).toEqual({ adopted: 0, started: 1, warmed: 1, retired: 1 })
@@ -1456,23 +1473,7 @@ describe("the pre-started spare", () => {
   // displaced spare is still one of them. It may not warm after the instance is gone: nothing
   // would adopt that child, and the host is tearing the rest down beside it.
   test("a close that settles after dispose warms nothing", async () => {
-    const elsewhere = join(mkdtempSync(join(tmpdir(), "vibe-elsewhere-")), "work")
-    mkdirSync(elsewhere, { recursive: true })
-    const h = harness({ turns: [[{ text: "one" }]] }, { directory: async () => elsewhere })
-    h.sessions.warm(h.cwd)
-    await waitFor(() => h.entries("start")[0])
-    const spare = spareOf(h)
-    if (spare === undefined) throw new Error("the spare must be there before a session spawns")
-    const real = spare.close.bind(spare)
-    let release = () => {}
-    const held = new Promise<void>((resolve) => (release = resolve))
-    spare.close = async () => {
-      await held
-      return real()
-    }
-
-    expect(await firstTurn(h, "session-1", "one")).toBe("one")
-    await waitFor(() => (h.events.some((event) => event.event === "child.spare-retired") ? true : undefined))
+    const { h, release } = await displacedElsewhere()
     // Teardown joins the same close, so it waits for the release too.
     const disposing = h.dispose()
     release()
@@ -1491,24 +1492,16 @@ describe("the pre-started spare", () => {
     mkdirSync(first, { recursive: true })
     mkdirSync(second, { recursive: true })
     const h = harness(
-      { turns: [[{ text: "one" }], [{ text: "two" }], [{ text: "three" }]] },
+      { turns: [[{ text: "left" }], [{ text: "two" }], [{ text: "three" }]] },
       { directory: async (sessionID) => (sessionID === "session-1" ? first : second) },
     )
     h.sessions.warm(h.cwd)
     await waitFor(() => h.entries("start")[0])
-    const spare = spareOf(h)
-    if (spare === undefined) throw new Error("the spare must be there before a session spawns")
-    const real = spare.close.bind(spare)
-    let release = () => {}
-    const held = new Promise<void>((resolve) => (release = resolve))
-    spare.close = async () => {
-      await held
-      return real()
-    }
+    const release = holdClose(h)
 
     // Two sessions spawn in two directories while that close is pending: each has to move the
     // slot, and neither may start a spare beside the tree still being closed.
-    expect(await firstTurn(h, "session-1", "one")).toBe("one")
+    expect(await firstTurn(h, "session-1", "left")).toBe("left")
     expect(await firstTurn(h, "session-2", "two")).toBe("two")
     expect(h.events.filter((event) => event.event === "child.spare-retired")).toHaveLength(1)
     expect(spareTrace(h)).toEqual({ adopted: 0, started: 2, warmed: 1, retired: 1 })
@@ -2168,14 +2161,22 @@ describe("A9 streaming and usage", () => {
     await h.dispose()
   })
 
-  // §3.6: the baseline is a measurement. A session reopened with no counters has none, so its
-  // first turn's numbers are unknown — never the whole session charged to one message.
-  test("a reopened session that reports no counters leaves the turn's usage unknown", async () => {
+  /**
+   * The storage a session's row is already in, written by an instance that has since retired: what
+   * a second instance's `session/load` replays.
+   */
+  async function savedRow(): Promise<MemoryStorage> {
     const storage = new MemoryStorage()
     const first = harness({ turns: [[{ text: "a" }]] }, { storage })
     await driveTurn(first.sessions, { prompt: userPrompt("one") })
     await first.dispose()
+    return storage
+  }
 
+  // §3.6: the baseline is a measurement. A session reopened with no counters has none, so its
+  // first turn's numbers are unknown — never the whole session charged to one message.
+  test("a reopened session that reports no counters leaves the turn's usage unknown", async () => {
+    const storage = await savedRow()
     // The same storage, a new plugin instance: the saved session is reopened and reports
     // neither a `usage_update` during the load nor one this turn.
     const second = harness(
@@ -2201,11 +2202,7 @@ describe("A9 streaming and usage", () => {
   // the bracket still measures the final call's prompt. The reply carries exactly this turn's
   // output, so it fills that one number instead of the turn reporting a prompt and no output.
   test("a snapshot with no baseline still reports the output its reply measured", async () => {
-    const storage = new MemoryStorage()
-    const first = harness({ turns: [[{ text: "a" }]] }, { storage })
-    await driveTurn(first.sessions, { prompt: userPrompt("one") })
-    await first.dispose()
-
+    const storage = await savedRow()
     // The reopened session reports no counters, so this turn's first snapshot is its only
     // baseline and cannot be subtracted from. Its two snapshots still bracket the final call:
     // prompt 1,100 − 1,000, output 107 − 100, and `used` says one call of 100 + 7.
