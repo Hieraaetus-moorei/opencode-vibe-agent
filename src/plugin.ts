@@ -18,7 +18,7 @@
 import { randomUUID } from "node:crypto"
 import { fileURLToPath } from "node:url"
 import { Model, Plugin, Provider } from "@opencode/plugin/effect"
-import { Effect, Stream, type Scope } from "effect"
+import { Cause, Effect, Exit, Stream, type Scope } from "effect"
 import {
   AGENT_HEADER,
   commandText,
@@ -222,15 +222,6 @@ export default Plugin.define({
       // What this runtime accepts, as its own `initialize` reported it. A cache
       // written before the flag existed is text-only until discovery runs again.
       let image = cached?.image === true
-      // A resolved runtime with neither a cache nor a discovered model registers the
-      // provider with an empty list, which reads as healthy. One line says why nothing
-      // is selectable without waiting for a refresh to fail (§3.7).
-      if (resolved.runtime !== undefined && catalog.length === 0 && cached === undefined) {
-        console.error(
-          "[vibe-agent] catalog.empty the runtime is present but discovery returned no models; " +
-            "the provider registers no model",
-        )
-      }
       yield* ctx.provider.transform((editor) => {
         editor.add({
           info: {
@@ -384,11 +375,10 @@ export default Plugin.define({
             limits: readLimits({ env }),
             signal: discovery.signal,
           })
-            // A refresh that fails publishes no provider and therefore no route, and
-            // the outer catch below is silent by design, so these two lines are the
-            // only trace such an activation leaves (ARCHITECTURE §3.7). The failure
-            // line is therefore produced for every error, never only for the shapes
-            // `discoveryFailureLine` names.
+            // A refresh that fails publishes no provider and therefore no route, and the
+            // catch below is silent by design, so this line is the only trace such a
+            // failure leaves (ARCHITECTURE §3.7). It is produced for every error, never
+            // only for the shapes `discoveryFailureLine` names.
             .then((found) => {
               if (found.warning) console.error(`[vibe-agent] discovery.cleanup ${sanitize(found.warning)}`)
               return found
@@ -399,15 +389,31 @@ export default Plugin.define({
               throw error
             }),
         )
-        if (discovered.models.length === 0) return
+        // The case that registers a provider with no model and, until now, said nothing:
+        // a discovery that ran and named none. Activation cannot report it, because there
+        // the same condition is "no cache yet", which is the ordinary first start.
+        if (discovered.models.length === 0) {
+          console.error(catalogEmptyLine())
+          return
+        }
         if (JSON.stringify([discovered.models, discovered.image]) === JSON.stringify([catalog, image])) return
         catalog = [...discovered.models]
         image = discovered.image
-        yield* ctx.storage.set(
-          STORAGE_CATALOG,
-          { models: discovered.models, image: discovered.image, fetched: Date.now(), v: CATALOG_VERSION } as never,
+        // Persisting and reloading are what a successful discovery can still fail at, and
+        // the catch around this refresh is silent: an exit keeps the reason, so a failure
+        // reads as one line instead of disappearing (§3.7).
+        const published = yield* Effect.exit(
+          Effect.gen(function* () {
+            yield* ctx.storage.set(
+              STORAGE_CATALOG,
+              { models: discovered.models, image: discovered.image, fetched: Date.now(), v: CATALOG_VERSION } as never,
+            )
+            yield* ctx.provider.reload()
+          }),
         )
-        yield* ctx.provider.reload()
+        if (Exit.isFailure(published) && (Cause.hasFails(published.cause) || Cause.hasDies(published.cause))) {
+          console.error(catalogPublishLine(Cause.squash(published.cause)))
+        }
       }).pipe(Effect.catchCause(() => Effect.void))
       // Only a missing or stale cache is refreshed; a fresh one is served as is. The spare
       // starts after that fiber finishes rather than beside it: discovery boots a runtime of
@@ -421,6 +427,9 @@ export default Plugin.define({
     }).pipe(Effect.orDie),
 })
 
+/** The marker every failed discovery carries, and what the empty-reason check measures against. */
+const FAILED = "[vibe-agent] discovery.failed "
+
 /**
  * What a refresh reports when discovery fails (ARCHITECTURE §3.7). A refresh aborted
  * by teardown is rejected with the same shape as a broken child — the finalizer aborts
@@ -433,7 +442,7 @@ export function discoveryFailureLine(error: unknown, stopped: boolean): string |
   if (stopped) return undefined
   const reason = error instanceof Error ? error.message : String(error)
   const cause = (error as { cause?: { message?: string } }).cause?.message
-  return `[vibe-agent] discovery.failed ${sanitize(cause ? `${reason} <- ${cause}` : reason)}`
+  return `${FAILED}${sanitize(cause ? `${reason} <- ${cause}` : reason)}`
 }
 
 /**
@@ -442,7 +451,8 @@ export function discoveryFailureLine(error: unknown, stopped: boolean): string |
  * reports exactly one line: `discoveryFailureLine` when it can read the cause, and
  * otherwise a bounded generic line carrying `sanitize(cause, 400)` — a null-prototype
  * rejection or a throwing `cause`/`toString` must never vanish into the silent catch
- * around the refresh, which is otherwise the only trace an empty provider leaves.
+ * around the refresh. A reason that is empty or only whitespace counts as unreadable
+ * too: `new Error("")` would otherwise log `discovery.failed ` and name nothing.
  */
 export function discoveryFailureLog(cause: unknown, stopped: boolean): string | undefined {
   if (stopped) return undefined
@@ -454,8 +464,37 @@ export function discoveryFailureLog(cause: unknown, stopped: boolean): string | 
     // decides what is printable and never throws in turn.
     line = undefined
   }
-  if (line !== undefined) return line
-  return `[vibe-agent] discovery.failed ${sanitize(cause, 400)}`
+  if (line !== undefined && line.slice(FAILED.length).trim().length > 0) return line
+  return `${FAILED}${failureText(cause)}`
+}
+
+/**
+ * The fallback reason, bounded and sanitised, and never empty: a failure whose shape has
+ * nothing printable in it still reports that it happened.
+ */
+function failureText(cause: unknown): string {
+  const text = sanitize(cause, 400).trim()
+  return text.length === 0 ? "no reason reported" : text
+}
+
+/**
+ * The line a refresh logs when discovery ran and named no model (§3.7). It is the case
+ * that registers a provider with an empty model list and no route to any of them, and
+ * the reason activation cannot report it: there the same condition is "no cache yet",
+ * which every fresh start has for a second before the models arrive.
+ */
+export function catalogEmptyLine(): string {
+  return "[vibe-agent] catalog.empty discovery returned no models; the provider keeps the model list it had"
+}
+
+/**
+ * The line a refresh logs when a discovered catalogue could not be persisted or the
+ * provider could not be reloaded (§3.7). Both steps sit inside the refresh's silent
+ * catch, so without this line a catalogue that was found and then dropped leaves the
+ * cache on the previous list with nothing in the host's log to say why.
+ */
+export function catalogPublishLine(cause: unknown): string {
+  return `[vibe-agent] catalog.failed ${sanitize(cause, 400)}`
 }
 
 /**
