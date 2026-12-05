@@ -2236,6 +2236,31 @@ describe("A9 streaming and usage", () => {
     await second.dispose()
   })
 
+  test("a reply's output never becomes a baseline for a counter the session never reported", async () => {
+    const storage = await savedRow()
+    // Reopened with no counters, then two turns whose snapshots carry no output counter: each
+    // reply is the only output measurement. When the counter finally appears it is the session's
+    // total, and nothing measured where it started, so the turn reports what its reply said.
+    const second = harness(
+      {
+        load: { omitCounters: true },
+        usages: [{ outputTokens: 7 }, { outputTokens: 5 }, { outputTokens: 3 }],
+        turns: [
+          [{ usage: { promptTokens: 1_000 } }, { text: "b" }],
+          [{ usage: { promptTokens: 1_100 } }, { text: "c" }],
+          [{ usage: { promptTokens: 1_200, completionTokens: 120 } }, { text: "d" }],
+        ],
+      },
+      { storage },
+    )
+    const outputs: Array<number | undefined> = []
+    for (const prompt of [conversation("one", "two"), conversation("one", "two", "three"), conversation("one", "two", "three", "four")]) {
+      outputs.push(finish(await driveTurn(second.sessions, { prompt }))!.usage.outputTokens.total)
+    }
+    expect(outputs).toEqual([7, 5, 3])
+    await second.dispose()
+  })
+
 describe("stop reasons", () => {
   const rows: ReadonlyArray<[string | undefined, FinishReason]> = [
     ["end_turn", "stop"],

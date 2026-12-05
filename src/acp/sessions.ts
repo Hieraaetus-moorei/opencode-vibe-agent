@@ -1519,9 +1519,11 @@ export class Sessions {
       // so it is accounted for in the baseline: the snapshot that arrives next then finds
       // those tokens already reported instead of charging them a second time (§3.6).
       const advanced =
-        fromReply === undefined || baseline === undefined
+        // A baseline with no output counter stays without one: a reply measures one turn, and
+        // standing it in for the session's count would turn the first reported total into a delta.
+        fromReply === undefined || baseline?.output === undefined
           ? baseline
-          : { ...baseline, output: (baseline.output ?? 0) + fromReply }
+          : { ...baseline, output: baseline.output + fromReply }
       // A snapshot that omits a counter leaves that counter's baseline where it
       // was, so the omission never becomes a spike in a later turn. Only a child that is
       // still there keeps this turn's counters: a retirement reset the baseline on
