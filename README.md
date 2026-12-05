@@ -716,8 +716,12 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
 ### Diagnostics
 
 One line is printed at every activation whatever `VIBE_AGENT_DEBUG` says: `runtime.resolved <binary> v<version>`, or
-`runtime.placeholder` with the failure. Set `VIBE_AGENT_DEBUG=1` in the OpenCode process environment to print one line
-per lifecycle event to stderr as well (`child.started`, `session.created|loaded|reused`, `config.selected`,
+`runtime.placeholder` with the failure. The catalogue reports itself as well, because an activation that offers no model
+is otherwise silent: one `discovery.failed` line carrying the reason and its cleanup cause, or a bounded reason for an
+error shape it cannot read; `catalog.empty` when discovery returned no models, so the list the cache held stays as it
+was; and `catalog.failed` when a discovered catalogue could not be written, or the provider could not be reloaded after
+it. A refresh aborted by teardown reports nothing. Set `VIBE_AGENT_DEBUG=1` in the OpenCode process environment to print
+one line per lifecycle event to stderr as well (`child.started`, `session.created|loaded|reused`, `config.selected`,
 `permission.answered`, `turn.fenced`, `turn.orphaned`, `turn.orphan_retry`, `turn.orphan_update`, `session.retired`,
 `tools.received`,
 `tools.advertised`, `tools.skipped`, `tools.no-delegation`, `wake.enqueued`,
