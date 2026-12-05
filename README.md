@@ -610,6 +610,9 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
 
 ### Known limitations in 0.3.1
 
+- **A failed discovery leaves the provider registered with no models.** The refresh publishes no provider and writes no
+  cache, so the model list stays as it was — empty on a first start. The server log carries one `discovery.failed` line
+  naming the reason; a resolved runtime that activates with no cache and no discovered model also logs `catalog.empty`.
 - **The first start with an empty cache runs one discovery pass before Vibe's models appear.** Each model's reasoning
   levels come from its own catalogue entry, so discovery does not switch Vibe to every model; a runtime that names no
   levels for a model still does, 2–4 s for that model. A message sent before the models are listed fails with "Model

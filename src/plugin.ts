@@ -222,6 +222,15 @@ export default Plugin.define({
       // What this runtime accepts, as its own `initialize` reported it. A cache
       // written before the flag existed is text-only until discovery runs again.
       let image = cached?.image === true
+      // A resolved runtime with neither a cache nor a discovered model registers the
+      // provider with an empty list, which reads as healthy. One line says why nothing
+      // is selectable without waiting for a refresh to fail (§3.7).
+      if (resolved.runtime !== undefined && catalog.length === 0 && cached === undefined) {
+        console.error(
+          "[vibe-agent] catalog.empty the runtime is present but discovery returned no models; " +
+            "the provider registers no model",
+        )
+      }
       yield* ctx.provider.transform((editor) => {
         editor.add({
           info: {
@@ -376,14 +385,16 @@ export default Plugin.define({
             signal: discovery.signal,
           })
             // A refresh that fails publishes no provider and therefore no route, and
-            // the catch below is silent by design, so these two lines are the only
-            // trace such an activation leaves (ARCHITECTURE §3.7).
+            // the outer catch below is silent by design, so these two lines are the
+            // only trace such an activation leaves (ARCHITECTURE §3.7). The failure
+            // line is therefore produced for every error, never only for the shapes
+            // `discoveryFailureLine` names.
             .then((found) => {
               if (found.warning) console.error(`[vibe-agent] discovery.cleanup ${sanitize(found.warning)}`)
               return found
             })
             .catch((error: unknown) => {
-              const line = discoveryFailureLine(error, discovery.signal.aborted)
+              const line = discoveryFailureLog(error, discovery.signal.aborted)
               if (line) console.error(line)
               throw error
             }),
@@ -423,6 +434,28 @@ export function discoveryFailureLine(error: unknown, stopped: boolean): string |
   const reason = error instanceof Error ? error.message : String(error)
   const cause = (error as { cause?: { message?: string } }).cause?.message
   return `[vibe-agent] discovery.failed ${sanitize(cause ? `${reason} <- ${cause}` : reason)}`
+}
+
+/**
+ * The line a failed refresh logs (§3.7), and the only place that decides whether there
+ * is one. A refresh aborted by teardown still reports nothing. Every other failure
+ * reports exactly one line: `discoveryFailureLine` when it can read the cause, and
+ * otherwise a bounded generic line carrying `sanitize(cause, 400)` — a null-prototype
+ * rejection or a throwing `cause`/`toString` must never vanish into the silent catch
+ * around the refresh, which is otherwise the only trace an empty provider leaves.
+ */
+export function discoveryFailureLog(cause: unknown, stopped: boolean): string | undefined {
+  if (stopped) return undefined
+  let line: string | undefined
+  try {
+    line = discoveryFailureLine(cause, stopped)
+  } catch {
+    // The cause has no readable message or nested `cause`; the fallback's `sanitize`
+    // decides what is printable and never throws in turn.
+    line = undefined
+  }
+  if (line !== undefined) return line
+  return `[vibe-agent] discovery.failed ${sanitize(cause, 400)}`
 }
 
 /**

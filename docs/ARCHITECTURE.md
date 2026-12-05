@@ -276,8 +276,10 @@ switching to it (`vibe/acp/utils.py:190-208`). A discovery therefore writes the 
 catalogue. A runtime that names no levels on the entry is still made current and its selector read back: no write for
 the model the session is already on, and one round trip for each other model that advertises none. `CATALOG_VERSION` is bumped whenever the shape changes, so a cache
 written without limits is discarded instead of served. A refresh that fails publishes no provider and therefore no route,
-and the refresh itself is silent, so it reports `discovery.failed` with the failure and its cleanup cause — the only trace
-such an activation leaves. A scratch directory that cannot be removed is reported as `discovery.cleanup` and costs no
+and the refresh itself is silent, so it reports exactly one `discovery.failed` line with the failure and its cleanup
+cause, or a bounded generic reason for an error shape it cannot read — the only trace such an activation leaves — and a
+resolved runtime that activates with no cache and no discovered model reports `catalog.empty`, so a provider registered
+with no models is never silent. A scratch directory that cannot be removed is reported as `discovery.cleanup` and costs no
 catalogue: on Windows a background child that inherited the directory as its cwd makes the removal throw `EBUSY`, and the
 directory is left in place either way, so withholding the catalogue would only turn a hygiene failure into no provider.
 Every discovery scratch directory lives under one parent, `<os temp>/opencode-vibe-agent/`, which is used only when it is

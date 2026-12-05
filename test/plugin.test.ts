@@ -25,6 +25,7 @@ import {
 } from "../src/config.ts"
 import {
   discoveryFailureLine,
+  discoveryFailureLog,
   modelInfo,
   modelRequest,
   placeholders,
@@ -376,6 +377,39 @@ describe("a failed discovery reports itself", () => {
 
   test("a value that is not an error is still reported", () => {
     expect(discoveryFailureLine("the child refused", false)).toContain("the child refused")
+  })
+
+  test("an error shape the specific line cannot read still yields one line via the fallback", () => {
+    // A `cause` that throws while it is read is not a shape `discoveryFailureLine`
+    // names: without the fallback the error would reach the silent catch around the
+    // refresh and leave no trace at all.
+    const error = {
+      toString: () => "the child refused its scratch directory",
+      get cause(): never {
+        throw new Error("cause getter throws")
+      },
+    }
+    expect(discoveryFailureLog(error, false)).toBe(
+      "[vibe-agent] discovery.failed the child refused its scratch directory",
+    )
+  })
+
+  test("the fallback is bounded and sanitised, never the raw value", () => {
+    // `String()` cannot convert a null-prototype object, so the specific line throws
+    // and the fallback's own `sanitize` decides what is printable.
+    const line = discoveryFailureLog(Object.create(null), false)
+    expect(line).toBe("[vibe-agent] discovery.failed unprintable value")
+  })
+
+  test("the log line is the specific line when one is named", () => {
+    const error = Object.assign(new Error("vibe-agent: the discovery child could not be closed"), {
+      cause: new Error("EBUSY: resource busy or locked"),
+    })
+    expect(discoveryFailureLog(error, false)).toBe(discoveryFailureLine(error, false))
+  })
+
+  test("a stopped discovery logs nothing through the fallback either", () => {
+    expect(discoveryFailureLog(Object.create(null), true)).toBeUndefined()
   })
 })
 
