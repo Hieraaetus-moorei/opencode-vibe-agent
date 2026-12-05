@@ -61,23 +61,26 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   request written into the old one fails.
 - One spare `vibe-acp` is kept ahead of the sessions it serves, unless the `prestart` option is `false`: at
   activation, once the runtime resolves and any catalogue refresh has finished, one child is started for the location's
-  directory and driven through `initialize`. A session adopts it instead of spawning when its directory means that same
-  place — compared by what the path resolves to, and case-insensitively on Windows, because the host reports its own
-  spelling — and a new spare is warmed immediately behind the adoption, before the adopted child's own session is
+  directory — or, when that ask only runs after a child was already spawned here, for the directory of that spawn — and
+  driven through `initialize`. A session adopts it instead of spawning when its directory means that same place —
+  compared as the normalised absolute path, case-insensitively on Windows, because the host reports its own spelling; a
+  link, a junction and an 8.3 short name are different spellings of one directory, so a session that reports one of them
+  spawns as before — and a new spare is warmed immediately behind the adoption, before the adopted child's own session is
   opened, so it can overlap that turn's startup. A spare still initializing is awaited rather than duplicated; one
-  warmed for another directory, one that exited, and one whose handshake failed are never adopted, so the session
-  spawns as it always did.
+  warmed for another directory, one that exited or whose ACP connection closed under a live process, and one whose
+  handshake failed are never adopted, so the session spawns as it always did.
 
   The spare then follows where sessions actually spawn: once a fresh child is established for a session in directory
   D, a spare warmed for another directory is terminated and closed through the same teardown a session's child gets,
-  and one is started for D. A worktree session therefore costs one cold start and leaves the next session in that
-  worktree warm, and the instance still holds at most one idle child — the session that spawned is the one that
-  re-warms, so two first turns in one directory cannot discard each other's spare. Nothing re-warms a spare on its
-  own: one that exited or failed its handshake is replaced by the next real spawn, which is what keeps a runtime that
-  keeps failing from being restarted in a loop. Containment is unchanged and owes the spare nothing new: it is inside
-  its job or process group before the first ACP byte, its `session/update`, `_session/retrying` and permission
-  callbacks are routed through the entry that adopted it and dropped before that, and dispose ends it with every other
-  tree of that instance. It costs one idle process per activation (README).
+  and one is started for D once that teardown has settled, so the two trees are never up together. A worktree session
+  therefore costs one cold start and leaves the next session in that worktree warm, and the instance still holds at
+  most one idle child — the session that spawned is the one that re-warms, so two first turns in one directory cannot
+  discard each other's spare, and a second spawn while that teardown is still pending starts no second one. Nothing
+  re-warms a spare on its own: one that exited or failed its handshake is replaced by the next real spawn, which is
+  what keeps a runtime that keeps failing from being restarted in a loop. Containment is unchanged and owes the spare
+  nothing new: it is inside its job or process group before the first ACP byte, its `session/update`,
+  `_session/retrying` and permission callbacks are routed through the entry that adopted it and dropped before that,
+  and dispose ends it with every other tree of that instance. It costs one idle process per activation (README).
 - One persistent ACP session per OpenCode session (`session/new`, `cwd` = the session directory).
   `clientCapabilities` advertises no fs or terminal, so Vibe keeps its native tools.
 - The child uses the user's ordinary Vibe home (`~/.vibe`, or the user's `VIBE_HOME`). No generated home, no tool

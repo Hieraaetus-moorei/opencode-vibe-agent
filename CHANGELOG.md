@@ -17,6 +17,8 @@ All notable changes to this project are documented here. The format follows
   A runtime error's `data` bag is no longer copied into the error this provider shows; nothing reads it.
 - A `binary` or `args` plugin option that is not a path or a list of strings is reported through the placeholder model,
   with a message naming the option. It used to be ignored, and `VIBE_ACP_PATH` or `PATH` decided which runtime ran.
+- A turn whose reopened session replayed no usage counters reports the output its own reply measured, beside the final
+  call's prompt. It used to report the prompt with no output at all: the reply was read only when no snapshot existed.
 
 ### Changed
 
