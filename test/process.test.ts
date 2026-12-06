@@ -243,10 +243,12 @@ describe.skipIf(!WINDOWS)("the taskkill containment option", () => {
       expect(running()).toBe(0)
       expect(alive(pid)).toBe(false)
     } finally {
-      // A failed assertion above must not leave the child or its registration behind for
-      // the next test's process accounting.
+      // A failed assertion above must not leave the child behind. The registration is a
+      // separate matter: only a further `stop` clears it, so `running()` alone would
+      // never settle here and a timeout would mask the real assertion.
       spawned.child.kill("SIGKILL")
-      await waitFor(() => (running() === 0 ? true : undefined))
+      await waitFor(() => (spawned.child.exitCode !== null || spawned.child.signalCode !== null ? true : undefined))
+      await stop(spawned.child, 0)
     }
   })
 })
