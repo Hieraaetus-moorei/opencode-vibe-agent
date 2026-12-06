@@ -245,15 +245,24 @@ function option(options: readonly ConfigOption[], id: string): ConfigOption | un
 /**
  * What still guards a discovery child's tree after a teardown that proved nothing.
  *
- * Mode-dependent on purpose: a Job Object closes with the process, and
- * `containment: "taskkill"` has none — that is the cost the opt-in documents
- * (ARCHITECTURE §3.5). Claiming kill-on-close there would present as enforced
+ * The mechanism decides, not the operator's Windows option: on POSIX `spawn` ignores
+ * `containment` and the child is spawned detached, so its process group is the owner
+ * (`runtime/process.ts`, README). Windows is a Job Object whose kill-on-close remains
+ * in effect, or `containment: "taskkill"`, which has none — that is the cost the opt-in
+ * documents (ARCHITECTURE §3.5). Claiming kill-on-close there would present as enforced
  * something the operator traded away (`AGENTS.md`).
  */
-export function teardownRemainder(containment: "job" | "taskkill"): string {
-  return containment === "taskkill"
-    ? "The job-less child is ended only by `taskkill`, and this teardown proved no exit."
-    : "The Job Object's kill-on-close remains in effect."
+export type TeardownMechanism = "job" | "taskkill" | "group"
+
+export function teardownRemainder(mechanism: TeardownMechanism): string {
+  if (mechanism === "taskkill") {
+    // stdin EOF also ends the child, so `taskkill` is not the only thing that does.
+    return "The job-less child is ended by `taskkill` or stdin EOF, and this teardown proved no exit."
+  }
+  if (mechanism === "group") {
+    return "The process group was signalled, and this teardown did not observe the tree's exit."
+  }
+  return "The Job Object's kill-on-close remains in effect."
 }
 
 /**
@@ -266,7 +275,11 @@ async function closed(
   client: AcpClient,
   containment: "job" | "taskkill",
 ): Promise<DiscoveryRefused | undefined> {
-  const remaining = teardownRemainder(containment)
+  // On POSIX `spawn` ignores `containment` and the detached process group owns the
+  // tree, so the mechanism the refusal describes has to be derived here, not passed on.
+  const mechanism: TeardownMechanism =
+    process.platform !== "win32" ? "group" : containment === "taskkill" ? "taskkill" : "job"
+  const remaining = teardownRemainder(mechanism)
   let teardown: Teardown | undefined
   try {
     teardown = await client.close()
