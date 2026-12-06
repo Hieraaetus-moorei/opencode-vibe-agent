@@ -8,9 +8,9 @@ import { describe, expect, test } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, dirname, join } from "node:path"
-import { DiscoveryRefused, discover } from "../src/catalog.ts"
-import { ContainmentError, stopAll } from "../src/runtime/process.ts"
-import { AGENT } from "./lib/harness.ts"
+import { DiscoveryRefused, discover, type DiscoverInput } from "../src/catalog.ts"
+import { ContainmentError, running, stopAll } from "../src/runtime/process.ts"
+import { AGENT, waitFor } from "./lib/harness.ts"
 
 /** Two models with different level sets, so a per-model answer is distinguishable. */
 const MODELS = [
@@ -42,11 +42,12 @@ function modelWrites(stateDir: string): number {
 /**
  * Discovery over a fresh scripted fixture, with the first advertised model
  * preselected. The scratch-area cases differ in what they plant around the parent;
- * the run itself is the same one every case here makes.
+ * the run itself is the same one every case here makes. `extra` is for the cases that
+ * add an input of their own (a containment mode, a discard that throws).
  */
-async function discovered() {
+async function discovered(extra: Partial<DiscoverInput> = {}) {
   const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id] })
-  const found = await discover({ binary: process.execPath, args: f.args, env: process.env })
+  const found = await discover({ binary: process.execPath, args: f.args, env: process.env, ...extra })
   return { stateDir: f.stateDir, found }
 }
 
@@ -167,6 +168,24 @@ describe("A2 discovery", () => {
       }),
     ).rejects.toThrow(ContainmentError)
   })
+
+  test.skipIf(process.platform !== "win32")(
+    "the operator's containment choice reaches the discovery child",
+    async () => {
+      // The seam makes the Job Object unavailable, so the default path must refuse
+      // (the case above). With `containment: "taskkill"` the same seam never asks for a
+      // Job: a discovery that still took the default throws ContainmentError here and
+      // returns no catalogue. Teardown ends the child on stdin EOF, so the no-op
+      // taskkill runner is never reached; `running()` is asserted to prove nothing was
+      // left behind either way.
+      const { found } = await discovered({
+        containment: "taskkill",
+        seam: { contain: null, taskkill: () => {} },
+      })
+      expect(found.models.map((model) => model.id)).toEqual(MODELS.map((model) => model.id))
+      expect(await waitFor(() => (running() === 0 ? true : undefined))).toBe(true)
+    },
+  )
 
   test("an already-aborted discovery does not run", async () => {
     const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id] })

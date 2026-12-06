@@ -25,6 +25,7 @@ import {
 } from "../src/config.ts"
 import {
   discoveryFailureLine,
+  discoveryInput,
   modelInfo,
   modelRequest,
   placeholders,
@@ -376,6 +377,42 @@ describe("a failed discovery reports itself", () => {
 
   test("a value that is not an error is still reported", () => {
     expect(discoveryFailureLine("the child refused", false)).toContain("the child refused")
+  })
+})
+
+describe("the containment choice reaches discovery", () => {
+  // A VIBE_HOME that has no catalogue: `readLimits` then reads nothing from the user's
+  // real home, so the assertions below describe the arguments and nothing else
+  // (AGENTS.md: the suite needs no Vibe install and no network).
+  const env = { PATH: "C:\\bin", VIBE_HOME: "C:\\nonexistent-vibe-home-for-this-test" }
+
+  test("the refresh hands discovery the operator's mode", () => {
+    const signal = new AbortController().signal
+    const chosen = discoveryInput({
+      binary: "C:\\vibe\\vibe-acp.exe",
+      args: ["--flag"],
+      containment: "taskkill",
+      env,
+      signal,
+    })
+    expect(chosen.containment).toBe("taskkill")
+    expect(chosen.binary).toBe("C:\\vibe\\vibe-acp.exe")
+    expect(chosen.args).toEqual(["--flag"])
+    expect(chosen.signal).toBe(signal)
+  })
+
+  test("the Job Object mode travels as itself, not as the absence of the option", () => {
+    const chosen = discoveryInput({
+      binary: "C:\\vibe\\vibe-acp.exe",
+      args: undefined,
+      containment: "job",
+      env,
+      signal: new AbortController().signal,
+    })
+    expect(chosen.containment).toBe("job")
+    // An absent `args` stays absent instead of becoming an empty array, which the ACP
+    // client would launch as no arguments rather than as "none given".
+    expect("args" in chosen).toBe(false)
   })
 })
 

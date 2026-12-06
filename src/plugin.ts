@@ -49,7 +49,7 @@ import {
   type SessionStore,
 } from "./acp/sessions.ts"
 import type { BridgeOptions } from "./acp/bridge.ts"
-import { discover, strongest, type CatalogModel } from "./catalog.ts"
+import { discover, strongest, type CatalogModel, type DiscoverInput } from "./catalog.ts"
 import { VibeLanguageModel } from "./model/language-model.ts"
 import { readLimits } from "./model/limits.ts"
 import { sanitize } from "./redact.ts"
@@ -385,13 +385,7 @@ export default Plugin.define({
       const refresh = Effect.gen(function* () {
         if (!binary) return
         const discovered = yield* Effect.promise(() =>
-          discover({
-            binary,
-            ...(args ? { args } : {}),
-            env,
-            limits: readLimits({ env }),
-            signal: discovery.signal,
-          })
+          discover(discoveryInput({ binary, args, containment, env, signal: discovery.signal }))
             // A refresh that fails publishes no provider and therefore no route, and
             // the catch below is silent by design, so these two lines are the only
             // trace such an activation leaves (ARCHITECTURE §3.7).
@@ -426,6 +420,32 @@ export default Plugin.define({
 
     }).pipe(Effect.orDie),
 })
+
+/**
+ * The arguments a catalogue refresh hands discovery (ARCHITECTURE §3.7).
+ *
+ * Every child this plugin starts is owned the way the operator chose, and discovery
+ * is no exception: it spawns a runtime of its own on each refresh, so it takes the
+ * same `containment` a session's child takes. Kept as one function so the choice has
+ * a single place to be asserted, instead of a call site that silently drifts from the
+ * session launcher.
+ */
+export function discoveryInput(input: {
+  readonly binary: string
+  readonly args: readonly string[] | undefined
+  readonly containment: "job" | "taskkill"
+  readonly env: NodeJS.ProcessEnv
+  readonly signal: AbortSignal
+}): DiscoverInput {
+  return {
+    binary: input.binary,
+    ...(input.args ? { args: input.args } : {}),
+    containment: input.containment,
+    env: input.env,
+    limits: readLimits({ env: input.env }),
+    signal: input.signal,
+  }
+}
 
 /**
  * What a refresh reports when discovery fails (ARCHITECTURE §3.7). A refresh aborted

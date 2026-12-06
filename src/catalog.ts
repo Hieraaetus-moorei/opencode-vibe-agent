@@ -67,6 +67,14 @@ export interface DiscoverInput {
   readonly args?: readonly string[]
   readonly env: NodeJS.ProcessEnv
   readonly seam?: SpawnSeam
+  /**
+   * How the discovery child is owned (ARCHITECTURE §3.5). Discovery runs one short
+   * child per refresh, so it must follow the operator's containment choice exactly
+   * like a session: `"taskkill"` is the documented Windows opt-in for a host without
+   * `bun:ffi`, and the default still refuses a child it cannot contain. Left out, the
+   * child takes the same default a session does, which is the Job Object.
+   */
+  readonly containment?: "job" | "taskkill"
   /** Teardown: a starting discovery child is closed instead of awaited. */
   readonly signal?: AbortSignal
   /**
@@ -163,6 +171,7 @@ async function session(input: DiscoverInput, cwd: string): Promise<Discovery> {
     binary: input.binary,
     args: input.args,
     seam: input.seam,
+    containment: input.containment,
     cwd,
     env: input.env,
     owner: OWNER,
