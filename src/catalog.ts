@@ -79,9 +79,11 @@ export interface DiscoverInput {
   readonly signal?: AbortSignal
   /**
    * How the scratch directory is discarded; the real one removes it. Injectable so
-   * a removal that throws can be exercised, exactly as `seam` injects containment.
+   * a removal that throws can be exercised, exactly as `seam` injects containment. A
+   * removal that waits for a lock answers a promise, and discovery awaits it before it
+   * reports: the caller's catalogue must not depend on a teardown still in flight.
    */
-  readonly discard?: (path: string) => void
+  readonly discard?: (path: string) => void | Promise<void>
 }
 
 export class DiscoveryRefused extends Error {
@@ -110,7 +112,7 @@ export async function discover(input: DiscoverInput): Promise<Discovery> {
   // not replace a failure the request already had: both facts are kept.
   let removal: unknown
   try {
-    discard(cwd)
+    await discard(cwd)
   } catch (error) {
     removal = error
   }

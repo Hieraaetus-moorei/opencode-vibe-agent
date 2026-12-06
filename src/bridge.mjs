@@ -216,8 +216,23 @@ async function handle(message) {
     case "tools/call": {
       const name = String(message.params?.name ?? "")
       if (tools !== null && !tools.some((tool) => tool.name === name)) {
-        // An unknown tool is a protocol error, not a refusal: it never carried a call.
-        return write({ jsonrpc: "2.0", id, error: { code: -32602, message: `unknown tool: ${name}` } })
+        // A name this session never advertised is refused as an MCP *result*: a JSON-RPC
+        // error becomes `mcp_transport_failed` in Vibe and its text is dropped, so the
+        // model would learn nothing (ARCHITECTURE §4.6). The name is model-supplied, and
+        // it is the only part of this line the plugin did not write itself.
+        return write({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            content: [
+              {
+                type: "text",
+                text: `vibe-agent: the bridged tool ${name.slice(0, 64)} is not advertised in this session, so it was refused and nothing ran.`,
+              },
+            ],
+            isError: true,
+          },
+        })
       }
       if (!connected) {
         // Fail closed: without the plugin there is nobody to execute the native

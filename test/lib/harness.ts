@@ -137,6 +137,35 @@ export const denying: Assert = () => Effect.fail(new Error("denied by a rule"))
 export const rejecting: Assert = () => Effect.die(new Error("the user rejected the request"))
 export const hanging: Assert = () => Effect.never
 
+/**
+ * The harnesses this file created and that nobody has disposed yet.
+ *
+ * A case that throws before its own `h.dispose()` — an assertion on a turn that never
+ * settled, a `waitFor` that timed out, a fixture that answered unexpectedly — leaves its
+ * children owned by the process registry, and every later `running()` assertion in the file
+ * then fails on a child that case leaked: one honest failure becomes all of them. The
+ * `afterEach` in `./harness-net.ts` ends whatever is still here, so the leak stays that
+ * case's failure.
+ *
+ * It cannot hide a product leak: it calls the same `Sessions.dispose()` the case would have,
+ * and it runs after the case has finished, so a case that asserts `running()` still sees the
+ * children it created.
+ */
+const undisposed = new Set<() => Promise<void>>()
+
+/**
+ * Ends what a failed case left running. Registered as a preload hook rather than from this
+ * module, because Bun attaches a hook to the file that first imports the module that
+ * registers it, and the files that need this are all twenty-odd of them.
+ */
+export async function disposeAbandoned(): Promise<void> {
+  const pending = [...undisposed]
+  undisposed.clear()
+  // Settled either way: the failure that left these behind is the one worth reading, and a
+  // teardown that cannot be confirmed is already reported by the case's own assertions.
+  await Promise.allSettled(pending.map((dispose) => dispose()))
+}
+
 export interface HarnessOptions {
   /** The assertion the session runs; defaults to allow. */
   readonly assert?: Assert
@@ -272,6 +301,12 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
   // unref'd timers so a process exit is never delayed, and a test that outlives
   // every other handle would never see those polls advance: this is the handle.
   const host = setInterval(() => {}, 1_000)
+  const dispose = async () => {
+    await sessions.dispose()
+    clearInterval(host)
+  }
+  // Held until the case disposes it, so a case that never gets that far is still ended.
+  undisposed.add(dispose)
 
   return {
     dir,
@@ -300,8 +335,10 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
       return { parts, done }
     },
     dispose: async () => {
-      await sessions.dispose()
-      clearInterval(host)
+      await dispose()
+      // Only a teardown that finished releases it: one that threw leaves the entry for the
+      // net to retry, which is the same answer a case that never reached this would get.
+      undisposed.delete(dispose)
     },
   }
 }

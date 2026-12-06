@@ -34,6 +34,31 @@ describe("sanitize", () => {
     expect(sanitize("the read_file tool failed")).toBe("the read_file tool failed")
   })
 
+  test("a short credential whose shape names it is redacted", () => {
+    // Fifteen characters, no naming word beside it: the name rule needs `key`/`token`/…,
+    // and the long-token rule starts at 32. `sk-` and its relatives are the shape a
+    // provider key has at any length, and a live 401 printed one into the refusal.
+    expect(sanitize("sk-abc123def456")).toBe("[redacted]")
+    expect(sanitize("upstream 401: sk-abc123def456 rejected")).toBe("upstream 401: [redacted] rejected")
+    expect(sanitize("pk_live_abc123def456")).toBe("[redacted]")
+    expect(sanitize("api_key-abc123def456")).toBe("[redacted]")
+    expect(sanitize("APIKEY_abc123def456")).toBe("[redacted]")
+  })
+
+  test("ordinary words that merely contain those letters are left alone", () => {
+    // A word boundary is what keeps a name like this from rewriting prose: the rule only
+    // matches where the shape starts a word, and needs eight characters behind it.
+    for (const text of [
+      "the risk-averse task-runner",
+      "task-runner failed",
+      "ask-fast is a flag",
+      "sk-learn is too short",
+      "disk-usage is high",
+    ]) {
+      expect(sanitize(text)).toBe(text)
+    }
+  })
+
   test("control sequences are stripped", () => {
     expect(sanitize("ok\u0000\u001b\n\r")).toBe("ok\n\r")
   })

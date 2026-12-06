@@ -301,10 +301,13 @@ export function carryCounters(fresh: Counts | undefined, previous: Counts | unde
   return carried as Counts
 }
 
-/** One counter's delta, or `undefined` when either side is unknown. */
+/**
+ * One counter's delta, or `undefined` when either side is unknown. A missing baseline is
+ * unknown, never zero: the whole session's count is not this turn's, and reporting it as one
+ * charges a single message for a history nothing measured (§3.6).
+ */
 function delta(cumulative: number | undefined, baseline: number | undefined): number | undefined {
-  if (cumulative === undefined) return undefined
-  if (baseline === undefined) return cumulative
+  if (cumulative === undefined || baseline === undefined) return undefined
   // A counter below its baseline is a reset, so the whole count is this turn's.
   return cumulative >= baseline ? cumulative - baseline : cumulative
 }
@@ -355,11 +358,21 @@ export function lastCallUsage(
 }
 
 /**
- * The reply's own counters alone: what a turn consumed when it reported no snapshot,
- * so nothing brackets a final call and only the output it measured can be reported.
+ * A turn's usage with the output its reply measured wherever the reading has none.
+ *
+ * The reply is that turn's own delta, never a snapshot (§3.6), so output is the only number it
+ * can supply. A turn measured with no baseline has a bracket that still gives the final call's
+ * prompt and nothing to subtract the session's output from; a turn that reported no snapshot at
+ * all has no bracket either. In both the reading is kept and the one missing number comes from the
+ * reply, rather than the host receiving a prompt with no output beside it.
  */
-export function outputUsage(counts: Counts | undefined): LanguageModelV3Usage | undefined {
-  return counts?.output === undefined ? undefined : usageOf({ output: counts.output })
+export function withOutput(
+  base: LanguageModelV3Usage | undefined,
+  output: number | undefined,
+): LanguageModelV3Usage | undefined {
+  if (output === undefined) return base
+  const usage = base ?? EMPTY_USAGE
+  return { ...usage, outputTokens: { ...usage.outputTokens, total: output } }
 }
 
 /**
