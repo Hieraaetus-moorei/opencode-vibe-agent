@@ -37,14 +37,16 @@ const POLL_MS = 25
 /**
  * The floor under the wait for an exit that was already requested.
  *
- * `teardownMs` is a nominal bound: the stdin grace wait spends it first, so a retry can
- * start with a budget of zero. Observing an exit that a `taskkill` has already been
- * asked for costs one bounded wait, and a zero remaining budget can only produce a false
- * negative there: an unconfirmed teardown that keeps the registration and leaves the
- * child counted as running. 250 ms is chosen as a round window well inside the 10 s
- * production budget, not from a measurement of Windows' scheduling latency — the
- * observation is a single event delivery, and the floor only has to outlast it. Cost:
- * the job-less teardown may add up to two of these windows to its nominal bound.
+ * `teardownMs` is a nominal bound: the stdin grace wait spends it first, so the `taskkill`
+ * step inside one teardown can start with a budget of zero. Observing an exit that a
+ * `taskkill` has already been asked for costs one bounded wait, and a zero remainder can
+ * only produce a false negative there: an unconfirmed teardown that keeps the
+ * registration and leaves the child counted as running. Production does not reach it —
+ * the 2 s grace sits inside the 10 s budget, so only a `teardownMs` below the grace
+ * leaves a remainder that small. 250 ms is a round window well inside the production
+ * budget, not a measurement of Windows' scheduling latency: the observation is a single
+ * event delivery, and the floor only has to outlast it. Cost: the job-less teardown may
+ * add up to two of these windows to its nominal bound.
  */
 const EXIT_OBSERVATION_MS = 250
 
@@ -184,13 +186,14 @@ export async function settles(value: Promise<unknown>, ms: number): Promise<bool
 
 /**
  * The window the job-less teardown waits for an exit it has already requested: the
- * remaining budget, floored at `EXIT_OBSERVATION_MS` so a spent budget cannot turn a
- * delivered exit into a false negative (`teardownRemainder` in `catalog.ts` describes
- * what an unproven teardown leaves behind). Exported as the seam the wiring test drives
- * with a value that resolves after a known delay, so the floor is proven without a
- * child process or the scheduler that ends one.
+ * remaining budget, floored at `EXIT_OBSERVATION_MS` so a remainder too small to carry one
+ * event delivery cannot turn a delivered exit into a false negative (`teardownRemainder`
+ * in `catalog.ts` describes what an unproven teardown leaves behind). `observeTaskkillExit`
+ * is the seam the wiring test drives, with a child-shaped object and a value that resolves
+ * after a known delay, so the floor is proven without a child process or the scheduler
+ * that ends one.
  */
-export function exitObservationMs(remaining: number): number {
+function exitObservationMs(remaining: number): number {
   return Math.max(remaining, EXIT_OBSERVATION_MS)
 }
 
