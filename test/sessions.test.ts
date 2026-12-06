@@ -1238,6 +1238,16 @@ describe("the pre-started spare", () => {
   }
 
   /**
+   * Waits for the child a displacement starts behind a retirement. It is the third this case
+   * spawns — the spare, the session's own child, then the replacement — and it arrives once the
+   * displaced tree's close has settled, which no turn waits on (§3.1): the order is the contract,
+   * the instant it lands is not, so a case reads its trace after this, never on a turn's return.
+   */
+  async function replacementSpawned(h: Harness): Promise<void> {
+    expect(await waitFor(() => h.entries("start")[2])).toBeDefined()
+  }
+
+  /**
    * One spare warmed for the harness's own directory, and one session reporting what `report`
    * spells: the facts of that turn, so a case about spelling states only the spelling.
    */
@@ -1420,6 +1430,7 @@ describe("the pre-started spare", () => {
     // This session's directory is not the one the spare was warmed for, so it spawns — and the
     // slot then follows it rather than standing idle for a directory this instance left behind.
     expect(await firstTurn(h, "session-1", "one")).toBe("one")
+    await replacementSpawned(h)
     expect(spareTrace(h)).toEqual({ adopted: 0, started: 1, warmed: 2, retired: 1 })
 
     // The next session in that directory is warm.
@@ -1462,9 +1473,7 @@ describe("the pre-started spare", () => {
     expect(spareTrace(h)).toEqual({ adopted: 0, started: 1, warmed: 1, retired: 1 })
 
     release()
-    // The spare's own child is the third this instance started: the one it retired, the child
-    // the turn spawned, and this replacement.
-    expect(await waitFor(() => h.entries("start")[2])).toBeDefined()
+    await replacementSpawned(h)
     expect(spareTrace(h)).toEqual({ adopted: 0, started: 1, warmed: 2, retired: 1 })
     await h.dispose()
   })
