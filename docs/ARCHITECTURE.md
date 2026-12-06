@@ -53,19 +53,37 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   mistral-vibe` — and neither throws. Activation still succeeds: the provider publishes exactly one
   placeholder model (`vibe-agent/vibe-not-installed` or `vibe-agent/vibe-outdated`), discovery and the catalogue cache
   are skipped, and a request to that model streams that message as ordinary assistant text and finishes with `stop`, so
-  the fix reads the same in the TUI and the GUI. A TUI entrypoint (§3.10) is meant to toast the same sentence at startup; in OpenCode 2.4.3 it does not. Neither
+  the fix reads the same in the TUI and the GUI. A TUI entrypoint (§3.10) is meant to toast the same sentence at startup; in OpenCode 2.4.3 it does not. A `binary` option that is no path,
+  or an `args` option that is not a list of strings, is a resolution failure of the same kind, and its message names
+  the option: falling through to `VIBE_ACP_PATH` or `PATH` there would run an install the operator did not point at,
+  with nothing in the log to say so. Neither
   message downloads anything. An unparsed version is logged and accepted: §2.4 fails closed for credentials and
-  containment, not for a fact the runtime reports about itself.
-- One spare `vibe-acp` is started ahead of the sessions it serves, unless the `prestart` option is `false`: at
+  containment, not for a fact the runtime reports about itself. A connection that closes under a live child — a runtime
+  that closes or is denied its stdout — retires that child the way an exit does: the entry drops it, and the next turn
+  spawns one and reopens the saved session with `session/load`, because an ACP connection never reopens and every
+  request written into the old one fails.
+- One spare `vibe-acp` is kept ahead of the sessions it serves, unless the `prestart` option is `false`: at
   activation, once the runtime resolves and any catalogue refresh has finished, one child is started for the location's
-  directory and driven through `initialize`. A session adopts it instead of spawning when the cwd matches, and a new
-  spare is warmed immediately behind the adoption — before the adopted child's own session is opened — so it can
-  overlap that turn's startup; a spare still initializing is awaited rather than duplicated, and one warmed for another
-  directory, one that exited, and one whose handshake failed are all dropped, so the session spawns as it always did.
-  Containment is unchanged and owes the spare nothing new: it is inside its job or process group before the first ACP
-  byte, its `session/update`, `_session/retrying` and permission callbacks are routed through the entry that adopted it
-  and dropped before that, and dispose ends it with every other tree of that instance. It costs one idle process per
-  activation (README).
+  directory — or, when that ask only runs after a child was already spawned here, for the directory of that spawn — and
+  driven through `initialize`. A session adopts it instead of spawning when its directory means that same place —
+  compared as the normalised absolute path, case-insensitively on Windows, because the host reports its own spelling; a
+  link, a junction and an 8.3 short name are different spellings of one directory, so a session that reports one of them
+  spawns as before — and a new spare is warmed immediately behind the adoption, before the adopted child's own session is
+  opened, so it can overlap that turn's startup. A spare still initializing is awaited rather than duplicated; one
+  warmed for another directory, one that exited or whose ACP connection closed under a live process, and one whose
+  handshake failed are never adopted, so the session spawns as it always did.
+
+  The spare then follows where sessions actually spawn: once a fresh child is established for a session in directory
+  D, a spare warmed for another directory is terminated and closed through the same teardown a session's child gets,
+  and one is started for D once that teardown has settled, so the two trees are never up together. A worktree session
+  therefore costs one cold start and leaves the next session in that worktree warm, and the instance still holds at
+  most one idle child — the session that spawned is the one that re-warms, so two first turns in one directory cannot
+  discard each other's spare, and a second spawn while that teardown is still pending starts no second one. Nothing
+  re-warms a spare on its own: one that exited or failed its handshake is replaced by the next real spawn, which is
+  what keeps a runtime that keeps failing from being restarted in a loop. Containment is unchanged and owes the spare
+  nothing new: it is inside its job or process group before the first ACP byte, its `session/update`,
+  `_session/retrying` and permission callbacks are routed through the entry that adopted it and dropped before that,
+  and dispose ends it with every other tree of that instance. It costs one idle process per activation (README).
 - One persistent ACP session per OpenCode session (`session/new`, `cwd` = the session directory).
   `clientCapabilities` advertises no fs or terminal, so Vibe keeps its native tools.
 - The child uses the user's ordinary Vibe home (`~/.vibe`, or the user's `VIBE_HOME`). No generated home, no tool
@@ -137,7 +155,9 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   project file at all, and stripping the block there deletes the project's instructions instead of de-duplicating them —
   the loss a live run on an untrusted session measured. Any other status, a missing or malformed `_meta`, and a session
   that has not answered yet all keep the block, and the seed is rendered once the session is open so a first prompt is
-  decided by the `session/new` answer and a reopened one by the `load`'s. `session` trust also loads the file
+  decided by the `session/new` answer and a reopened one by the `load`'s. Nothing renders it sooner: a turn that only
+  extends the delivered messages renders their user blocks, and the system, assistant and tool blocks are built on the
+  first read of a seed and kept for every later read. `session` trust also loads the file
   (vibe/core/trusted_folders.py:359-374) and the block is kept anyway: only the durable `trusted` word is taken as proof,
   which can cost a duplicate but never a loss. `VIBE_HOME`'s file is not trust-gated — `load_user_doc` reads it whenever
   the `user` source is on (same file, 274-282), and `vibe-acp` always initialises that manager with `("user", "project")`
@@ -243,13 +263,15 @@ sight, settled on completion), a `plan` as a `todowrite`, usage. OpenCode's todo
 so its `todos` carry each entry's `content` and `status` (`packages/tui/src/util/todo.ts`). The `usage_update` `_meta`
 counters are cumulative for the session; `PromptResponse.usage` is that turn's own delta, because Vibe subtracts the
 turn's `at_start` before answering (`vibe/acp/agent.py:1043,1906-1914`). A turn's numbers therefore come from its
-snapshots, and the reply speaks only for the output of a turn that reported none. A turn reports two different kinds of
+snapshots, and the reply speaks only for output, when the snapshots carry none. A turn reports two different kinds of
 number, because OpenCode reads two different things from one message.
 
-`outputTokens` is the turn's accumulated output: the difference from a baseline initialised at `session/new` or
-`session/load`, tolerant of absent counters, errors and resets. A fresh Vibe session's baseline is a known zero, while a
-prompt with no usage measurement stays unknown, never guessed. Output does not repeat from call to call, so this is also
-its consumption.
+`outputTokens` is the turn's accumulated output: the difference from a baseline, tolerant of absent counters, errors
+and resets. The baseline is a known zero at `session/new` and whatever counters a `session/load` reports; a reopened
+session that reports none leaves the output baseline unknown instead of charging the whole session to one message, and that turn's output is the one its reply measured.
+Output does not repeat from call to call, so this is also its consumption. A turn that reported no snapshot is counted
+from what its reply reported — Vibe measures that reply from the same cumulative counters — and that number is added to
+the baseline, so the snapshot arriving next finds it accounted for rather than charging it again.
 
 `inputTokens` is context occupancy, not consumption. OpenCode shows occupancy from one assistant message's token sum and
 compacts on that same anchor (`packages/tui/src/util/session.ts:46-60`,
@@ -303,7 +325,10 @@ removal attempt each, best effort, never a reason to withhold a catalogue, and r
 parent that is a link, a file or another user's is neither swept nor entered, and discovery falls back to the plain
 `vibe-agent-discovery-*` directory 0.1.1 created, so an unusable parent never costs a provider. A host that exited
 mid-refresh therefore costs one empty directory, and only until the next refresh. Removing that directory retries,
-because Bun's `fs.rmSync` ignores `maxRetries` and `retryDelay` (`src/temp.ts`).
+because Bun's `fs.rmSync` ignores `maxRetries` and `retryDelay` (`src/temp.ts`), and the wait between attempts is a
+timer, so the host's event loop keeps running while a child lets go. The timers are unref'd, so a retry never holds the process open, and the backoff is
+bounded at 750 ms across five attempts. Discovery awaits the removal before it reports, so a catalogue is never handed
+out beside a teardown still in flight.
 
 ### 3.8 Plugin reload and generation routing
 OpenCode caches one language model per location and serves it again after this plugin's hooks are replaced, so a model

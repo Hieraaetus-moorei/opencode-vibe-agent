@@ -82,7 +82,7 @@ restart. The provider appears as **Vibe Agent** (`vibe-agent`).
 | Option | Type | Meaning |
 | --- | --- | --- |
 | `binary` | absolute path | The `vibe-acp` executable. Must be an absolute path to an existing file; anything else is treated as no runtime found. |
-| `args` | string array | Extra arguments for `vibe-acp`. |
+| `args` | string array | Extra arguments for `vibe-acp`. Must be a list of strings; anything else is treated as no runtime found. |
 | `prestart` | boolean | On by default. Starts one `vibe-acp` at activation and completes its handshake, so a session's first message does not wait for the runtime to boot. See below, including what it costs. |
 | `hostTools` | string array, or `null` | On by default, and by default it exposes whatever tools OpenCode passes the provider, minus the ones Vibe already has (`bash`, `shell`, `read`, `write`, `edit`, `patch`, `multiedit`, `apply_patch`, `grep`, `glob`, `list`, `webfetch`, `websearch`, `task`). An explicit array is an allowlist by name. `[]` or `null` turns off the bridge and only the bridge: no bridge process, no MCP server, no host-tool hooks. The AGENTS.md de-dup, the 3.2.0 floor and the `thought_level` lookup apply either way. See below. |
 | `bridgeBinary` | absolute path | The JavaScript runtime that runs the private host-tool bridge. Must be an absolute path to an existing file — anything else fails activation. Defaults to `node` on `PATH`; with no runtime at all the bridge is disabled with a `hostTools.disabled` log line and everything else keeps working. |
@@ -110,12 +110,14 @@ A user with no usable runtime can still select that model and read the fix.
 
 `prestart` is on by default: at activation, once the runtime resolves, the plugin starts one `vibe-acp` for the
 directory this OpenCode instance opened and drives it through `initialize`, so the runtime's boot is already paid when
-the first message arrives. A session whose directory matches adopts that process rather than spawning one, and the
-plugin starts the next spare behind it; a session in another directory, as a worktree session usually is, adopts
-nothing. A spare that exits, or whose handshake fails, is dropped and the session spawns as it always did: the
-pre-start is a head start, never a dependency. The cost is one idle `vibe-acp` per activation — one per OpenCode
-location — for as long as the plugin runs, even when every message goes to another provider, because the plugin
-cannot know at activation whether any message will use Vibe. `false` turns it off.
+the first message arrives. A session whose directory is that one adopts the process rather than spawning one, and the
+plugin starts the next spare behind it. A session elsewhere — a worktree session, usually — spawns as it always did,
+and the spare then moves to the directory that spawned, so the next session there is warm too. A spare that exits, or
+whose handshake fails, is not restarted in its place; the next session's own spawn replaces it, so a runtime that keeps
+failing is never restarted in a loop. The pre-start is a head start, never a dependency. The cost is at most one idle
+`vibe-acp` per activation — one per OpenCode location — for as long as the plugin runs, even when every message goes
+to another provider, because the plugin cannot know at activation whether any message will use Vibe. `false` turns it
+off and starts nothing.
 
 `hostTools` is on by default and exposes whatever OpenCode passes this provider on each request, minus the tools Vibe
 already has natively: bridging `bash` or `read` would only give the model two ways to do one thing. What is left is
@@ -403,6 +405,21 @@ directory where they are inside it. A known action whose resource is missing is 
 answers allow, deny or its own interactive prompt; a denial is returned to Vibe as the reject option and a plain
 rejection cancels the step. The plugin never answers a session or permanent grant and never saves an approval.
 
+**A Vibe tool outside that table asks once per call.** It reaches OpenCode as the generic `vibe` action, with the
+tool's own name as the resource, so with no rule for it OpenCode asks every time the tool is invoked — a prompt per
+call for a tool Vibe uses in a loop. A rule whose resource is `*` covers them all:
+
+```json
+{ "permissions": [{ "action": "vibe", "resource": "*", "effect": "allow" }] }
+```
+
+That allows every Vibe tool this table does not map, without asking: the tools your Vibe configuration, your skills and
+your MCP servers add, and Vibe's own built-ins that have no native equivalent here. The mapped actions keep their own
+rules — `edit`, `shell`, `read`, `grep`, `webfetch`, `websearch` and `external_directory` — so a `vibe` rule does not
+allow a shell command or an edit. A narrower rule names the tool: `{ "action": "vibe", "resource": "<tool name>",
+"effect": "allow" }`, using the name the ask's resource carries. `permissions` is read at the top level of
+`opencode.json`, or on an agent for that agent alone.
+
 **OpenCode decides** whole-action rules and those resources. It does **not** reproduce its own native tool checks for
 Vibe (shell command parsing, path extraction, web redirect checks), and it never sees an operation Vibe performs without
 asking. That includes, at minimum:
@@ -571,6 +588,14 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
   `usage_update.used`; when that check fails, or a counter reset, the prompt stays unknown rather than being guessed.
   Accumulated input cannot travel beside occupancy through OpenCode's provider interface, which offers one `tokens`
   object for both. Upstream: [opencode#67166](https://github.com/anomalyco/opencode/issues/67166).
+- **Tokens per second** is OpenCode's own figure, computed per step as output plus reasoning tokens over that step's
+  streaming window — first token to end of stream (`packages/util/src/session-turn.ts`). With a direct API a step is one
+  model call, so the window is that call's generation and the tool time around it is outside. Through this provider a
+  step is a Vibe turn, or the stretch of one up to a call to an OpenCode tool, which ends the step: several model calls
+  and Vibe's own tool runs share one window, so the same model speed reads as a lower figure here. The window is the
+  same wall-clock measurement either way, so the duration is comparable; the rate answers how much of a step's wall
+  time produced text, and a turn spends part of it running tools. Vibe counts reasoning tokens inside its output count
+  and reports no split, so the figure includes them and OpenCode shows reasoning as zero.
 - **Output limit** is OpenCode's own default (32 000), carried so the field is not a zero. Vibe publishes no output cap:
   it is not a Vibe capability, and requests should not be sized to it.
 - **Two compactions exist, and this provider only supplies one of them.** Vibe compacts its own session, always on, when

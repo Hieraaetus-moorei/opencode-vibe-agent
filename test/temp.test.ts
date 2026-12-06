@@ -328,6 +328,18 @@ describe("removing a directory a child still holds", () => {
   // A Windows directory that is a live process's cwd cannot be deleted: the first
   // attempt throws EBUSY. The retry is what turns that into a removal once the child
   // is gone, which is why the loop exists at all.
+  //
+  // The waits are unref'd, so they advance only while something else holds the event
+  // loop open — the same handle `./lib/harness.ts` keeps for the plugin's shutdown polls.
+  // These two tests are otherwise the loop's only work.
+  let host: ReturnType<typeof setInterval>
+  const hold = () => {
+    host = setInterval(() => {}, 1_000)
+  }
+  const release = () => {
+    clearInterval(host)
+  }
+
   test.skipIf(!WINDOWS)("the retry outlives the child holding it", async () => {
     const base = own()
     const dir = join(base, "held")
@@ -338,12 +350,47 @@ describe("removing a directory a child still holds", () => {
       { cwd: dir, stdio: "ignore" },
     )
     const exited = new Promise<void>((resolve) => child.on("exit", () => resolve()))
+    hold()
     try {
       // `ready` proves the child has the directory as its cwd and is holding it.
       await waitFor(() => (existsSync(join(dir, "ready")) ? true : undefined))
-      expect(() => rmWithRetry(dir)).not.toThrow()
+      await expect(rmWithRetry(dir)).resolves.toBeUndefined()
       expect(existsSync(dir)).toBe(false)
     } finally {
+      release()
+      await exited
+      rmSync(base, { recursive: true, force: true })
+    }
+  })
+
+  test.skipIf(!WINDOWS)("the retry waits without holding the host's event loop", async () => {
+    // The waits are the plugin's own, and they run inside an activation: a blocking sleep
+    // there is a frozen host for the length of the backoff. The timer is the witness — it
+    // cannot run while the loop is blocked, so a fired timer proves the wait yielded.
+    const base = own()
+    const dir = join(base, "held")
+    mkdirSync(dir)
+    const child = spawn(
+      process.execPath,
+      ["-e", 'require("node:fs").writeFileSync("ready", "1"); setTimeout(() => {}, 3_000)'],
+      { cwd: dir, stdio: "ignore" },
+    )
+    const exited = new Promise<void>((resolve) => child.on("exit", () => resolve()))
+    let fired = false
+    const timer = setTimeout(() => {
+      fired = true
+    }, 20)
+    hold()
+    try {
+      await waitFor(() => (existsSync(join(dir, "ready")) ? true : undefined))
+      // The child holds the directory for longer than the whole backoff, so every attempt
+      // throws EBUSY and the last one is what the caller sees.
+      await expect(rmWithRetry(dir)).rejects.toThrow()
+      expect(fired).toBe(true)
+    } finally {
+      clearTimeout(timer)
+      release()
+      child.kill()
       await exited
       rmSync(base, { recursive: true, force: true })
     }

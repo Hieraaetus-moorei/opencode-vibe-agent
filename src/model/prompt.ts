@@ -178,6 +178,18 @@ function keyOf(text: string, images: ReadonlyArray<ImageBlock>): string {
 }
 
 /**
+ * One block of the seed in the position its message holds. A user block carries its
+ * rendered text, because the lineage check reads it on every turn; every other role carries
+ * the render that builds it, because only a seed reads that.
+ */
+interface SeedBlock {
+  /** The block, rendered with the transcript. */
+  readonly text?: string
+  /** The block, rendered on the first read of the seed. */
+  readonly render?: () => string | undefined
+}
+
+/**
  * Renders the whole visible prompt. Roles become tags even for a single message,
  * so the shape of a one-message request is the shape of every later turn.
  *
@@ -186,40 +198,80 @@ function keyOf(text: string, images: ReadonlyArray<ImageBlock>): string {
  * not an instruction file, so it survives the strip: a system message that carried
  * nothing but files Vibe already has, or nothing at all, still says where the model runs.
  * It never reaches a user block, so the lineage keys are the same with or without it.
+ *
+ * The seed is built the first time it is read, and the users, images and keys are built
+ * once. A turn that only extends the delivered messages reads those three and never
+ * renders the system, assistant and tool blocks — the majority of a long history — while
+ * the first prompt of a session, or a restart, reads the seed and pays for it once.
  */
 export function transcript(
   prompt: LanguageModelV3Prompt,
   sources?: InstructionSources,
   note?: string,
 ): Rendered {
-  const blocks: string[] = []
+  const blocks: SeedBlock[] = []
   const users: string[] = []
   const userImages: Array<ReadonlyArray<ImageBlock>> = []
   const keys: string[] = []
   for (const message of prompt) {
     if (message.role === "system") {
-      const text = typeof message.content === "string" ? message.content : textOf(message.content).join("\n")
-      const forwarded = sources === undefined ? text : stripLoadedInstructions(text, sources)
-      const body = note === undefined ? forwarded : forwarded.length === 0 ? note : `${note}\n${forwarded}`
-      // Everything Vibe already holds: there is nothing left to say. A system message that
-      // was empty to begin with is still forwarded, exactly as 0.1.1 rendered it — nothing
-      // was stripped from it, so nothing about it is this module's to drop.
-      if (body.length === 0 && text.length !== 0) continue
-      blocks.push([SYSTEM_OPEN, body, SYSTEM_CLOSE].join("\n"))
+      const content = message.content
+      // Deferred: the strip and the note are read by the seed alone (§3.2).
+      blocks.push({
+        render: () => {
+          const text = typeof content === "string" ? content : textOf(content).join("\n")
+          const forwarded = sources === undefined ? text : stripLoadedInstructions(text, sources)
+          const body = note === undefined ? forwarded : forwarded.length === 0 ? note : `${note}\n${forwarded}`
+          // Everything Vibe already holds: there is nothing left to say. A system message that
+          // was empty to begin with is still forwarded, exactly as 0.1.1 rendered it — nothing
+          // was stripped from it, so nothing about it is this module's to drop.
+          if (body.length === 0 && text.length !== 0) return undefined
+          return [SYSTEM_OPEN, body, SYSTEM_CLOSE].join("\n")
+        },
+      })
       continue
     }
-    const lines = textOf(message.content)
-    if (lines.length === 0) continue
-    blocks.push(block(message.role, lines))
     if (message.role === "user") {
+      const lines = textOf(message.content)
+      if (lines.length === 0) continue
       const text = block("user", lines)
+      blocks.push({ text })
       const images = imagesOf(message.content)
       users.push(text)
       userImages.push(images)
       keys.push(keyOf(text, images))
+      continue
     }
+    const content = message.content
+    const role = message.role
+    // Deferred for the same reason: an answer or a tool result is history the lineage check
+    // never reads.
+    blocks.push({
+      render: () => {
+        const lines = textOf(content)
+        return lines.length === 0 ? undefined : block(role, lines)
+      },
+    })
   }
-  return { seed: [TRANSCRIPT_OPEN, ...blocks, TRANSCRIPT_CLOSE].join("\n"), users, userImages, keys }
+  let seed: string | undefined
+  return {
+    get seed(): string {
+      // The tags alone make a non-empty seed, so `undefined` is the only "not built yet".
+      if (seed === undefined) {
+        const lines = [TRANSCRIPT_OPEN]
+        for (const part of blocks) {
+          const line = part.render?.() ?? part.text
+          if (line !== undefined) lines.push(line)
+        }
+        lines.push(TRANSCRIPT_CLOSE)
+        seed = lines.join("\n")
+      }
+      return seed
+    },
+    users,
+    userImages,
+    keys,
+  }
 }
 
 /**

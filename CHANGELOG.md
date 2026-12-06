@@ -15,6 +15,17 @@ All notable changes to this project are documented here. The format follows
   Windows host logs one `containment.taskkill` line at activation saying so. POSIX is unchanged, and any value other
   than `"job"` or `"taskkill"` fails activation.
 
+### Changed
+
+- A catalogue refresh that found nothing new still renews the cache row, so an activation past the six-hour mark no
+  longer runs full discovery — and the runtime cold start in front of it — when nothing changed.
+- A cached catalogue is tied to the runtime that discovered it: repointing `binary`, or upgrading the runtime behind the
+  same path, re-discovers models and effort levels instead of serving the previous install's for six hours.
+- Discovery's scratch-directory removal waits on a timer between attempts instead of blocking OpenCode's event loop for
+  up to three quarters of a second while a child lets go of the directory.
+- A prompt's seed is built when it is read, and each user block is rendered once, so a later turn no longer renders the
+  system, assistant and tool blocks it does not send.
+
 ### Fixed
 
 - A failed discovery no longer leaves a provider registered with an empty model list and no explanation. The refresh's
@@ -25,6 +36,20 @@ All notable changes to this project are documented here. The format follows
   returns no model logs one `[vibe-agent] catalog.empty ` line, and a catalogue that is discovered but cannot be written or
   reloaded logs one `[vibe-agent] catalog.failed ` line, so an empty model list is visible in both cases. A discovery
   aborted by teardown still reports nothing.
+- A bridged tool call for a name this session did not advertise returns a tool error naming the tool. It used to be a
+  JSON-RPC error, which Vibe reports as `mcp_transport_failed` and whose text it drops.
+- A runtime that closes its ACP stream while the process lives is retired like an exited child: the next turn spawns a
+  new one and reopens the saved Vibe session with `session/load`, where every later turn in that session used to fail
+  with "could not be reopened".
+- A short credential whose shape names it — `sk-…`, `pk_…`, `api_key-…` — is redacted from a runtime's error message.
+  A runtime error's `data` bag is no longer copied into the error this provider shows; nothing reads it.
+- A `binary` or `args` plugin option that is not a path or a list of strings is reported through the placeholder model,
+  with a message naming the option. It used to be ignored, and `VIBE_ACP_PATH` or `PATH` decided which runtime ran.
+  A setup that ran only because of that fallback shows the placeholder after upgrading, until the option is corrected
+  or removed.
+- A turn whose reopened session replayed no usage counters reports the output its own reply measured. It used to
+  report the whole session's output as that one message's.
+- A turn's output is no longer counted twice when its reply, rather than a snapshot, supplied it.
 
 ## [0.3.1] — 2026-12-04
 

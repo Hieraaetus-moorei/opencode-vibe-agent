@@ -78,6 +78,173 @@ describe("a follow-up that is not a command Vibe runs", () => {
   })
 })
 
+describe("the seed a first prompt carries", () => {
+  /**
+   * These are the bytes the renderer produced before it was made lazy, captured from it.
+   * A seed is what a Vibe session is started with, and a replay is proven against it
+   * (§3.1), so its exact shape is a contract: deferring the work must change what is read
+   * and when, never what is written.
+   */
+  const CASES: ReadonlyArray<{ readonly name: string; readonly prompt: readonly unknown[]; readonly note?: string; readonly seed: string }> = [
+    {
+      name: "a system message, a tool call and its result, and two user messages",
+      prompt: [
+        { role: "system", content: "You are OpenCode." },
+        { role: "user", content: [{ type: "text", text: "hello" }] },
+        { role: "assistant", content: [{ type: "text", text: "hi" }] },
+        {
+          role: "assistant",
+          content: [{ type: "tool-call", toolCallId: "c1", toolName: "read_file", input: { path: "a.ts" } }],
+        },
+        {
+          role: "tool",
+          content: [{ type: "tool-result", toolCallId: "c1", toolName: "read_file", output: { type: "text", value: "ok" } }],
+        },
+        { role: "user", content: [{ type: "text", text: "again" }] },
+      ],
+      seed: [
+        "<opencode-transcript>",
+        "<opencode-system>",
+        "You are OpenCode.",
+        "</opencode-system>",
+        "<user>",
+        "hello",
+        "</user>",
+        "<assistant>",
+        "hi",
+        "</assistant>",
+        "<assistant>",
+        '<tool-call id="c1" name="read_file">',
+        '{"path":"a.ts"}',
+        "</tool-call>",
+        "</assistant>",
+        "<tool>",
+        '<tool-result id="c1" name="read_file">',
+        '{"type":"text","value":"ok"}',
+        "</tool-result>",
+        "</tool>",
+        "<user>",
+        "again",
+        "</user>",
+        "</opencode-transcript>",
+      ].join("\n"),
+    },
+    {
+      name: "system content as parts, and one attachment the runtime takes and one it does not",
+      prompt: [
+        { role: "system", content: [{ type: "text", text: "first" }, { type: "text", text: "second" }] },
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "look" },
+            { type: "file", mediaType: "image/png", data: "AAAA" },
+            { type: "file", mediaType: "text/markdown", data: "notes" },
+          ],
+        },
+      ],
+      seed: [
+        "<opencode-transcript>",
+        "<opencode-system>",
+        "first",
+        "second",
+        "</opencode-system>",
+        "<user>",
+        "look",
+        "[attachment: image/png]",
+        "[attachment: text/markdown]",
+        "</user>",
+        "</opencode-transcript>",
+      ].join("\n"),
+    },
+    {
+      name: "an empty system message, which the note alone fills",
+      prompt: [
+        { role: "system", content: "" },
+        { role: "user", content: [{ type: "text", text: "hello" }] },
+      ],
+      note: "NOTE",
+      seed: [
+        "<opencode-transcript>",
+        "<opencode-system>",
+        "NOTE",
+        "</opencode-system>",
+        "<user>",
+        "hello",
+        "</user>",
+        "</opencode-transcript>",
+      ].join("\n"),
+    },
+    {
+      name: "a reasoning part, an approval and a JSON tool result with no system message",
+      prompt: [
+        { role: "assistant", content: [{ type: "reasoning", text: "thinking", signature: "x" }] },
+        { role: "assistant", content: [{ type: "tool-approval-response", approvalId: "a1", approved: true }] },
+        {
+          role: "tool",
+          content: [{ type: "tool-result", toolCallId: "c2", toolName: "bash", output: { type: "json", value: { code: 0 } } }],
+        },
+        { role: "user", content: [{ type: "text", text: "done" }] },
+      ],
+      seed: [
+        "<opencode-transcript>",
+        "<assistant>",
+        '<tool-approval id="a1" approved="true">',
+        "</tool-approval>",
+        "</assistant>",
+        "<tool>",
+        '<tool-result id="c2" name="bash">',
+        '{"type":"json","value":{"code":0}}',
+        "</tool-result>",
+        "</tool>",
+        "<user>",
+        "done",
+        "</user>",
+        "</opencode-transcript>",
+      ].join("\n"),
+    },
+  ]
+
+  test.each(CASES.map((entry) => [entry.name, entry] as const))("%s", (_name, entry) => {
+    // SAFETY: each fixture is a prompt in the shape the host sends, including the
+    // `tool-approval-response` part this provider's `textOf` renders.
+    const prompt = entry.prompt as LanguageModelV3Prompt
+    expect(transcript(prompt, undefined, entry.note).seed).toBe(entry.seed)
+  })
+
+  test("a later turn does not render what only the seed reads", () => {
+    // `turn()` reads the users, their images and their keys on every request; the system,
+    // assistant and tool blocks are only ever read when a seed is built. A later turn that
+    // paid for them was rendering a transcript it then threw away.
+    let reads = 0
+    // The assistant message's one part is a getter, so reading the block at all is visible.
+    const content: Array<{ type: "text"; text: string }> = []
+    Object.defineProperty(content, 0, {
+      enumerable: true,
+      get() {
+        reads += 1
+        return { type: "text", text: "answer" }
+      },
+    })
+    const prompt: LanguageModelV3Prompt = [
+      { role: "system", content: "seed only" },
+      { role: "user", content: [{ type: "text", text: "hello" }] },
+      { role: "assistant", content },
+    ]
+    const rendered = transcript(prompt)
+    expect(rendered.users).toHaveLength(1)
+    expect(rendered.keys).toHaveLength(1)
+    expect(rendered.userImages).toHaveLength(1)
+    expect(reads).toBe(0)
+
+    // Read once, and remembered: the seed is a value every caller may ask for again.
+    const seed = rendered.seed
+    expect(seed).toContain("seed only")
+    expect(seed).toContain("answer")
+    expect(rendered.seed).toBe(seed)
+    expect(reads).toBe(1)
+  })
+})
+
 describe("the note a seed opens with", () => {
   // The note is the plugin's own words, not something the user typed: it opens the system
   // block and never a user block, so what the lineage check hashes — the rendered user

@@ -43,22 +43,30 @@ export function scratchParent(temp = tmpdir()): string {
  * `maxRetries: 20, retryDelay: 100` still threw `EBUSY` after 1 ms. That is exactly the
  * Windows case this function exists for — the child is still exiting when the plugin
  * discards its scratch directory — so the loop is written out.
+ *
+ * The wait is asynchronous, and that is the point: an activation runs this on the host's
+ * own event loop, so a blocking sleep there is a host that cannot answer anything for the
+ * length of the backoff — up to three quarters of a second when a child is slow to exit.
+ * The timer is unref'd, so a cancelled teardown never holds the process open.
  */
-export function rmWithRetry(path: string, attempts = ATTEMPTS): void {
+export async function rmWithRetry(path: string, attempts = ATTEMPTS): Promise<void> {
   for (let attempt = 0; ; attempt += 1) {
     try {
       rmSync(path, { recursive: true, force: true })
       return
     } catch (error) {
       if (attempt + 1 >= attempts) throw error
-      pause(50 * 2 ** attempt)
+      await pause(50 * 2 ** attempt)
     }
   }
 }
 
-/** A blocking wait: a removal must finish before the caller carries on. */
-function pause(ms: number): void {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+/** The wait between two attempts: a timer, so the host's loop keeps running. */
+async function pause(ms: number): Promise<void> {
+  await new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, ms)
+    timer.unref?.()
+  })
 }
 
 export interface Scratch {
