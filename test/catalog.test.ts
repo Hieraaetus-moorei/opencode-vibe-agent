@@ -364,10 +364,10 @@ describe("A2 discovery", () => {
     expect(teardownRemainder("group")).toContain("process group")
   })
 
-  // R4-2: the platform derivation. `closed()` asks `teardownMechanism` what actually
-  // guards the tree, and `containment` only means something on Windows — on POSIX
-  // `spawn` ignores it and the detached group owns the child. The table pins every
-  // combination, so dropping or flattening the derivation fails here on any host.
+  // The platform derivation. `closed()` asks `teardownMechanism` what actually guards
+  // the tree, and `containment` only means something on Windows — on POSIX `spawn`
+  // ignores it and the detached group owns the child. The table pins every combination,
+  // so dropping or flattening the derivation fails here on any host.
   test("the mechanism that guards the tree is derived from platform and containment", () => {
     const rows = [
       ["win32", "job", "job"],
@@ -463,18 +463,19 @@ describe("A2 discovery", () => {
     },
   )
 
-  // R4-1: the wiring, driven through the real `taskkill` path — no child process, no
-  // registry. `observeTaskkillExit` is what `taskkill` calls, with the remaining budget
-  // as a number. The object below is child-shaped: it has no exit yet, and delivers the
-  // exit event 120 ms after the kill. That delay is the whole point — it sits between a
-  // spent budget and the 250 ms floor, so the answer separates the two wirings.
+  // The wiring, driven through the real `taskkill` body — no child process, no registry.
+  // `observeTaskkillExit` is what `taskkill` calls, and it takes the remaining budget as
+  // the `Budget` object. The object below is child-shaped: it has no exit yet, and
+  // delivers the exit event after a delay this test chooses. The delay is the whole
+  // point — it separates the floor from the budget that is larger than the floor.
   //
-  // What this proves: behaviour, in `taskkill`'s own body. What it does not: that
-  // `taskkill` passes `budget.left`. That call site is one line inside `taskkill`, which
-  // needs a real `ChildProcess` in the registry; it is covered by the Windows-only case
-  // above and by `test/process.test.ts`, and a structural check of it would only restate
-  // the line it checks.
-  test("a spent budget still observes the exit the kill already caused", async () => {
+  // What this proves: behaviour, in `taskkill`'s own body, for both inputs that matter —
+  // a spent budget still sees a late exit, a floor alone cannot cut a longer budget
+  // short, and a spent budget still gives up. It does not prove that `taskkill` hands
+  // over its own `Budget` rather than a fresh one; that line needs a real `ChildProcess`
+  // in the registry and is proven in `test/process.test.ts`, which drives `stop()` with
+  // an injected runner that ends the child after 400 ms.
+  test("the exit observation waits out a spent budget and never outlives a larger one", async () => {
     const child = () => {
       let exit: number | null = null
       const signal: NodeJS.Signals | null = null
@@ -490,7 +491,7 @@ describe("A2 discovery", () => {
         once(_event: "exit", listener: () => void) {
           listeners.push(listener)
         },
-        // What the kernel does 120 ms after the kill: record the code, then emit.
+        // What the kernel does `delay` ms after the kill: record the code, then emit.
         end(code: number) {
           exit = code
           for (const listener of listeners) listener()
@@ -499,18 +500,25 @@ describe("A2 discovery", () => {
     }
 
     // A fresh child per case, because an observed exit is terminal.
-    const spend = async (left: number) => {
+    const spend = async (left: number, delay: number) => {
       const victim = child()
       const result = await observeTaskkillExit(victim, { left }, 4242, () => {
-        setTimeout(() => victim.end(0), 120)
+        setTimeout(() => victim.end(0), delay)
       })
       return result
     }
 
-    // Spent budget: without the floor this is `settles(exited, 0)`, which gives up
-    // before the exit arrives, and the teardown is reported unconfirmed.
-    expect(await spend(0)).toEqual({ confirmed: true, note: "taskkill ended the child" })
-    // The same call with a budget that already outlasts the delay.
-    expect(await spend(1_000)).toEqual({ confirmed: true, note: "taskkill ended the child" })
+    // Spent budget, exit after 120 ms: without the floor this is `settles(exited, 0)`,
+    // which gives up before the exit arrives and reports the teardown unconfirmed.
+    expect(await spend(0, 120)).toEqual({ confirmed: true, note: "taskkill ended the child" })
+    // A budget larger than the floor, exit after 400 ms: a floor that ignored the budget
+    // would give up at 250 ms and report unconfirmed. The budget must win here.
+    expect(await spend(1_000, 400)).toEqual({ confirmed: true, note: "taskkill ended the child" })
+    // Spent budget, exit after 400 ms, well past every window: the wait is bounded, so
+    // the teardown is still reported unconfirmed rather than hanging.
+    expect(await spend(0, 400)).toEqual({
+      confirmed: false,
+      note: "the taskkill child's exit was not observed, so its ownership is unconfirmed",
+    })
   })
 })

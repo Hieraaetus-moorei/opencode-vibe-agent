@@ -209,6 +209,46 @@ describe.skipIf(!WINDOWS)("the taskkill containment option", () => {
     expect((await stop(spawned.child, 0)).confirmed).toBe(true)
     expect(running()).toBe(0)
   })
+
+  // The budget a teardown starts with has to reach the exit wait. The stdin grace comes
+  // off that same budget first, so a small grace leaves most of it for the exit wait. An
+  // exit at 400 ms is past the 250 ms floor and inside the 1 s budget, so only a teardown
+  // that carried its own remaining budget through can confirm it: a fresh or empty budget
+  // here reports the child unconfirmed and leaves it registered.
+  test("a teardown waits its own remaining budget, not just the floor", async () => {
+    const pidFile = join(dir(), "pid")
+    const spawned = spawn(
+      { ...input([HANG, pidFile]), containment: "taskkill" },
+      {
+        contain: () => undefined,
+        teardownMs: 1_000,
+        // The job-less kill: end the child after 400 ms, which is later than the floor
+        // and earlier than the remaining budget. This is what a slow real taskkill does.
+        taskkill: (pid) => {
+          setTimeout(() => {
+            try {
+              process.kill(pid, "SIGKILL")
+            } catch {
+              // Already gone.
+            }
+          }, 400)
+        },
+      },
+    )
+    const pid = Number(await waitFor(() => read(pidFile)))
+    try {
+      const teardown = await stop(spawned.child, 50)
+      expect(teardown.confirmed).toBe(true)
+      expect(teardown.note).toContain("taskkill ended the child")
+      expect(running()).toBe(0)
+      expect(alive(pid)).toBe(false)
+    } finally {
+      // A failed assertion above must not leave the child or its registration behind for
+      // the next test's process accounting.
+      spawned.child.kill("SIGKILL")
+      await waitFor(() => (running() === 0 ? true : undefined))
+    }
+  })
 })
 
 describe.skipIf(WINDOWS)("the POSIX process group", () => {
