@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/assets/logo.webp" alt="opencode-vibe-agent logo" width="160"></p>
+
 # opencode-vibe-agent
 
 Mistral Vibe as an [OpenCode](https://github.com/anomalyco/opencode) V2 provider. The package registers the provider
