@@ -254,6 +254,23 @@ function option(options: readonly ConfigOption[], id: string): ConfigOption | un
  */
 export type TeardownMechanism = "job" | "taskkill" | "group"
 
+/**
+ * The mechanism that actually guards the tree, from the platform and the operator's
+ * Windows option.
+ *
+ * `containment` only means something on Windows: `spawn` ignores it on POSIX and the
+ * detached process group is the owner there, so both Windows options collapse to `group`
+ * elsewhere. Pure, and taking the platform as an argument, so every combination is
+ * pinned by a table instead of only the one this host happens to run.
+ */
+export function teardownMechanism(
+  platform: NodeJS.Platform,
+  containment: "job" | "taskkill",
+): TeardownMechanism {
+  if (platform !== "win32") return "group"
+  return containment === "taskkill" ? "taskkill" : "job"
+}
+
 export function teardownRemainder(mechanism: TeardownMechanism): string {
   if (mechanism === "taskkill") {
     // stdin EOF also ends the child, so `taskkill` is not the only thing that does.
@@ -276,9 +293,8 @@ async function closed(
   containment: "job" | "taskkill",
 ): Promise<DiscoveryRefused | undefined> {
   // On POSIX `spawn` ignores `containment` and the detached process group owns the
-  // tree, so the mechanism the refusal describes has to be derived here, not passed on.
-  const mechanism: TeardownMechanism =
-    process.platform !== "win32" ? "group" : containment === "taskkill" ? "taskkill" : "job"
+  // tree, so the mechanism the refusal describes is derived from the platform here.
+  const mechanism = teardownMechanism(process.platform, containment)
   const remaining = teardownRemainder(mechanism)
   let teardown: Teardown | undefined
   try {

@@ -8,8 +8,8 @@ import { describe, expect, test } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, dirname, join } from "node:path"
-import { DiscoveryRefused, discover, teardownRemainder, type DiscoverInput } from "../src/catalog.ts"
-import { ContainmentError, exitObservationMs, running, settles, stopAll } from "../src/runtime/process.ts"
+import { DiscoveryRefused, discover, teardownMechanism, teardownRemainder, type DiscoverInput } from "../src/catalog.ts"
+import { ContainmentError, observeTaskkillExit, running, stopAll } from "../src/runtime/process.ts"
 import { AGENT, waitFor } from "./lib/harness.ts"
 
 /** Two models with different level sets, so a per-model answer is distinguishable. */
@@ -364,6 +364,29 @@ describe("A2 discovery", () => {
     expect(teardownRemainder("group")).toContain("process group")
   })
 
+  // R4-2: the platform derivation. `closed()` asks `teardownMechanism` what actually
+  // guards the tree, and `containment` only means something on Windows — on POSIX
+  // `spawn` ignores it and the detached group owns the child. The table pins every
+  // combination, so dropping or flattening the derivation fails here on any host.
+  test("the mechanism that guards the tree is derived from platform and containment", () => {
+    const rows = [
+      ["win32", "job", "job"],
+      ["win32", "taskkill", "taskkill"],
+      ["linux", "job", "group"],
+      ["linux", "taskkill", "group"],
+      ["darwin", "job", "group"],
+      ["darwin", "taskkill", "group"],
+    ] as const
+    for (const [platform, containment, expected] of rows) {
+      expect(teardownMechanism(platform, containment)).toBe(expected)
+    }
+    // The implementation's own answer on this host, through the same function `closed()`
+    // calls: a Windows run with the default option must not report `group`.
+    expect(teardownMechanism(process.platform, "job")).toBe(
+      process.platform === "win32" ? "job" : "group",
+    )
+  })
+
   // The two unprovable Windows teardowns, one per mode: the refusal's detail must match
   // the teardown the run actually had. Both keep their registration on purpose, so each
   // retires its own child — a leftover would colour another test's process accounting.
@@ -396,14 +419,12 @@ describe("A2 discovery", () => {
       }
 
       // The job-less mode: the runner confirms nothing, because nothing was observed.
-      // This child does not exit on stdin EOF, so the teardown cannot prove it gone;
-      // without `onStdinEof: "hang"` it would exit within the budget and the refusal
-      // would never happen. `teardownMs: 1` is the adversarial budget: the first
-      // teardown spends it on the stdin grace wait, so the retry that `stopAll` runs
-      // starts with nothing left (`runtime/process.ts`). It must still observe the
-      // killed child's exit, which is what retires the retained registration; a
-      // teardown that cannot see that exit at any budget would leave the registration
-      // and `running()` would never return to zero.
+      // This child does not exit on stdin EOF, so the first teardown cannot prove it
+      // gone; without `onStdinEof: "hang"` it would exit inside its nominal wait and the
+      // refusal would never happen. `teardownMs: 1` is the adversarial nominal budget:
+      // the stdin grace wait spends it, so the retry `stopAll` runs a moment later starts
+      // with a spent budget and must still observe the killed child's exit, which is what
+      // retires the retained registration.
       const hanging = fixture({
         models: MODELS,
         initialModels: [MODELS[0]!.id],
@@ -442,37 +463,54 @@ describe("A2 discovery", () => {
     },
   )
 
-  // Beleg 3, the deterministic half. The teardown's failure mode is a wait that is too
-  // short, not a child that misbehaves: the retry in the case above asks `taskkill` for an
-  // exit with a spent budget, and `settles` gives up before the exit event can be
-  // delivered. Driving a real child to prove that measures the scheduler. So this drives
-  // the wiring itself — `exitObservationMs` builds the window `taskkill` passes to
-  // `settles` — with a value that settles 120 ms after the call. At a zero floor the
-  // window collapses and the wait reports "not settled"; at the shipped 250 ms floor the
-  // window outlasts the delay and the value is seen. Both halves are pure time, no child.
-  test("the exit-observation floor is what lets a late exit be seen", async () => {
-    // 120 ms sits between the two windows: too late for a collapsed one, early for 250.
-    const settlesLate = async (remaining: number) => {
-      let delivered: string | undefined
-      // Deliberately ref'd: `settles` unrefs its own timer, so a run with both unref'd
-      // would have nothing keeping the loop alive and the value would never arrive.
-      const late = new Promise<string>((resolve) => {
-        setTimeout(() => resolve("the child's exit"), 120)
-      })
-      const seen = await settles(
-        late.then((value) => {
-          delivered = value
-        }),
-        exitObservationMs(remaining),
-      )
-      return { seen, delivered }
+  // R4-1: the wiring, driven through the real `taskkill` path — no child process, no
+  // registry. `observeTaskkillExit` is what `taskkill` calls, with the remaining budget
+  // as a number. The object below is child-shaped: it has no exit yet, and delivers the
+  // exit event 120 ms after the kill. That delay is the whole point — it sits between a
+  // spent budget and the 250 ms floor, so the answer separates the two wirings.
+  //
+  // What this proves: behaviour, in `taskkill`'s own body. What it does not: that
+  // `taskkill` passes `budget.left`. That call site is one line inside `taskkill`, which
+  // needs a real `ChildProcess` in the registry; it is covered by the Windows-only case
+  // above and by `test/process.test.ts`, and a structural check of it would only restate
+  // the line it checks.
+  test("a spent budget still observes the exit the kill already caused", async () => {
+    const child = () => {
+      let exit: number | null = null
+      const signal: NodeJS.Signals | null = null
+      const listeners: Array<() => void> = []
+      return {
+        get exitCode() {
+          return exit
+        },
+        get signalCode() {
+          return signal
+        },
+        pid: 4242,
+        once(_event: "exit", listener: () => void) {
+          listeners.push(listener)
+        },
+        // What the kernel does 120 ms after the kill: record the code, then emit.
+        end(code: number) {
+          exit = code
+          for (const listener of listeners) listener()
+        },
+      }
     }
 
-    // A spent budget: the window is the floor, so the exit is observed.
-    expect(await settlesLate(0)).toEqual({ seen: true, delivered: "the child's exit" })
-    // The window is the budget when the budget is larger, and the floor is 250 ms.
-    expect(exitObservationMs(0)).toBe(250)
-    expect(exitObservationMs(5)).toBe(250)
-    expect(exitObservationMs(10_000)).toBe(10_000)
+    // A fresh child per case, because an observed exit is terminal.
+    const spend = async (left: number) => {
+      const victim = child()
+      const result = await observeTaskkillExit(victim, { left }, 4242, () => {
+        setTimeout(() => victim.end(0), 120)
+      })
+      return result
+    }
+
+    // Spent budget: without the floor this is `settles(exited, 0)`, which gives up
+    // before the exit arrives, and the teardown is reported unconfirmed.
+    expect(await spend(0)).toEqual({ confirmed: true, note: "taskkill ended the child" })
+    // The same call with a budget that already outlasts the delay.
+    expect(await spend(1_000)).toEqual({ confirmed: true, note: "taskkill ended the child" })
   })
 })

@@ -191,7 +191,8 @@ describe.skipIf(!WINDOWS)("the taskkill containment option", () => {
       { ...input([HANG, join(dir(), "pid")]), containment: "taskkill" },
       {
         contain: () => undefined,
-        // A short budget keeps this case fast; absent it is the production teardown bound.
+        // A short nominal budget keeps this case fast. It is not a ceiling: the
+        // unobserved-exit wait may add up to two EXIT_OBSERVATION_MS windows on top.
         teardownMs: 200,
         taskkill: () => {},
       },
