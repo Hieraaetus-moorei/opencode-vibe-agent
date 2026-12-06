@@ -11,7 +11,7 @@ All notable changes to this project are documented here. The format follows
 - The `containment` plugin option, `"job"` by default. On Windows a Job Object still owns the child and a child that
   cannot be contained is never started; `containment: "taskkill"` is the explicit job-less opt-in for a host without
   `bun:ffi`, where teardown runs `taskkill /PID <pid> /T /F` and reports the child gone only when its own exit was
-  observed. The choice reaches every child the plugin starts, discovery included, so a host without `bun:ffi` gets a
+  observed. The choice reaches every session and discovery child, so a host without `bun:ffi` gets a
   model catalogue as well as sessions. The opt-in gives up kill-on-close, so a host crash can leave the child and its
   descendants running, and a Windows host logs one `containment.taskkill` line at activation saying so. POSIX is
   unchanged, and any value other than `"job"` or `"taskkill"` fails activation.
