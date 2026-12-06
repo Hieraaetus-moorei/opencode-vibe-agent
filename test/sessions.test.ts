@@ -2139,137 +2139,137 @@ describe("A9 streaming and usage", () => {
   })
 })
 
+// §3.6: a turn that reports no snapshot is counted from its reply, which Vibe takes from the
+// same cumulative counters — so the snapshot that arrives next must not charge those tokens
+// again. Turn one ends before any `usage_update` reaches the client, which is legal: Vibe
+// sends them fire-and-forget (`vibe/acp/agent.py:1947`).
+test("output a turn reported from its reply is not counted again by the next snapshot", async () => {
+  const h = harness({
+    usages: [
+      { inputTokens: 100, outputTokens: 5 },
+      { inputTokens: 60, outputTokens: 5 },
+    ],
+    turns: [
+      [{ text: "a" }],
+      [{ usage: { promptTokens: 160, completionTokens: 5, used: 105 } }, { text: "b" }],
+    ],
+  })
+  const first = await h.settle({ prompt: userPrompt("one") })
+  const second = await h.settle({ prompt: conversation("one", "two") })
+  expect([first.error, second.error]).toEqual([undefined, undefined])
+  const reported = [finish(first.parts)!.usage.outputTokens.total, finish(second.parts)!.usage.outputTokens.total]
+  // Vibe's cumulative output for the session after both turns is five: what the reply said
+  // once is the whole of it, and the snapshot found nothing left to charge.
+  expect(reported).toEqual([5, 0])
+  // The count it did grow by brackets no call — `used` measures one, and this delta is the
+  // session's — so the prompt stays unknown rather than being guessed.
+  expect(finish(second.parts)!.usage.inputTokens.total).toBeUndefined()
+  await h.dispose()
+})
+
+/**
+ * The storage a session's row is already in, written by an instance that has since retired: what
+ * a second instance's `session/load` replays.
+ */
+async function savedRow(): Promise<MemoryStorage> {
+  const storage = new MemoryStorage()
+  const first = harness({ turns: [[{ text: "a" }]] }, { storage })
+  await driveTurn(first.sessions, { prompt: userPrompt("one") })
+  await first.dispose()
+  return storage
+}
+
+// §3.6: the baseline is a measurement. A session reopened with no counters has none, so its
+// first turn's numbers are unknown — never the whole session charged to one message.
+test("a reopened session that reports no counters leaves the turn's usage unknown", async () => {
+  const storage = await savedRow()
+  // The same storage, a new plugin instance: the saved session is reopened and reports
+  // neither a `usage_update` during the load nor one this turn.
+  const second = harness(
+    {
+      load: { omitCounters: true },
+      usages: [null],
+      turns: [[{ usage: { promptTokens: 900, completionTokens: 100, used: 1000 } }, { text: "b" }]],
+    },
+    { storage },
+  )
+  const result = await driveTurn(second.sessions, { prompt: conversation("one", "two") })
+  expect(text(result)).toBe("b")
+  // 900 prompt tokens are the session's history. Without a baseline nothing says how much
+  // of it was already counted, so both sides stay unknown.
+  expect(finish(result)!.usage.inputTokens.total).toBeUndefined()
+  expect(finish(result)!.usage.outputTokens.total).toBeUndefined()
+  expect(finish(result)!.usage.inputTokens.cacheRead).toBeUndefined()
+  await second.dispose()
+})
+
+// §3.6: a snapshot measured with no baseline has no output of its own — how much of the
+// session's output was already counted is what the missing counters would have said — while
+// the bracket still measures the final call's prompt. The reply carries exactly this turn's
+// output, so it fills that one number instead of the turn reporting a prompt and no output.
+test("a snapshot with no baseline still reports the output its reply measured", async () => {
+  const storage = await savedRow()
+  // The reopened session reports no counters, so this turn's first snapshot is its only
+  // baseline and cannot be subtracted from. Its two snapshots still bracket the final call:
+  // prompt 1,100 − 1,000, output 107 − 100, and `used` says one call of 100 + 7.
+  const second = harness(
+    {
+      load: { omitCounters: true },
+      usages: [
+        { inputTokens: 1_100, outputTokens: 7 },
+        { inputTokens: 1_200, outputTokens: 5 },
+      ],
+      turns: [
+        [
+          { usage: { promptTokens: 1_000, completionTokens: 100 } },
+          { usage: { promptTokens: 1_100, completionTokens: 107, used: 107 } },
+          { text: "b" },
+        ],
+        [{ usage: { promptTokens: 1_200, completionTokens: 112, used: 105 } }, { text: "c" }],
+      ],
+    },
+    { storage },
+  )
+  const result = await driveTurn(second.sessions, { prompt: conversation("one", "two") })
+  expect(finish(result)!.usage.inputTokens.total).toBe(100)
+  expect(finish(result)!.usage.outputTokens.total).toBe(7)
+
+  // The counters that turn ended on are the next turn's baseline, so it reports its own
+  // growth — 112 − 107 — and the reply's seven are not charged a second time.
+  const third = await driveTurn(second.sessions, { prompt: conversation("one", "two", "three") })
+  expect(finish(third)!.usage.inputTokens.total).toBe(100)
+  expect(finish(third)!.usage.outputTokens.total).toBe(5)
+  await second.dispose()
+})
+
+test("a reply's output never becomes a baseline for a counter the session never reported", async () => {
+  const storage = await savedRow()
+  // Reopened with no counters, then two turns whose snapshots carry no output counter: each
+  // reply is the only output measurement. When the counter finally appears it is the session's
+  // total, and nothing measured where it started, so the turn reports what its reply said.
+  const second = harness(
+    {
+      load: { omitCounters: true },
+      usages: [{ outputTokens: 7 }, { outputTokens: 5 }, { outputTokens: 3 }],
+      turns: [
+        [{ usage: { promptTokens: 1_000 } }, { text: "b" }],
+        [{ usage: { promptTokens: 1_100 } }, { text: "c" }],
+        [{ usage: { promptTokens: 1_200, completionTokens: 120 } }, { text: "d" }],
+      ],
+    },
+    { storage },
+  )
+  const outputs: Array<number | undefined> = []
+  for (const prompt of [conversation("one", "two"), conversation("one", "two", "three"), conversation("one", "two", "three", "four")]) {
+    outputs.push(finish(await driveTurn(second.sessions, { prompt }))!.usage.outputTokens.total)
+  }
+  expect(outputs).toEqual([7, 5, 3])
+  await second.dispose()
+})
+
 // A turn Vibe ends deliberately — cancelled, refused, or out of turn budget — is a
 // normal stop for the host: `other` reads there as an unknown finish reason and is
 // reported as a provider failure (ARCHITECTURE §6).
-  // §3.6: a turn that reports no snapshot is counted from its reply, which Vibe takes from the
-  // same cumulative counters — so the snapshot that arrives next must not charge those tokens
-  // again. Turn one ends before any `usage_update` reaches the client, which is legal: Vibe
-  // sends them fire-and-forget (`vibe/acp/agent.py:1947`).
-  test("output a turn reported from its reply is not counted again by the next snapshot", async () => {
-    const h = harness({
-      usages: [
-        { inputTokens: 100, outputTokens: 5 },
-        { inputTokens: 60, outputTokens: 5 },
-      ],
-      turns: [
-        [{ text: "a" }],
-        [{ usage: { promptTokens: 160, completionTokens: 5, used: 105 } }, { text: "b" }],
-      ],
-    })
-    const first = await h.settle({ prompt: userPrompt("one") })
-    const second = await h.settle({ prompt: conversation("one", "two") })
-    expect([first.error, second.error]).toEqual([undefined, undefined])
-    const reported = [finish(first.parts)!.usage.outputTokens.total, finish(second.parts)!.usage.outputTokens.total]
-    // Vibe's cumulative output for the session after both turns is five: what the reply said
-    // once is the whole of it, and the snapshot found nothing left to charge.
-    expect(reported).toEqual([5, 0])
-    // The count it did grow by brackets no call — `used` measures one, and this delta is the
-    // session's — so the prompt stays unknown rather than being guessed.
-    expect(finish(second.parts)!.usage.inputTokens.total).toBeUndefined()
-    await h.dispose()
-  })
-
-  /**
-   * The storage a session's row is already in, written by an instance that has since retired: what
-   * a second instance's `session/load` replays.
-   */
-  async function savedRow(): Promise<MemoryStorage> {
-    const storage = new MemoryStorage()
-    const first = harness({ turns: [[{ text: "a" }]] }, { storage })
-    await driveTurn(first.sessions, { prompt: userPrompt("one") })
-    await first.dispose()
-    return storage
-  }
-
-  // §3.6: the baseline is a measurement. A session reopened with no counters has none, so its
-  // first turn's numbers are unknown — never the whole session charged to one message.
-  test("a reopened session that reports no counters leaves the turn's usage unknown", async () => {
-    const storage = await savedRow()
-    // The same storage, a new plugin instance: the saved session is reopened and reports
-    // neither a `usage_update` during the load nor one this turn.
-    const second = harness(
-      {
-        load: { omitCounters: true },
-        usages: [null],
-        turns: [[{ usage: { promptTokens: 900, completionTokens: 100, used: 1000 } }, { text: "b" }]],
-      },
-      { storage },
-    )
-    const result = await driveTurn(second.sessions, { prompt: conversation("one", "two") })
-    expect(text(result)).toBe("b")
-    // 900 prompt tokens are the session's history. Without a baseline nothing says how much
-    // of it was already counted, so both sides stay unknown.
-    expect(finish(result)!.usage.inputTokens.total).toBeUndefined()
-    expect(finish(result)!.usage.outputTokens.total).toBeUndefined()
-    expect(finish(result)!.usage.inputTokens.cacheRead).toBeUndefined()
-    await second.dispose()
-  })
-
-  // §3.6: a snapshot measured with no baseline has no output of its own — how much of the
-  // session's output was already counted is what the missing counters would have said — while
-  // the bracket still measures the final call's prompt. The reply carries exactly this turn's
-  // output, so it fills that one number instead of the turn reporting a prompt and no output.
-  test("a snapshot with no baseline still reports the output its reply measured", async () => {
-    const storage = await savedRow()
-    // The reopened session reports no counters, so this turn's first snapshot is its only
-    // baseline and cannot be subtracted from. Its two snapshots still bracket the final call:
-    // prompt 1,100 − 1,000, output 107 − 100, and `used` says one call of 100 + 7.
-    const second = harness(
-      {
-        load: { omitCounters: true },
-        usages: [
-          { inputTokens: 1_100, outputTokens: 7 },
-          { inputTokens: 1_200, outputTokens: 5 },
-        ],
-        turns: [
-          [
-            { usage: { promptTokens: 1_000, completionTokens: 100 } },
-            { usage: { promptTokens: 1_100, completionTokens: 107, used: 107 } },
-            { text: "b" },
-          ],
-          [{ usage: { promptTokens: 1_200, completionTokens: 112, used: 105 } }, { text: "c" }],
-        ],
-      },
-      { storage },
-    )
-    const result = await driveTurn(second.sessions, { prompt: conversation("one", "two") })
-    expect(finish(result)!.usage.inputTokens.total).toBe(100)
-    expect(finish(result)!.usage.outputTokens.total).toBe(7)
-
-    // The counters that turn ended on are the next turn's baseline, so it reports its own
-    // growth — 112 − 107 — and the reply's seven are not charged a second time.
-    const third = await driveTurn(second.sessions, { prompt: conversation("one", "two", "three") })
-    expect(finish(third)!.usage.inputTokens.total).toBe(100)
-    expect(finish(third)!.usage.outputTokens.total).toBe(5)
-    await second.dispose()
-  })
-
-  test("a reply's output never becomes a baseline for a counter the session never reported", async () => {
-    const storage = await savedRow()
-    // Reopened with no counters, then two turns whose snapshots carry no output counter: each
-    // reply is the only output measurement. When the counter finally appears it is the session's
-    // total, and nothing measured where it started, so the turn reports what its reply said.
-    const second = harness(
-      {
-        load: { omitCounters: true },
-        usages: [{ outputTokens: 7 }, { outputTokens: 5 }, { outputTokens: 3 }],
-        turns: [
-          [{ usage: { promptTokens: 1_000 } }, { text: "b" }],
-          [{ usage: { promptTokens: 1_100 } }, { text: "c" }],
-          [{ usage: { promptTokens: 1_200, completionTokens: 120 } }, { text: "d" }],
-        ],
-      },
-      { storage },
-    )
-    const outputs: Array<number | undefined> = []
-    for (const prompt of [conversation("one", "two"), conversation("one", "two", "three"), conversation("one", "two", "three", "four")]) {
-      outputs.push(finish(await driveTurn(second.sessions, { prompt }))!.usage.outputTokens.total)
-    }
-    expect(outputs).toEqual([7, 5, 3])
-    await second.dispose()
-  })
-
 describe("stop reasons", () => {
   const rows: ReadonlyArray<[string | undefined, FinishReason]> = [
     ["end_turn", "stop"],
