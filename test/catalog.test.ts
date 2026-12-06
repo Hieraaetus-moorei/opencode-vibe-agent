@@ -8,7 +8,7 @@ import { describe, expect, test } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, dirname, join } from "node:path"
-import { DiscoveryRefused, discover, type DiscoverInput } from "../src/catalog.ts"
+import { DiscoveryRefused, discover, teardownRemainder, type DiscoverInput } from "../src/catalog.ts"
 import { ContainmentError, running, stopAll } from "../src/runtime/process.ts"
 import { AGENT, waitFor } from "./lib/harness.ts"
 
@@ -352,25 +352,77 @@ describe("A2 discovery", () => {
     })
   })
 
-  // Last in the file: an unprovable teardown deliberately keeps its registration,
-  // so it must not colour another test's process accounting.
-  test.skipIf(process.platform !== "win32")("a child whose tree cannot be proven gone is an error", async () => {
-    const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id] })
-    let active: number | undefined = undefined
-    const job = { active: () => active, terminate: () => {}, close: () => {} }
-    const error = await discover({
-      binary: process.execPath,
-      args: f.args,
-      env: process.env,
-      seam: { contain: () => job },
-    }).then(
-      () => undefined,
-      (cause: unknown) => cause,
-    )
-    expect(error).toBeInstanceOf(DiscoveryRefused)
-    expect(String((error as Error).message)).toContain("could not be confirmed gone")
-    // Once the job reports itself empty, the retained registration is released.
-    active = 0
-    await stopAll()
-  })
+  // The two unprovable teardowns, one per mode: what the refusal says about the tree
+  // must match what still guards it, which is the one thing that differs between them.
+  // The Job Object keeps kill-on-close; `taskkill` has none and must not claim it
+  // (ARCHITECTURE §3.5). Both keep their registration on purpose, so each retires its
+  // own child — a leftover would colour another test's process accounting.
+  test.skipIf(process.platform !== "win32")(
+    "an unproven teardown describes what still guards the tree, per containment mode",
+    async () => {
+      // Pure half: the sentence itself, without starting a child.
+      expect(teardownRemainder("taskkill")).not.toContain("kill-on-close")
+      expect(teardownRemainder("taskkill")).toContain("`taskkill`")
+      expect(teardownRemainder("job")).toContain("kill-on-close remains in effect")
+
+      // The Job Object mode: the job never reports itself empty.
+      let active: number | undefined = undefined
+      const job = { active: () => active, terminate: () => {}, close: () => {} }
+      const withJob = await discover({
+        binary: process.execPath,
+        args: fixture({ models: MODELS, initialModels: [MODELS[0]!.id] }).args,
+        env: process.env,
+        seam: { contain: () => job },
+      }).then(
+        () => undefined,
+        (cause: unknown) => cause,
+      )
+      expect(withJob).toBeInstanceOf(DiscoveryRefused)
+      const jobText = withJob instanceof Error ? withJob.message : String(withJob)
+      expect(jobText).toContain("could not be confirmed gone")
+      // The Job Object is holding the tree here, so that promise is true and is made.
+      expect(jobText).toContain("kill-on-close remains in effect")
+      active = 0
+      await stopAll()
+
+      // The job-less mode: the runner confirms nothing, because nothing was observed.
+      // This child does not exit on stdin EOF, so the teardown cannot prove it gone —
+      // the only way to reach the refusal deterministically. The teardown keeps its
+      // registration on purpose; a retry whose exit is now observed retires it, which
+      // is the same path `process.test.ts` exercises.
+      const hanging = fixture({
+        models: MODELS,
+        initialModels: [MODELS[0]!.id],
+        onStdinEof: "hang",
+      })
+      const jobless = await discover({
+        binary: process.execPath,
+        args: hanging.args,
+        env: process.env,
+        containment: "taskkill",
+        seam: { contain: null, taskkill: () => {}, teardownMs: 1 },
+      }).then(
+        () => undefined,
+        (cause: unknown) => cause,
+      )
+      expect(jobless).toBeInstanceOf(DiscoveryRefused)
+      const joblessText = jobless instanceof Error ? jobless.message : String(jobless)
+      expect(joblessText).toContain("could not be confirmed gone")
+      expect(joblessText).not.toContain("kill-on-close")
+      expect(joblessText).toContain("`taskkill`")
+      const started = log(hanging.stateDir).filter((entry) => entry.ev === "start")
+      for (const entry of started) {
+        if (typeof entry.pid === "number") {
+          try {
+            process.kill(entry.pid, "SIGKILL")
+          } catch {
+            // Already gone.
+          }
+        }
+      }
+      await stopAll()
+      // The killed child's exit is observed by the retry, so its registration clears.
+      expect(await waitFor(() => (running() === 0 ? true : undefined))).toBe(true)
+    },
+  )
 })

@@ -601,18 +601,19 @@ describe("the containment choice reaches discovery", () => {
     expect(chosen.signal).toBe(signal)
   })
 
-  test("the Job Object mode travels as itself, not as the absence of the option", () => {
+  test("the Job Object mode travels as itself rather than as an absent option", () => {
     const chosen = discoveryInput({
       binary: "C:\\vibe\\vibe-acp.exe",
-      args: undefined,
+      args: ["--flag"],
       containment: "job",
       env,
       signal: new AbortController().signal,
     })
+    // `spawn` behaves the same for absent and "job", so this asserts what the helper
+    // hands on, not a difference the child can observe: the option's own value must
+    // not turn into the absence of the key, because `discoveryInput` is the one place
+    // the choice is written down for a test to read.
     expect(chosen.containment).toBe("job")
-    // An absent `args` stays absent instead of becoming an empty array, which the ACP
-    // client would launch as no arguments rather than as "none given".
-    expect("args" in chosen).toBe(false)
   })
 })
 

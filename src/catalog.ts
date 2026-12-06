@@ -233,7 +233,7 @@ async function session(input: DiscoverInput, cwd: string): Promise<Discovery> {
     throw error
   } finally {
     input.signal?.removeEventListener("abort", onAbort)
-    const cleanup = await closed(client)
+    const cleanup = await closed(client, input.containment ?? "job")
     if (cleanup !== undefined) throw withCleanup(failure, cleanup)
   }
 }
@@ -243,25 +243,43 @@ function option(options: readonly ConfigOption[], id: string): ConfigOption | un
 }
 
 /**
+ * What still guards a discovery child's tree after a teardown that proved nothing.
+ *
+ * Mode-dependent on purpose: a Job Object closes with the process, and
+ * `containment: "taskkill"` has none — that is the cost the opt-in documents
+ * (ARCHITECTURE §3.5). Claiming kill-on-close there would present as enforced
+ * something the operator traded away (`AGENTS.md`).
+ */
+export function teardownRemainder(containment: "job" | "taskkill"): string {
+  return containment === "taskkill"
+    ? "The job-less child is ended only by `taskkill`, and this teardown proved no exit."
+    : "The Job Object's kill-on-close remains in effect."
+}
+
+/**
  * Closes the discovery child and reports why its tree is not proven gone, or
  * `undefined` when it is: the catalogue would otherwise describe a session whose
  * orphan is still running, so a throwing close and an absent teardown are errors
  * too, not notes.
  */
-async function closed(client: AcpClient): Promise<DiscoveryRefused | undefined> {
+async function closed(
+  client: AcpClient,
+  containment: "job" | "taskkill",
+): Promise<DiscoveryRefused | undefined> {
+  const remaining = teardownRemainder(containment)
   let teardown: Teardown | undefined
   try {
     teardown = await client.close()
   } catch (error) {
     return new DiscoveryRefused(
       `vibe-agent: the discovery child could not be closed (${message(error)}), so its tree is not proven gone. ` +
-        "The Job Object's kill-on-close remains in effect.",
+        remaining,
     )
   }
   if (teardown?.confirmed === true) return undefined
   return new DiscoveryRefused(
     `vibe-agent: the discovery process tree could not be confirmed gone (${teardown?.note ?? "no teardown report"}). ` +
-      "The Job Object's kill-on-close remains in effect.",
+      remaining,
   )
 }
 
