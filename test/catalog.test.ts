@@ -449,9 +449,12 @@ describe("A2 discovery", () => {
       } finally {
         // The child outlives stdin EOF, so a failed assertion above must not leave it running.
         for (const entry of log(hanging.stateDir)) {
-          if (entry.ev === "start" && typeof entry.pid === "number") {
+          // The log's entries are untyped records, so the pid is read as a number: the fake
+          // writes it as one, and a start entry without a usable pid is skipped.
+          const pid = Number(entry.pid)
+          if (entry.ev === "start" && Number.isInteger(pid) && pid > 0) {
             try {
-              process.kill(entry.pid, "SIGKILL")
+              process.kill(pid, "SIGKILL")
             } catch {
               // Already gone.
             }
