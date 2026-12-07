@@ -17,7 +17,8 @@ All notable changes to this project are documented here. The format follows
   unchanged, and any value other than `"job"` or `"taskkill"` fails activation.
 - Native session branching: an OpenCode fork or revert at a Vibe prompt edge now uses `session/fork` or Vibe's
   `rewind/to` extension instead of re-seeding a fresh session as text. OpenCode message ids come from the `context`
-  hook, Vibe journal ids from a `session/load` replay, and the existing lineage seed remains the fallback for boundaries
+  hook, Vibe journal ids from a `session/load` replay, and the boundary is matched by position from a stored count per
+  journal entry, so repeated text names the right entry. The existing lineage seed remains the fallback for boundaries
   Vibe cannot name, runtimes without the methods, and failed branch requests.
 
 ### Changed

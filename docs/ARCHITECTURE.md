@@ -90,9 +90,10 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
 - The child uses the user's ordinary Vibe home (`~/.vibe`, or the user's `VIBE_HOME`). No generated home, no tool
   policy, no trust-store handling. The environment is inherited minus `MISTRAL_API_KEY`; Vibe still selects the
   credential itself (it may load its own home `.env`), and §5 checks what it selected.
-- Plugin storage keeps `opencodeSessionId → {vibeSessionId, seen, messages, inflight}` (`seen` = the count and hash of
-  user messages already delivered; `messages` = how many user messages the Vibe session has accepted, one per prompt
-  that became one — a command prompt leaves it where it was, §3.2).
+- Plugin storage keeps `opencodeSessionId → {vibeSessionId, seen, messages, covers, inflight}` (`seen` = the count and hash
+  of user messages already delivered; `messages` = how many user messages the Vibe session has accepted, one per prompt
+  that became one — a command prompt leaves it where it was, §3.2; `covers` = how many OpenCode user messages each Vibe
+  journal entry carries, parallel to the journal, numbers only).
   `inflight` is written **before** a prompt is sent, carrying the `messages` count it starts from, and is replaced by
   the new `seen` and `messages` as soon as Vibe's first notification that can only follow an accepted prompt arrives:
   Vibe journals the user message before it runs anything (it echoes it as a `user_message_chunk` only to its VS Code
@@ -215,7 +216,14 @@ uses `session/fork` at the boundary's Vibe journal id, and a revert uses Vibe's 
 from OpenCode's `context` hook (the only place an OpenCode message id exists) and a `session/load` replay (the only
 protocol read that carries Vibe's journal ids for a non-VS-Code client). Native branching is used only when the
 boundary is the edge of one Vibe prompt; a boundary inside a multi-message prompt, a runtime without the methods, or a
-failed request falls through to the seed below.
+failed request falls through to the seed below. The anchor is positional: the `k`-th OpenCode user message is placed in
+the journal entry the stored `covers` counts put it in, so repeated text ("go", "continue") names the right entry.
+
+`session/fork` is marked unstable in ACP, and `_rewind/to` is a Vibe extension whose wire name carries ACP's extension
+prefix; `_rewind/to` has no capability flag, while `session/fork` is used only when
+`agentCapabilities.sessionCapabilities.fork` is advertised. Storing journal coverage costs one small integer per
+accepted prompt and keeps the plugin's own storage free of message text and per-message hashes; the replay supplies the
+journal ids, so only the counts are kept.
 
 The fallback starts a new Vibe session seeded with the OpenCode messages rendered as plain text (the existing
 `model/prompt.ts` render), and the stream begins with a short visible notice that the Vibe session was restarted. The
@@ -554,8 +562,9 @@ skill folder. The entry is the frontmatter split off the body, the pairing the h
 
 §4.3 and §4.5; session-grouped approval feedback (no OpenCode `source`); Vibe writes model and thinking defaults,
 migrations and session logs to its own home, so starting or changing an adapter session can change the user's Vibe CLI
-defaults; the user's Vibe skills, MCP servers and hooks apply to every Vibe-backed agent; lineage changes restart the
-Vibe session (§3.4); a forced cancel restarts the child (§3.5); title/compaction need a non-Vibe model (§3.3); local
+defaults; the user's Vibe skills, MCP servers and hooks apply to every Vibe-backed agent; a lineage change first tries
+native fork/rewind and falls back to restarting the Vibe session (§3.4); a forced cancel restarts the child (§3.5);
+title/compaction need a non-Vibe model (§3.3); local
 non-managed deployments only. The context window is catalogue-derived, not protocol-derived (§3.7), so a model Vibe does
 not list keeps OpenCode's 200 000 default.
 
