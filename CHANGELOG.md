@@ -44,6 +44,12 @@ All notable changes to this project are documented here. The format follows
   model catalogue as well as sessions. The opt-in gives up kill-on-close, so a host crash can leave the child and its
   descendants running, and a Windows host logs one `containment.taskkill` line at activation saying so. POSIX is
   unchanged, and any value other than `"job"` or `"taskkill"` fails activation.
+- `allowPayg` in `vibe-agent.json`, now with a meaning: `false` refuses a turn before it is sent while the account's Vibe
+  allowance is at or past 100%, naming the setting and the reset day the account reports; absent follows the account.
+  Read from the file alone, so a cloned repository cannot set it. At most one turn per allowance period can still cross
+  100%, because the reading that shows it arrives after the turn that spent it — the setting is an early refusal, not a
+  guarantee. A reading whose reset day has already passed is read again before the refusal, so a period that rolled over
+  is judged on its fresh figure.
 - The plugin writes its own log file, because OpenCode does not record a plugin's stderr: the server is spawned with
   stderr ignored or with an 8 KB in-memory ring, so `grep '[vibe-agent]' opencode.log` found nothing and the line the
   architecture promises a report starts from did not exist. Every warning, error and `VIBE_AGENT_DEBUG` note now also
@@ -66,6 +72,15 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- The credential gate follows the account's pay-as-you-go setting instead of refusing an enabled top-up. Status `ready`,
+  plan kind `chat`, the Vibe-scoped or absent key and the Team-plan refusal are unchanged; an account whose budget view
+  is absent, or whose `budget.paygEnabled` is not a literal boolean, is still refused with the value named, because the
+  plugin follows the account it must be able to read.
+- The account is read again after every turn the plugin completes. The first reading at or past 100% with the top-up
+  on raises one notice per allowance period — a log line and a toast — that turns are now paid from the top-up credit,
+  rather than one per turn.
+- A turn Mistral refuses because the allowance is spent now fails with the dashboard switch and the day the allowance
+  resets, instead of Vibe's own `You're out of Vibe allowance.` sentence, and the same sentence reaches a toast.
 - The plugin declares the id `opencode-vibe-agent` instead of `opencode.vibe-agent`. `opencode` is the host's own id
   namespace: the desktop app refuses an id equal to it, or one that nests under it, and a refused id means the GUI
   entrypoint never runs — with no message, because a server-reported plugin is optional. The provider id `vibe-agent`

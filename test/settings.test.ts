@@ -70,9 +70,9 @@ describe("a settings file", () => {
     expect(parsed.settings.containment).toBe("taskkill")
     expect(parsed.settings.hostTools).toEqual(["subagent"])
     expect(parsed.settings.bridgeBinary).toBe("/usr/local/bin/node")
-    // Reserved, and said so rather than silently accepted (below).
-    expect(parsed.warnings).toHaveLength(1)
-    expect(parsed.warnings[0]).toContain("allowPayg")
+    // The billing switch (§5) is a setting like the rest now that it has a meaning.
+    expect(parsed.settings.allowPayg).toBe(true)
+    expect(parsed.warnings).toEqual([])
   })
 
   test("`hostTools: null` turns the bridge off and is not a bad value", () => {

@@ -364,6 +364,13 @@ interface Script {
   readonly identity?: Record<string, unknown>
   readonly account?: Record<string, unknown>
   readonly accountByModel?: Readonly<Record<string, Record<string, unknown>>>
+  /**
+   * The n-th `_account/read` of the script answers the n-th entry, and the last entry answers
+   * every read after it. Vibe reads the account before a turn and again after it, so a script
+   * that has to show the allowance moving through a turn says it here rather than in one
+   * answer the two reads would share.
+   */
+  readonly accountByRead?: ReadonlyArray<NonNullable<Script["account"]>>
   readonly failIdentity?: boolean
   readonly failAccount?: boolean
   /**
@@ -523,6 +530,8 @@ let currentThinking = models[0]!.thinking?.[0]
 let currentMode = "accept-edits"
 let catalogLoaded = false
 let cancelled = false
+/** How many `_account/read` requests this process has answered, for `accountByRead`. */
+let reads = 0
 /**
  * Whether this process has a turn to cancel. Vibe's `cancel_prompt` returns before it
  * interrupts anything while no turn is active, so a cancel that arrives too early is
@@ -1372,7 +1381,16 @@ async function handle(line: string): Promise<void> {
       }
       send({
         id,
-        result: script.identity ?? { id: "user-1", email: "user@example.invalid", workspace: null, organization: null },
+        result: script.identity ?? {
+          // The live 3.2.0 shape: a personal account reports its own workspace and
+          // organisation, and the display name beside the id.
+          id: "user-1",
+          email: "user@example.invalid",
+          firstName: "Ada",
+          lastName: "L",
+          workspace: { id: "workspace-1", name: "Ada's workspace" },
+          organization: { id: "organization-1", name: "Me" },
+        },
       })
       return
     }
@@ -1393,13 +1411,23 @@ async function handle(line: string): Promise<void> {
       // Vibe builds the view from the session's *active* model, so a per-model
       // answer is what a stale lookup would read from the previous selection.
       const byModel = script.accountByModel?.[currentModel]
+      // Every read is counted, so a script that says the allowance moved between two
+      // reads says which one it means (the plugin reads again after a turn).
+      const byRead = script.accountByRead?.[Math.min(reads, script.accountByRead.length - 1)]
+      reads += 1
       send({
         id,
         result: byModel ??
+          byRead ??
           script.account ?? {
+            // The live 3.2.0 shape, with synthetic values: `planOffer` and `rateLimitAction`
+            // sit beside the plan, the key view carries a `preview` and an `accessScope` beside
+            // its scope, and the budget is the one reading §5 follows.
             status: "ready",
-            plan: { kind: "chat", name: "PRO", title: "Pro" },
-            apiKey: null,
+            plan: { kind: "chat", name: "INDIVIDUAL", title: "Pro" },
+            planOffer: null,
+            rateLimitAction: null,
+            apiKey: { preview: "abcd1234", scope: "vibe", accessScope: "conversation" },
             budget: { usagePercentage: 12.5, resetAt: "2026-12-01T00:00:00Z", paygEnabled: false },
           },
       })
