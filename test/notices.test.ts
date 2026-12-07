@@ -1,0 +1,148 @@
+// One notice, the contract that carries it, and the log a surface replays
+// (ARCHITECTURE §3.10, §3.11).
+//
+// The server part raises the notice and the surfaces show it, so the contract between them is
+// the thing under test here: the event type a surface subscribes to, the method it calls once
+// at startup, the shape of what travels, the key that decides a repeat, and the bound that
+// keeps a long-lived host from growing a log nobody reads.
+
+import { describe, expect, test } from "bun:test"
+import { PLUGIN_ID } from "../src/config.ts"
+import {
+  NOTICE_EVENT_TYPE,
+  NOTICE_LOG_LIMIT,
+  NOTICE_TITLE,
+  NOTICES_RPC,
+  NoticeLog,
+  isNotice,
+  notice,
+  noticeId,
+  noticeKey,
+  type Notice,
+} from "../src/notices.ts"
+
+/** A notice with only the fields a case cares about spelled out. */
+function at(level: Notice["level"], message: string, at = 1): Notice {
+  return notice(level, message, at)
+}
+
+describe("one notice", () => {
+  test("it carries the title every toast this plugin shows is recognised by", () => {
+    expect(at("warning", "containment.taskkill kill-on-close is not available")).toEqual({
+      id: noticeId("warning", "containment.taskkill kill-on-close is not available"),
+      level: "warning",
+      title: NOTICE_TITLE,
+      message: "containment.taskkill kill-on-close is not available",
+      at: 1,
+    })
+    expect(NOTICE_TITLE).toBe("Vibe Agent")
+  })
+
+  test("its id is the same in every process that raises the same notice", () => {
+    // Two desktop windows replay the same log and each sends `attention.notify`. The host
+    // shows one system notification per id, so the id has to be a function of what the
+    // notice says — never of when it was read, which is what `at` is.
+    expect(noticeId("error", "runtime.placeholder no runtime")).toBe(noticeId("error", "runtime.placeholder no runtime"))
+    expect(notice("error", "runtime.placeholder no runtime", 1).id).toBe(
+      notice("error", "runtime.placeholder no runtime", 2).id,
+    )
+  })
+
+  test("the level is part of the identity", () => {
+    // The same sentence promoted from a warning to an error is a different notice, and a
+    // notification that already fired for the warning must not swallow the error.
+    expect(noticeId("warning", "catalog.empty")).not.toBe(noticeId("error", "catalog.empty"))
+  })
+
+  test("a level and a message cannot forge another notice's key", () => {
+    // `warning` + " a" and `warning a` are one string under a plain concatenation, which is
+    // how a notice about one thing would silently dedupe against a notice about another.
+    expect(noticeKey("warning", "a")).toBe("warning\u0000a")
+    expect(noticeKey("warning", " a")).not.toBe(noticeKey("warning", "a"))
+  })
+})
+
+describe("the log a surface replays", () => {
+  test("it keeps what was accepted, oldest first, so a replay shows the newest last", () => {
+    const log = new NoticeLog()
+    expect(log.append(at("warning", "first", 1))).toBe(true)
+    expect(log.append(at("error", "second", 2))).toBe(true)
+    expect(log.list().map((entry) => entry.message)).toEqual(["first", "second"])
+    expect(log.size).toBe(2)
+  })
+
+  test("a repeat of one level and message is not logged twice", () => {
+    const log = new NoticeLog()
+    expect(log.append(at("error", "discovery.failed stopped"))).toBe(true)
+    expect(log.append(at("error", "discovery.failed stopped"))).toBe(false)
+    expect(log.list()).toHaveLength(1)
+    // A repeat at another level is another notice, so the promotion is not lost.
+    expect(log.append(at("warning", "discovery.failed stopped"))).toBe(true)
+    expect(log.size).toBe(2)
+  })
+
+  test("it is bounded, and the bound keeps the newest", () => {
+    const log = new NoticeLog()
+    for (let index = 0; index < NOTICE_LOG_LIMIT + 1; index += 1) log.append(at("warning", `notice ${index}`, index))
+    expect(log.size).toBe(NOTICE_LOG_LIMIT)
+    expect(log.list()[0]?.message).toBe("notice 1")
+    expect(log.list().at(-1)?.message).toBe(`notice ${NOTICE_LOG_LIMIT}`)
+    // The dropped notice's key is still known: a notice that came back would only push out
+    // one of the newest entries to repeat something the surface has already shown.
+    expect(log.append(at("warning", "notice 0", 0))).toBe(false)
+  })
+})
+
+describe("the contract between the server and a surface", () => {
+  test("it is the plugin's own rpc, with one method and one event", () => {
+    // Both surfaces hardcode these names: the TUI subscribes to the event type and the GUI
+    // reads it off the same string. A rename here is a silent surface, so the names are
+    // pinned rather than derived in a test that would agree with any change.
+    expect(NOTICES_RPC.id).toBe(PLUGIN_ID)
+    expect(NOTICE_EVENT_TYPE).toBe("rpc.opencode-vibe-agent.notice")
+    expect(Object.keys(NOTICES_RPC.methods)).toEqual(["pending"])
+    expect(Object.keys(NOTICES_RPC.events)).toEqual(["notice"])
+  })
+
+  test("`pending` takes no input", () => {
+    const input = NOTICES_RPC.methods.pending.input
+    expect(input["~standard"].validate(undefined)).toEqual({ value: undefined })
+    expect(input["~standard"].validate({})).toEqual({ issues: [{ message: "the pending method takes no input" }] })
+  })
+
+  test("`pending` answers the log, and nothing else", () => {
+    const output = NOTICES_RPC.methods.pending.output
+    const logged = [at("warning", "one"), at("error", "two")]
+    expect(output["~standard"].validate({ notices: logged })).toEqual({ value: { notices: logged } })
+    // A bare array is not the contract: a surface reading `value.notices` would read
+    // `undefined` and show nothing, which is the failure this test exists to prevent.
+    expect(output["~standard"].validate(logged)).toEqual({ issues: [{ message: "output must be an object" }] })
+    expect(output["~standard"].validate({ notices: [{ level: "warning" }] })).toEqual({
+      issues: [{ message: "each notice must be a complete notice" }],
+    })
+  })
+
+  test("the event payload is one notice, and an unknown level is refused", () => {
+    const schema = NOTICES_RPC.events.notice.schema
+    const accepted = at("error", "runtime.placeholder no runtime found")
+    expect(schema["~standard"].validate(accepted)).toEqual({ value: accepted })
+    expect(schema["~standard"].validate({ ...accepted, level: "fatal" })).toEqual({
+      issues: [{ message: "a notice's level is info, warning or error" }],
+    })
+    expect(schema["~standard"].validate("a notice")).toEqual({ issues: [{ message: "event must be an object" }] })
+  })
+})
+
+describe("the shape guard a surface reads an event with", () => {
+  test("it accepts a complete notice and refuses everything else", () => {
+    expect(isNotice(at("warning", "one"))).toBe(true)
+    // The event arrives as an unvalidated object on the TUI's bus: a `data` field that is
+    // not a notice must be dropped, not shown as `undefined`.
+    expect(isNotice(undefined)).toBe(false)
+    expect(isNotice(null)).toBe(false)
+    expect(isNotice([])).toBe(false)
+    expect(isNotice({ level: "warning", message: "one" })).toBe(false)
+    expect(isNotice({ ...at("warning", "one"), at: "now" })).toBe(false)
+    expect(isNotice({ ...at("warning", "one"), title: 1 })).toBe(false)
+  })
+})
