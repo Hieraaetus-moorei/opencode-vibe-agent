@@ -30,6 +30,14 @@ export const SETTINGS_FILE = "vibe-agent.json"
 export type ContainmentMode = "job" | "taskkill"
 
 /**
+ * How long a session may sit idle before its child is retired, when the setting is absent
+ * (ARCHITECTURE §3.1). Five minutes: long enough that an operator who steps away for a
+ * coffee break finds the session warm, short enough that a headless run's child does not
+ * outlive the run by much.
+ */
+export const DEFAULT_IDLE_TIMEOUT_MINUTES = 5
+
+/**
  * The step `costNoticeStep` is read as: a number of USD, 0 or more, where 0 is the off switch
  * (§3.6). A negative step would name a crossing that never comes, so it is no setting at all.
  */
@@ -47,6 +55,7 @@ const SETTINGS_KEYS: ReadonlySet<string> = new Set([
   "hostTools",
   "bridgeBinary",
   "allowPayg",
+  "idleTimeout",
   "costNoticeStep",
 ])
 
@@ -63,6 +72,8 @@ interface Draft {
   hostTools?: readonly string[] | null
   bridgeBinary?: string
   allowPayg?: boolean
+  /** Minutes a child may sit idle before it is retired; `0` or `false` is never (§3.1). */
+  idleTimeout?: number | false
   costNoticeStep?: number
 }
 
@@ -208,6 +219,15 @@ export function parseSettings(text: string): ParsedSettings {
         draft.allowPayg = value
         break
       }
+      case "idleTimeout": {
+        const value = idleTimeoutSetting(raw)
+        if (value === undefined) {
+          warnings.push('"idleTimeout" must be a number of minutes or false, so it is ignored')
+          break
+        }
+        draft.idleTimeout = value
+        break
+      }
       case "costNoticeStep": {
         const value = Option.getOrUndefined(Schema.decodeUnknownOption(STEP)(raw))
         if (value === undefined) {
@@ -220,6 +240,28 @@ export function parseSettings(text: string): ParsedSettings {
     }
   }
   return { settings: draft, warnings }
+}
+
+/**
+ * `idleTimeout`, decoded (ARCHITECTURE §3.1): a number of minutes, `0` or `false` for
+ * never retire. A value that is none of those is no setting, and the caller says so in the
+ * voice of the place it was written — the file's warning or the option's, never both, and
+ * never a throw. The read is shared, so the two places judge a value the same way.
+ */
+export function idleTimeoutSetting(raw: Schema.Json | undefined): number | false | undefined {
+  if (raw === false) return false
+  const minutes = Option.getOrUndefined(Schema.decodeUnknownOption(Schema.Finite)(raw))
+  return minutes !== undefined && minutes >= 0 ? minutes : undefined
+}
+
+/**
+ * How long a session may sit idle before its child is retired, in milliseconds, or
+ * `undefined` when the setting says never. An absent setting is the default five minutes;
+ * `0` and `false` are the off switch, never a timeout that would fire at once.
+ */
+export function idleTimeoutMs(value: PluginSettings["idleTimeout"]): number | undefined {
+  if (value === false || value === 0) return undefined
+  return (value ?? DEFAULT_IDLE_TIMEOUT_MINUTES) * 60_000
 }
 
 /** `decideHostTools`'s refusal, in the file's own voice, or `undefined` when the list is usable. */
@@ -310,6 +352,18 @@ export function resolveOptions(input: ResolveInput): ResolvedOptions {
     const read = Option.getOrUndefined(Schema.decodeUnknownOption(STEP)(step))
     if (read === undefined) warnings.push(refusedStep("costNoticeStep"))
     else draft.costNoticeStep = read
+  }
+  // An option that is no setting earns its own warning instead of a silent default: an
+  // operator who typed a duration this build cannot read would otherwise get the default and
+  // never learn the bound they set is not in force. The file's value is never replaced
+  // (§3.12).
+  if (draft.idleTimeout === undefined && options.idleTimeout !== undefined && options.idleTimeout !== null) {
+    const value = idleTimeoutSetting(options.idleTimeout)
+    if (value === undefined) {
+      warnings.push(
+        'vibe-agent: the plugin option "idleTimeout" must be a number of minutes or false, so it is ignored',
+      )
+    } else draft.idleTimeout = value
   }
   // Not `?? null`: a null option is the operator's "no value", not a setting to refuse.
   for (const key of FILE_ONLY) {

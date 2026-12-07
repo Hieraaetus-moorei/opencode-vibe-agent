@@ -7,10 +7,11 @@
 // session-owned fiber, so a cancel interrupts a pending approval too.
 //
 // What this object starts it also ends, through one retirement: `session.deleted`,
-// dispose, a lineage restart, a fence that cannot keep the child, and a child that
-// exits on its own all terminate that child's tree, and the next turn joins the
-// retirement before it respawns. A process this plugin did not start is never
-// signalled.
+// dispose, a lineage restart, a fence that cannot keep the child, a child that exits on
+// its own, and one whose session has had nothing to do for `idleTimeout` all terminate
+// that child's tree, and the next turn joins the retirement before it respawns. The idle
+// retirement keeps the Vibe session id, so that turn reopens it with `session/load`. A
+// process this plugin did not start is never signalled.
 
 import { createHash, randomBytes } from "node:crypto"
 import { statSync } from "node:fs"
@@ -233,6 +234,13 @@ export interface SessionOptions {
   readonly allowPayg?: boolean
   /** Bounded wait for `session/cancel` to settle its prompt (§3.5). */
   readonly cancelSettleMs?: number
+  /**
+   * How long a session may have nothing to do before its child is retired (§3.1), in
+   * milliseconds as the setting resolved to; absent or `0` never retires. What counts as
+   * nothing to do is `idle`, and it is read again when the clock fires, so a session that
+   * picked up work in the meantime keeps its child.
+   */
+  readonly idleTimeoutMs?: number
   /**
    * The host tools to bridge into Vibe (ARCHITECTURE §4.6). Absent means off: no
    * bridge, no park, no hooks. An empty array means automatic — whatever the host
@@ -487,6 +495,20 @@ interface Entry {
   /** The retirement of the child this entry last owned, joined before a respawn. */
   closing?: Promise<void>
   /**
+   * The idle clock this session is on (§3.1): armed while it has nothing to do, cleared by
+   * anything that gives it work, and cleared again by the retirement it fires. A session
+   * that is never armed — no setting, or one that says never — keeps its child for as long
+   * as the plugin runs.
+   */
+  idle?: ReturnType<typeof setTimeout>
+  /**
+   * Whether the last child this entry owned was ended for being idle (§3.1). A
+   * `session/load` that fails afterwards is the plugin's own doing rather than the user's,
+   * so that turn recovers on a seeded session instead of refusing; every other end of a
+   * child clears it, and a load that fails after one of those keeps its refusal.
+   */
+  idleRetired?: true
+  /**
    * A retirement whose tree could not be confirmed gone (§3.5). Nothing new starts
    * beside it: the next turn retries the teardown and refuses while it still cannot
    * be proven.
@@ -676,6 +698,13 @@ interface Plan {
   readonly catchUp: CatchUp | undefined
   /** The foreign assistant ids the seed carries, recorded once Vibe accepts it. */
   readonly foreign: ReadonlyArray<string>
+  /**
+   * The foreign assistant ids a seed of this request would carry, whether or not this turn
+   * ends up seeding. A reopen that fails after an idle retirement falls back to that seed
+   * inside the turn that has to start it (§3.1), and the history it renders is the one
+   * OpenCode still shows, so the ids it carries are read here.
+   */
+  readonly seedForeign: ReadonlyArray<string>
   /** Every user message of this request, which becomes the new `seen`. */
   readonly all: ReadonlyArray<string>
   /** The images those messages carry, parallel to `all`. */
@@ -1772,7 +1801,11 @@ export class Sessions {
     const previous = this.queues.get(sessionID) ?? Promise.resolve()
     const next = previous.then(work, work)
     const tracked = next.finally(() => {
+      // The queue entry leaves before the clock is reconsidered: a session has nothing to
+      // do when no turn is running *and* none is waiting, and this is the moment the second
+      // half becomes true. A turn of the same session still queued keeps it unarmed (§3.1).
       if (this.queues.get(sessionID) === tracked) this.queues.delete(sessionID)
+      this.clockOn(sessionID)
     })
     this.queues.set(sessionID, tracked)
     this.pending.add(tracked)
@@ -1792,6 +1825,9 @@ export class Sessions {
       )
     }
     const entry = this.entry(sessionID, cwd)
+    // A request that reaches the session is the one thing its idle clock may not outlive:
+    // the child it would retire is the child this turn is about to use (§3.1).
+    this.stopIdle(entry)
     // The system prompt is rendered once the session is open, because whether Vibe reads
     // `<cwd>/AGENTS.md` itself is only known from that answer (§3.2). Everything else this
     // request decides — which user messages it carries, in which order, with which lineage
@@ -1934,13 +1970,19 @@ export class Sessions {
       const id = (message as IdentifiedMessage).id
       if (id !== undefined) promptIds.add(id)
     }
-    const carried = seedSession ? seedCarried(history, promptIds) : (catchUp?.foreign ?? [])
+    // The foreign answers a seed of this request would carry, read whether or not this
+    // turn seeds: a reopen that fails after an idle retirement falls back to that seed
+    // later, inside `start`, and would otherwise record no foreign history at all and
+    // reseed on every turn after it.
+    const seedForeign = seedCarried(history, promptIds)
+    const carried = seedSession ? seedForeign : (catchUp?.foreign ?? [])
     const plan: Plan = {
       seedSession,
       restart,
       seed: () => transcript(input.prompt, sources(entry.trust), this.seedNote()).seed,
       catchUp,
       foreign: carried,
+      seedForeign,
       all: visible.users,
       images: visible.userImages,
       keys: visible.keys,
@@ -2383,7 +2425,10 @@ export class Sessions {
     }
   }
 
-  private async start(entry: Entry, live: Live, input: RunInput, plan: Plan): Promise<void> {
+  private async start(entry: Entry, live: Live, input: RunInput, planned: Plan): Promise<void> {
+    // What this turn sends, and the one thing that can still change it: a reopen the
+    // plugin's own idle retirement made necessary, which falls back to a seed below.
+    let plan = planned
     const onAbort = () => {
       void this.fence(live, "aborted")
     }
@@ -2399,8 +2444,28 @@ export class Sessions {
       // The abort may have arrived while that lineage teardown held the turn: an
       // aborted turn never spawns, so the wait is followed by a fresh check.
       if (live.fenced.value) throw cancelled()
-      const client = await this.connection(entry, live)
-      const opened = await this.open(client, entry, live)
+      let client = await this.connection(entry, live)
+      let opened: SessionResponse
+      try {
+        opened = await this.open(client, entry, live)
+      } catch (error) {
+        // A session Vibe will not reopen after this plugin ended its child for being idle
+        // is the plugin's own doing, so it is never the user's refusal (§3.1, §2.4): the
+        // turn restarts the lineage and sends the seed a first turn would have sent, which
+        // is the visible history and nothing else, and says what that cost. A row whose
+        // in-flight marker is still unproven keeps its refusal, because a seeded copy would
+        // run messages the reopened session may already hold.
+        const reopening = entry.vibeSessionId
+        const ours = reopening !== undefined && entry.idleRetired === true && entry.unverified === undefined
+        if (!ours || live.fenced.value) throw error
+        const reason = sanitize(error, 300)
+        this.note("session.reopen.failed", { sessionID: entry.sessionID, reason })
+        this.options.notify?.("warning", replacedNotice(reopening, reason))
+        await this.restart(entry, "reopen")
+        plan = { ...plan, seedSession: true, restart: false, catchUp: undefined, foreign: plan.seedForeign }
+        client = await this.connection(entry, live)
+        opened = await this.open(client, entry, live)
+      }
       // A row storage still marks in flight is reconciled against the replay this
       // very load carried, before any setting is written and before anything is sent.
       if (entry.unverified !== undefined) await this.confirm(entry, plan.all)
@@ -3156,10 +3221,12 @@ export class Sessions {
 
   /**
    * A lineage change: the stored mapping is dropped and the child that served it is
-   * retired, so the seeded session starts on a child that has seen nothing (§3.4).
+   * retired, so the seeded session starts on a child that has seen nothing (§3.4). A
+   * `reopen` reason is the same drop for a Vibe session the runtime will not load again:
+   * the seeded session starts over from the history OpenCode still shows (§3.1).
    */
-  private async restart(entry: Entry): Promise<void> {
-    this.note("session.restarted", { sessionID: entry.sessionID, reason: "lineage" })
+  private async restart(entry: Entry, reason: "lineage" | "reopen" = "lineage"): Promise<void> {
+    this.note("session.restarted", { sessionID: entry.sessionID, reason })
     entry.vibeSessionId = undefined
     entry.seen = undefined
     entry.messages = undefined
@@ -4429,6 +4496,10 @@ export class Sessions {
    */
   private withdraw(sessionID: string, inboxID: string): void {
     this.pendingWakes.get(sessionID)?.delete(inboxID)
+    // This is the one inbox event that can leave a session with nothing to do: the
+    // notification it was waiting for is gone, so its idle clock is reconsidered (§3.1).
+    // A session with a live turn still has work, and nothing is armed for it.
+    this.clockOn(sessionID)
     const live = this.entries.get(sessionID)?.live
     const recorded = live?.steer
     if (live === undefined || recorded === undefined || !recorded.delete(inboxID)) return
@@ -4582,6 +4653,75 @@ export class Sessions {
 
   // --------------------------------------------------------------- retirement
 
+  /**
+   * Reconsiders this session's idle clock (ARCHITECTURE §3.1): armed when it has nothing
+   * to do, cleared when it has. An armed clock is restarted rather than joined, because
+   * the question it asks is "has nothing happened since", and every activity is an answer.
+   */
+  private armIdle(entry: Entry): void {
+    this.stopIdle(entry)
+    const timeout = this.options.idleTimeoutMs
+    if (timeout === undefined || timeout <= 0 || !this.idle(entry)) return
+    const timer = setTimeout(() => {
+      entry.idle = undefined
+      this.retireIdle(entry)
+    }, timeout)
+    // A clock is never a reason for the host to stay up, exactly as the shutdown polls are not.
+    timer.unref?.()
+    entry.idle = timer
+  }
+
+  /** Clears this session's clock. Safe on an entry that has none, so every end may call it. */
+  private stopIdle(entry: Entry): void {
+    if (entry.idle === undefined) return
+    clearTimeout(entry.idle)
+    entry.idle = undefined
+  }
+
+  /** The entry for a session, if this instance still holds one, with its clock reconsidered. */
+  private clockOn(sessionID: string): void {
+    const entry = this.entries.get(sessionID)
+    if (entry !== undefined) this.armIdle(entry)
+  }
+
+  /**
+   * Whether this session has nothing to do, which is what a retirement may not precede:
+   * no turn running and none waiting in its queue, no retired child still being torn
+   * down, no parked host-tool call, no open question, and no background notification
+   * waiting for the next request. Every one of those is work the session will come back
+   * to, and a parked call in particular has no deadline anywhere in this plugin (§4.6),
+   * so a retirement beside it would end the child the call was waiting on.
+   */
+  private idle(entry: Entry): boolean {
+    if (entry.child === undefined) return false
+    if (entry.live !== undefined || entry.closing !== undefined) return false
+    if (this.queues.has(entry.sessionID)) return false
+    for (const park of this.parks.values()) {
+      if (park.sessionID === entry.sessionID) return false
+    }
+    for (const pending of this.elicitations.values()) {
+      if (pending.sessionID === entry.sessionID) return false
+    }
+    const wakes = this.pendingWakes.get(entry.sessionID)
+    return wakes === undefined || wakes.size === 0
+  }
+
+  /**
+   * Retires a child whose clock ran out, through the same contained teardown every other
+   * end uses (§3.5). The entry keeps its Vibe session id and its delivered counts, so the
+   * next turn spawns one and `session/load`s that session rather than seeding a new one:
+   * the idle retirement costs a cold start, and it costs nothing else (§3.1).
+   *
+   * Everything is read again here, because a clock fires on its own schedule: a session
+   * that picked up work in the meantime keeps its child, and one whose plugin is shutting
+   * down leaves the teardown to `dispose`.
+   */
+  private retireIdle(entry: Entry): void {
+    if (this.disposed || this.entries.get(entry.sessionID) !== entry || !this.idle(entry)) return
+    this.note("child.idle_retired", { sessionID: entry.sessionID })
+    void this.retire(entry, "graceful", true)
+  }
+
   /** A child that exited on its own is retired like any other: its tree is ended. */
   private exited(entry: Entry, client: AcpClient): void {
     // A stale exit belongs to a child that was already retired: it must never
@@ -4595,9 +4735,15 @@ export class Sessions {
    * Terminates one child's tree and forgets it, keeping the Vibe session id so the
    * next turn `session/load`s it. `immediate` skips the stdin grace and kills the
    * tree now. Single-flight: every caller for the same child joins one teardown,
-   * and the next spawn awaits it before it starts.
+   * and the next spawn awaits it before it starts. `idle` records that this end was
+   * the idle clock's, which is what lets the load that follows recover with a seed
+   * instead of refusing (§3.1).
    */
-  private retire(entry: Entry, mode: Mode): Promise<void> {
+  private retire(entry: Entry, mode: Mode, idle = false): Promise<void> {
+    // Whatever ends the child, no clock outlives it: a timer left behind would fire on a
+    // session whose child is already gone, and dispose must leave nothing scheduled.
+    this.stopIdle(entry)
+    entry.idleRetired = idle ? true : undefined
     const client = entry.child
     if (!client) return entry.closing ?? Promise.resolve()
     entry.child = undefined
@@ -4716,6 +4862,19 @@ function loadFailure(sessionId: string, error: unknown): Refused {
   return new Refused(
     `vibe-agent: the saved Vibe session ${sessionId} could not be reopened (${text}). Its log may have been ` +
       "removed or its Vibe home changed. Start a new OpenCode session to begin a fresh Vibe session.",
+  )
+}
+
+/**
+ * What a reopen that failed after an idle retirement costs, said where the user reads it
+ * (§3.1, §3.11). The turn itself recovers, so this is a warning and not an error: what
+ * starts over is Vibe's own state, never the conversation, which OpenCode still holds.
+ */
+function replacedNotice(sessionId: string, reason: string): string {
+  return (
+    `The Vibe session ${sessionId} could not be reopened after its child was retired for being idle (${reason}), ` +
+    "so this conversation continues in a new Vibe session seeded with the history OpenCode still shows. The " +
+    "messages are intact; Vibe's own tool, approval and cache state starts over."
   )
 }
 

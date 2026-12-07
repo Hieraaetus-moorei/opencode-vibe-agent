@@ -63,6 +63,22 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   that closes or is denied its stdout — retires that child the way an exit does: the entry drops it, and the next turn
   spawns one and reopens the saved session with `session/load`, because an ACP connection never reopens and every
   request written into the old one fails.
+
+  A child whose session has nothing to do is retired the same way: when no turn is running or queued for it, no bridged
+  host-tool call is parked (§4.6), no question is open (§4.7) and no background notification is waiting for its next
+  request (§3.9) for longer than `idleTimeout` minutes — five when the setting is absent, `0` or `false` for never
+  (§3.12) — the tree is ended through the teardown every other end uses (§3.5), and the entry keeps its Vibe session id
+  and its delivered counts. The next turn spawns a child, or adopts the spare, and reopens that session with
+  `session/load`; a retirement therefore costs one cold start and nothing else, because the lineage, the journal and the
+  foreign-message record are the entry's and outlive the process. It is the only end `opencode run` reaches, since that
+  command finishes its turn and exits without deleting its session; without it, nothing the plugin controls bounds how
+  many such children stay resident. The clock is read again when it fires, so a session that picked up work in the
+  meantime keeps its child, and a park keeps it off for as long as the call waits: no deadline in this plugin bounds a
+  parked call, and this one is not the exception that ends one. A `session/load` that fails after that retirement is not
+  the refusal this section gives a session that cannot be read: the plugin is what ended that child, so the turn starts a
+  new Vibe session and sends the seed a first turn would have sent, and one warning says what the re-seed cost. A row
+  whose last request is still unproven keeps the refusal, because a seeded copy would run messages the reopened session
+  may already hold.
 - One spare `vibe-acp` is kept ahead of the sessions it serves, unless the `prestart` option is `false`: at
   activation, once the runtime resolves and any catalogue refresh has finished, one child is started for the location's
   directory — or, when that ask only runs after a child was already spawned here, for the directory of that spawn — and
@@ -671,14 +687,20 @@ up kill-on-close, or one that spends money, must not be reachable from a reposit
 options is ignored, with one warning naming the file to use. Every other option still works from either place, and the
 file wins — it is also what the TUI entrypoint reads, which is what keeps the two parts judging one runtime (§3.10).
 
+`idleTimeout` is in that second group: minutes a session may have nothing to do before its child is retired (§3.1),
+`0` or `false` for never, and five when it is written nowhere. It is a memory setting, not one that gives up containment
+or spends money, so a project that sets it in its own `opencode.json` is choosing how long its sessions keep a process,
+and nothing else.
+
 The schema is closed and the values are decoded, not probed: `binary` and `bridgeBinary` are non-empty strings, `args` an
 array of non-empty strings, `prestart` a boolean, `containment` `"job"` or `"taskkill"`, `hostTools` `null` or an array
 of host tool names (the same `decideHostTools` activation runs decides it, so a tool Vibe already has is refused here
-too), `allowPayg` a boolean, and `costNoticeStep` a finite number of USD, 0 or more — 0 being the off switch for the
-step a session's spend is announced at (§3.6), and a negative number no step at all. A key this build does not know, or a
-value that does not fit its key, is *ignored* and reported in one warning that names the file and lists every entry it
-left out; the rest of the file still applies, and nothing throws. The same value in the plugin options is decoded the
-same way and earns the same kind of warning when it does not fit.
+too), `allowPayg` a boolean, `idleTimeout` a non-negative number of minutes or `false`, and `costNoticeStep` a finite
+number of USD, 0 or more — 0 being the off switch for the step a session's spend is announced at (§3.6), and a negative
+number no step at all. A key this build does not know, or a value that does not fit its key, is *ignored* and reported in
+one warning that names the file and lists every entry it left out; the rest of the file still applies, and nothing
+throws. The same value in the plugin options is decoded the same way and earns the same kind of warning when it does not
+fit.
 
 ## 4. Permissions
 

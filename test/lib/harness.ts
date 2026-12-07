@@ -218,6 +218,12 @@ export interface HarnessOptions {
    * the key does.
    */
   readonly allowPayg?: boolean
+  /**
+   * How long a session may sit idle before its child is retired (ARCHITECTURE §3.1), in
+   * milliseconds as the setting resolves to. Absent or `0` never retires, so a case that
+   * does not say otherwise keeps its child for the whole case.
+   */
+  readonly idleTimeoutMs?: number
 }
 
 /** One refusal a session reported: the level, the sentence, and any line override. */
@@ -339,6 +345,7 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
     ...(options.forms === undefined ? undefined : { forms: formSourceOf(options.forms) }),
     ...(options.elicitationTimeoutMs === undefined ? undefined : { elicitationTimeoutMs: options.elicitationTimeoutMs }),
     ...(options.allowPayg === undefined ? undefined : { allowPayg: options.allowPayg }),
+    ...(options.idleTimeoutMs === undefined ? undefined : { idleTimeoutMs: options.idleTimeoutMs }),
     ...(options.costNoticeStep === undefined ? undefined : { costNoticeStep: options.costNoticeStep }),
     notify: (level, message, overrides) => {
       // One entry per refusal: the level and sentence a surface shows, and the line when it
