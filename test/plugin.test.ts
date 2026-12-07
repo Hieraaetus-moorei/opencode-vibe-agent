@@ -25,6 +25,9 @@ import {
   commandText,
 } from "../src/config.ts"
 import {
+  applyBranchEvent,
+  BRANCH_EVENTS,
+  branchEvent,
   catalogEmptyLine,
   catalogPublishLine,
   catalogueFromCache,
@@ -733,6 +736,108 @@ describe("the inbox subscription", () => {
       "session.inbox.delivery.changed",
       "session.inbox.cancelled",
     ])
+  })
+})
+
+describe("the branch event wiring", () => {
+  test("the subscription reads exactly the four host branch events", () => {
+    expect([...BRANCH_EVENTS]).toEqual([
+      "session.forked",
+      "session.revert.staged",
+      "session.revert.cleared",
+      "session.revert.committed",
+    ])
+  })
+
+  test("a fork is accepted only with a known edge and string ids", () => {
+    const data = {
+      sessionID: "child",
+      parentID: "parent",
+      boundary: { type: "through", messageID: "m2" },
+    }
+    expect(branchEvent({ type: "session.forked", data })).toEqual({
+      kind: "fork",
+      sessionID: "child",
+      parentID: "parent",
+      boundary: { type: "through", messageID: "m2" },
+    })
+    // `before` is the other edge Vibe's fork cursor can name.
+    expect(
+      branchEvent({ type: "session.forked", data: { ...data, boundary: { type: "before", messageID: "m2" } } }),
+    ).toMatchObject({ kind: "fork", boundary: { type: "before", messageID: "m2" } })
+
+    for (const broken of [
+      { ...data, boundary: { type: "after", messageID: "m2" } },
+      { ...data, boundary: { type: "through", messageID: 2 } },
+      { ...data, parentID: undefined },
+      { ...data, sessionID: undefined },
+    ]) {
+      expect(branchEvent({ type: "session.forked", data: broken })).toBeUndefined()
+    }
+  })
+
+  test("a staged revert reads only the revert payload's message id", () => {
+    expect(
+      branchEvent({
+        type: "session.revert.staged",
+        data: { sessionID: "s", to: "top-level-is-ignored", revert: { messageID: "m2" } },
+      }),
+    ).toEqual({ kind: "revert-staged", sessionID: "s", to: "m2" })
+    expect(
+      branchEvent({ type: "session.revert.staged", data: { sessionID: "s", revert: { messageID: 2 } } }),
+    ).toBeUndefined()
+  })
+
+  test("a committed revert reads `to`; a cleared revert names no boundary", () => {
+    expect(branchEvent({ type: "session.revert.committed", data: { sessionID: "s", to: "m2" } })).toEqual({
+      kind: "revert-committed",
+      sessionID: "s",
+      to: "m2",
+    })
+    expect(branchEvent({ type: "session.revert.committed", data: { sessionID: "s" } })).toBeUndefined()
+    expect(branchEvent({ type: "session.revert.cleared", data: { sessionID: "s", to: "ignored" } })).toEqual({
+      kind: "revert-cleared",
+      sessionID: "s",
+    })
+  })
+
+  test("a host event reaches the registry as the one call it asks for", async () => {
+    const calls: string[] = []
+    const sessions = {
+      forked: async (input: { sessionID: string; parentID: string; boundary: { type: string; messageID: string } }) => {
+        calls.push(`fork ${input.parentID} ${input.boundary.type} ${input.boundary.messageID} -> ${input.sessionID}`)
+      },
+      revertStaged: (input: { sessionID: string; to: string }) => {
+        calls.push(`staged ${input.sessionID} ${input.to}`)
+      },
+      revertCleared: (sessionID: string) => {
+        calls.push(`cleared ${sessionID}`)
+      },
+      reverted: async (input: { sessionID: string; to: string }) => {
+        calls.push(`revert ${input.sessionID} ${input.to}`)
+      },
+    }
+
+    await applyBranchEvent(sessions, {
+      type: "session.forked",
+      data: { sessionID: "child", parentID: "parent", boundary: { type: "before", messageID: "m3" } },
+    })
+    await applyBranchEvent(sessions, { type: "session.revert.staged", data: { sessionID: "s", revert: { messageID: "m2" } } })
+    await applyBranchEvent(sessions, { type: "session.revert.cleared", data: { sessionID: "s" } })
+    await applyBranchEvent(sessions, { type: "session.revert.committed", data: { sessionID: "s", to: "m2" } })
+    // A payload the decode refuses reaches nothing, and an unknown event type is not
+    // forwarded either: the registry only ever sees an action it can name.
+    await applyBranchEvent(sessions, { type: "session.forked", data: { sessionID: "child" } })
+    await applyBranchEvent(sessions, { type: "session.idle", data: { sessionID: "s" } })
+
+    expect(calls).toEqual(["fork parent before m3 -> child", "staged s m2", "cleared s", "revert s m2"])
+  })
+
+  test("anything else is ignored instead of guessed", () => {
+    expect(branchEvent({ type: "session.idle", data: { sessionID: "s" } })).toBeUndefined()
+    expect(branchEvent({ type: "session.forked" })).toBeUndefined()
+    expect(branchEvent({ data: { sessionID: "s" } })).toBeUndefined()
+    expect(branchEvent(undefined)).toBeUndefined()
   })
 })
 

@@ -274,6 +274,20 @@ export function transcript(
   }
 }
 
+/** The content of one request message: its parts, or the text a host may send instead. */
+export type RequestContent = string | ReadonlyArray<{ readonly type?: string; readonly text?: string }>
+
+/**
+ * One user message rendered exactly as `transcript` renders it, from the shape a
+ * request carries rather than the shape the host stores. The context hook reports
+ * the request's own messages, and this is the one render the two sides share: a
+ * message that renders empty carries no user text and is not a branch anchor (§3.4).
+ */
+export function renderRequestUser(content: RequestContent): string | undefined {
+  const lines = textOf(content)
+  return lines.length === 0 ? undefined : block("user", lines)
+}
+
 /**
  * The names Vibe runs a prompt's opening command for, lowercased the way it lowercases
  * them (`.upstream/mistral-vibe/vibe/acp/commands/controller.py:127`). Only the four this

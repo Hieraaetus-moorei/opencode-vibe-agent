@@ -19,7 +19,8 @@ streaming, available usage, cancellation, reliable Windows process cleanup.
 Not in v0.2.0 (documented): enforced read-only roles (§4.5); OpenCode native-tool parity for what the bridge does not
 carry — Vibe's own native equivalents, a name MCP cannot publish, and a tool the host starts passing after the Vibe
 session opened (§4.3, §4.6); skills/MCP bridges or imports; configuration sync or management; title/compaction/generate
-served by Vibe (§3.3); fork and provider switching with shared native history; crash recovery beyond `session/load`; OMO
+served by Vibe (§3.3); provider switching with shared native history (native fork/rewind at a Vibe prompt edge is
+described in §3.4); crash recovery beyond `session/load`; OMO
 host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; client fs/terminal capabilities.
 
 ## 2. Principles
@@ -94,10 +95,12 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
 - The child uses the user's ordinary Vibe home (`~/.vibe`, or the user's `VIBE_HOME`). No generated home, no tool
   policy, no trust-store handling. The environment is inherited minus `MISTRAL_API_KEY`; Vibe still selects the
   credential itself (it may load its own home `.env`), and §5 checks what it selected.
-- Plugin storage keeps `opencodeSessionId → {vibeSessionId, seen, messages, foreign, inflight}` (`seen` = the count and
+- Plugin storage keeps `opencodeSessionId → {vibeSessionId, seen, messages, foreign, journal, inflight}` (`seen` = the count and
   hash of user messages already delivered; `messages` = how many user messages the Vibe session has accepted, one per
   prompt that became one — a command prompt leaves it where it was, §3.2; `foreign` = the assistant message ids another
-  provider produced that this Vibe session already received, §3.4).
+  provider produced that this Vibe session already received, §3.4; `journal` = one `{ id, covers }` per Vibe journal
+  entry, the id the last replay named it by and how many OpenCode user messages it carries, §3.4 — ids and counts only,
+  never message text).
   `inflight` is written **before** a prompt is sent, carrying the `messages` count it starts from, and is replaced by
   the new `seen` and `messages` as soon as Vibe's first notification that can only follow an accepted prompt arrives:
   Vibe journals the user message before it runs anything (it echoes it as a `user_message_chunk` only to its VS Code
@@ -215,11 +218,38 @@ OpenCode setting to change. The same hook writes the effective agent and the ser
 cached language model routes by (§3.8). The README configures OpenCode's title and compaction agents to a non-Vibe
 model. Vibe compacts its own session history natively.
 
-### 3.4 History lineage (the only fallback)
-If an OpenCode request does not extend the delivered user messages (edit, revert, fork, host compaction, or the same
-text carrying a different image), the plugin starts a new Vibe session seeded with the OpenCode messages rendered as
-plain text (the existing `model/prompt.ts` render), and the stream begins with a short visible notice that the Vibe
-session was restarted. The first request after that is not cache-warm. No other recovery exists.
+### 3.4 History lineage (native branch first, then the seed)
+If an OpenCode request does not extend the delivered user messages (edit, revert, fork, provider switch, host
+compaction, or the same text carrying a different image), the plugin first tries the runtime's native branch: a fork
+uses `session/fork` at the boundary's Vibe journal id, and a revert uses Vibe's `rewind/to` extension. The anchor comes
+from OpenCode's `context` hook (the only place an OpenCode message id exists) and a `session/load` replay (the only
+protocol read that carries Vibe's journal ids for a non-VS-Code client). Native branching is used only when the
+boundary is the edge of one Vibe prompt; a boundary inside a multi-message prompt, a runtime without the methods, or a
+failed request falls through to the fallback below. The anchor is positional: the `k`-th OpenCode user message is placed
+in the journal entry the stored `covers` counts put it in, so repeated text ("go", "continue") names the right entry.
+
+Per Vibe entry the row keeps `{ id, covers }`: the id a `session/load` replay named that entry by, and how many
+OpenCode user messages it carries. The count is the part a replay cannot tell back — a seed or a catch-up packs
+several messages into one entry — while the ids are rebuilt by the replay that every branch reads before cutting, so a
+row whose ids are absent or stale still maps by position. What is kept is numbers and Vibe's own ids: never message
+text, never a per-message hash.
+
+`session/fork` is marked unstable in ACP, and `_rewind/to` is a Vibe extension whose wire name carries ACP's extension
+prefix; `_rewind/to` has no capability flag and is called only against a runtime this build's version floor admits,
+while `session/fork` is used only when `agentCapabilities.sessionCapabilities.fork` is advertised. An older runtime
+that serves neither method answers the request with an error (`-32601` or `-32602`), and a newer one that changes the
+payload answers one the plugin treats as a failure: either way the boundary is not native, nothing is sent twice, and
+the fallback below runs.
+
+The workspace belongs to OpenCode on both paths: it restores the tree when a revert is staged and again when that
+revert is cleared, so `_rewind/to` is asked for with `restoreFiles: false`, and Vibe's snapshots for the entries a
+rewind removed are dropped rather than applied — two checkpoints never meet on one tree. A fork copies history and
+touches no file. Edits Vibe made through its own tools are outside OpenCode's snapshots, so a branch neither brings
+them back nor takes them away.
+
+When the native branch cannot name the boundary, the plugin starts a new Vibe session seeded with the OpenCode messages
+rendered as plain text (the existing `model/prompt.ts` render), and the stream begins with a short visible notice that
+the Vibe session was restarted. The first request after that is not cache-warm. No other recovery exists.
 
 The user-message lineage cannot see an answer or tool round another provider added: the user sequence is unchanged, so
 only the assistant message's own model tells the difference. On every turn the registry reads `ctx.session.context` and
@@ -258,9 +288,11 @@ answered alone. A command adds no message to Vibe's history, so the delta is sti
 whose boundary has moved past it, re-seeds once and that seed carries the turns.
 
 A row written before `foreign` existed has none, so a session holding another provider's answers catches up once on
-upgrade. A history read that fails is logged as `history.read-failed` and treated as no foreign history: the turn still
-runs, because a failed read is not one of the fail-closed cases (§2.4). The read is the host's latest visible window;
-a provider-native compaction, which §3.3 leaves to Vibe and the host, may keep older assistant rows out of it.
+upgrade; a row written before `journal` existed cannot map a boundary, so a branch on that session re-seeds until a
+replay has named the journal it now holds. A history read that fails is logged as `history.read-failed` and treated as
+no foreign history: the turn still runs, because a failed read is not one of the fail-closed cases (§2.4). The read is
+the host's latest visible window; a provider-native compaction, which §3.3 leaves to Vibe and the host, may keep older
+assistant rows out of it.
 
 What `seen` counts and hashes is a **lineage key** per user message, not the text the model reads. For a message with no
 images the key *is* that text, so a record written before images were forwarded still matches and keeps extending. A
@@ -870,12 +902,13 @@ written. Nothing here runs a tool, reads a file or opens a terminal.
 
 §4.3 and §4.5; session-grouped approval feedback (no OpenCode `source`); Vibe writes model and thinking defaults,
 migrations and session logs to its own home, so starting or changing an adapter session can change the user's Vibe CLI
-defaults; the user's Vibe skills, MCP servers and hooks apply to every Vibe-backed agent; lineage changes restart the
-Vibe session (§3.4), and an edit of an assistant answer in place is not replayed at all — the user sequence is
-unchanged, so nothing tells the plugin that Vibe's copy of that answer is stale; a delta is never truncated, so history
-too long for the runtime is refused on every request rather than shortened (§3.4); a forced cancel restarts the child
-(§3.5); title/compaction need a non-Vibe model (§3.3); local non-managed deployments only. The context window is
-catalogue-derived, not protocol-derived (§3.7), so a model Vibe does not list keeps OpenCode's 200 000 default.
+defaults; the user's Vibe skills, MCP servers and hooks apply to every Vibe-backed agent; a lineage change first tries
+native fork/rewind at a Vibe prompt edge and otherwise catches up or restarts the Vibe session (§3.4), and an edit of
+an assistant answer in place is not replayed at all — the user sequence is unchanged, so nothing tells the plugin that
+Vibe's copy of that answer is stale; a delta is never truncated, so history too long for the runtime is refused on
+every request rather than shortened (§3.4); a forced cancel restarts the child (§3.5); title/compaction need a non-Vibe
+model (§3.3); local non-managed deployments only. The context window is catalogue-derived, not protocol-derived (§3.7),
+so a model Vibe does not list keeps OpenCode's 200 000 default.
 
 A project-level `session.compaction.buffer` did not take effect in either of two live workspaces while manual compaction
 on the same session succeeded, so automatic compaction relies on the per-model `auto_compact_threshold` Vibe reports. A

@@ -18,7 +18,7 @@
 import { randomUUID } from "node:crypto"
 import { fileURLToPath } from "node:url"
 import { Model, Plugin, Provider } from "@opencode/plugin/effect"
-import { Cause, Effect, Exit, Stream, type Scope } from "effect"
+import { Cause, Effect, Exit, Schema, Stream, type Scope } from "effect"
 import {
   AGENT_HEADER,
   commandText,
@@ -46,6 +46,7 @@ import {
 import {
   Sessions,
   type DirectorySource,
+  type ForkBoundary,
   type HistorySource,
   type SessionStore,
 } from "./acp/sessions.ts"
@@ -391,6 +392,21 @@ export default Plugin.define({
           ),
       )
 
+      // OpenCode's own branch events carry the boundary message id the provider
+      // request cannot carry. The registry turns them into Vibe's native
+      // `session/fork` / `rewind/to` when it can name the journal entry, and
+      // leaves the lineage fallback in place when it cannot.
+      yield* Effect.forkScoped(
+        ctx.event
+          .subscribe({
+            types: [...BRANCH_EVENTS],
+          })
+          .pipe(
+            Stream.runForEach((event) => Effect.promise(() => applyBranchEvent(sessions, event))),
+            Effect.catchCause(() => Effect.void),
+          ),
+      )
+
       // With the bridge up, a `permission.asked` for one of our bridged calls is
       // unattended by definition (a Vibe-hosted session has no OpenCode UI), so
       // it is rejected as soon as it is published and the park fails with the
@@ -433,16 +449,19 @@ export default Plugin.define({
       // The `context` hook is not the bridge's: the request's message ids are what keep
       // a steer from cancelling the turn its own message starts, because the host
       // publishes an inbox event for every prompt and the inbox id is the message id
-      // (§3.5). The wake publication inside it stays the bridge's (§3.9): a subagent
-      // background notification is enqueued on the bus before the request that carries
-      // it is built, and the ids cannot travel in the prompt itself — core strips them —
-      // so the intersection of the pending set with those ids is published as a provider
+      // (§3.5). It is also the only place OpenCode's own message ids are visible, so
+      // the branch registry reads the same snapshot for native fork/rewind. The wake
+      // publication inside it stays the bridge's (§3.9): a subagent background
+      // notification is enqueued on the bus before the request that carries it is
+      // built, and the ids cannot travel in the prompt itself — core strips them — so
+      // the intersection of the pending set with those ids is published as a provider
       // option the model reads back in `doStream`. With the bridge off nothing is
       // tracked and no option is written.
       yield* ctx.session.hook(
         "context",
         (event) =>
           Effect.sync(() => {
+            sessions.observeContext(event.sessionID, event.messages)
             const ids = event.messages.map((message) => message.id)
             sessions.requestIds(
               event.sessionID,
@@ -738,6 +757,114 @@ export function vetRetry(): (event: { decision: { retry: boolean; delay?: number
     Effect.sync(() => {
       event.decision = { retry: false }
     })
+}
+
+/** The host events native fork/rewind reads. */
+export const BRANCH_EVENTS = [
+  "session.forked",
+  "session.revert.staged",
+  "session.revert.cleared",
+  "session.revert.committed",
+] as const
+
+/** The registry surface one branch event reaches; a test drives it without a child. */
+export interface BranchSessions {
+  forked(input: { readonly sessionID: string; readonly parentID: string; readonly boundary: ForkBoundary }): Promise<void>
+  revertStaged(input: { readonly sessionID: string; readonly to: string }): void
+  revertCleared(sessionID: string): void
+  reverted(input: { readonly sessionID: string; readonly to: string }): Promise<void>
+}
+
+/**
+ * Hands one host event to the registry: the decode above decides what it is, and this is
+ * the only place an event turns into a call. A fork and a committed revert are awaited,
+ * because the registry serialises them against the session; the two staged bookkeeping
+ * calls are synchronous.
+ */
+export async function applyBranchEvent(sessions: BranchSessions, event: HostEvent): Promise<void> {
+  const action = branchEvent(event)
+  if (action === undefined) return
+  switch (action.kind) {
+    case "fork":
+      await sessions.forked(action)
+      return
+    case "revert-staged":
+      sessions.revertStaged(action)
+      return
+    case "revert-cleared":
+      sessions.revertCleared(action.sessionID)
+      return
+    case "revert-committed":
+      await sessions.reverted(action)
+  }
+}
+
+/** What one branch event asks the session registry to do. */
+export type BranchAction =
+  | {
+      readonly kind: "fork"
+      readonly sessionID: string
+      readonly parentID: string
+      readonly boundary: ForkBoundary
+    }
+  | { readonly kind: "revert-staged"; readonly sessionID: string; readonly to: string }
+  | { readonly kind: "revert-cleared"; readonly sessionID: string }
+  | { readonly kind: "revert-committed"; readonly sessionID: string; readonly to: string }
+
+/** The envelope a host event arrives in: a type, and a payload nothing has parsed yet. */
+export interface HostEvent {
+  readonly type?: string
+  readonly data?: unknown
+}
+
+/** Where OpenCode cut a fork, as the event spells it. */
+const FORK_BOUNDARY_EVENT = Schema.Struct({
+  type: Schema.Literals(["before", "through"]),
+  messageID: Schema.String,
+})
+
+/**
+ * The payload the four branch events carry, decoded rather than probed. Each kind reads
+ * the fields it needs: a fork names its parent and boundary, a staged revert its
+ * `revert.messageID`, a committed one its `to`, and a cleared one nothing.
+ */
+const BRANCH_EVENT_DATA = Schema.Struct({
+  sessionID: Schema.String,
+  parentID: Schema.optional(Schema.String),
+  boundary: Schema.optional(FORK_BOUNDARY_EVENT),
+  to: Schema.optional(Schema.String),
+  revert: Schema.optional(Schema.Struct({ messageID: Schema.String })),
+})
+
+/**
+ * Decodes one host branch event. OpenCode's payload is the only place the boundary
+ * message id exists — the provider request carries text, not ids — so the payload is
+ * decoded here, and an event of another shape is ignored rather than allowed to guess a
+ * boundary (§3.4).
+ */
+export function branchEvent(event: HostEvent | undefined): BranchAction | undefined {
+  const candidate = event?.data
+  if (!Schema.is(BRANCH_EVENT_DATA)(candidate)) return undefined
+  const data: Schema.Schema.Type<typeof BRANCH_EVENT_DATA> = candidate
+  switch (event?.type) {
+    case "session.forked": {
+      const { parentID, boundary } = data
+      if (parentID === undefined || boundary === undefined) return undefined
+      return { kind: "fork", sessionID: data.sessionID, parentID, boundary }
+    }
+    case "session.revert.staged": {
+      const to = data.revert?.messageID
+      return to === undefined ? undefined : { kind: "revert-staged", sessionID: data.sessionID, to }
+    }
+    case "session.revert.cleared":
+      return { kind: "revert-cleared", sessionID: data.sessionID }
+    case "session.revert.committed": {
+      const to = data.to
+      return to === undefined ? undefined : { kind: "revert-committed", sessionID: data.sessionID, to }
+    }
+    default:
+      return undefined
+  }
 }
 
 /** What the host hands a command when it runs: the arguments typed after it, and how to deliver it. */

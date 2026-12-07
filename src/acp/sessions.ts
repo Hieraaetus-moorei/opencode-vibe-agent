@@ -69,12 +69,14 @@ import {
   decodedBytes,
   followUp,
   renderBranchHistory,
+  renderRequestUser,
   renderUser,
   seedEndsWith,
   storedUser,
   transcript,
   type BranchHistoryMessage,
   type ImageBlock,
+  type RequestContent,
 } from "../model/prompt.ts"
 import {
   EMPTY_USAGE,
@@ -143,6 +145,41 @@ interface IdentifiedMessage {
 
 /** The visible history of an OpenCode session, as the host reports it. */
 export type HistorySource = (sessionID: string) => Promise<ReadonlyArray<HistoryMessage>>
+
+/**
+ * The slice of a request message the branch map reads: the context hook reports the
+ * request's own messages, whose ids and rendered content are the only place an OpenCode
+ * boundary can be named (§3.4).
+ */
+export interface RequestMessageInput {
+  readonly id?: unknown
+  readonly role?: unknown
+  readonly content?: unknown
+}
+
+/** Where OpenCode cut a fork: before a message, or through it. */
+export interface ForkBoundary {
+  readonly type: "before" | "through"
+  readonly messageID: string
+}
+
+/**
+ * One Vibe journal entry as storage keeps it (§3.4): the id the last `session/load`
+ * replay named it by, and how many OpenCode user messages it carries. Ids and counts
+ * only; a seed packs several messages into one entry, which is why the count is what
+ * is kept, and an entry added since the last replay carries its count alone.
+ */
+export interface JournalCover {
+  readonly id?: string
+  readonly covers: number
+}
+
+/** One OpenCode user message the branch map can anchor to. */
+interface ContextMessage {
+  readonly id: string
+  /** The lineage key, identical to the one `transcript` stored for text-only messages. */
+  readonly key: string
+}
 
 export interface Launcher {
   readonly binary: string | undefined
@@ -230,6 +267,11 @@ export interface PermissionWatch {
 /** How long `session/cancel` gets before the tree is retired. */
 const CANCEL_SETTLE_MS = 5_000
 
+/** How long a fork event waits for the parent turn it raced to finish settling. */
+const FORK_SETTLE_MS = 5_000
+
+/** How long a fork child's first turn waits for the durable `session.forked` event. */
+const FORK_NOTICE_GRACE_MS = 2_000
 /** A question is human-paced; thirty minutes is a bound, not a deadline. */
 const DEFAULT_ELICITATION_TIMEOUT_MS = 30 * 60_000
 
@@ -290,6 +332,12 @@ interface SessionRow {
    * never received, so the session must be seeded again.
    */
   foreign?: string[]
+  /**
+   * The Vibe journal this row describes, entry by entry (§3.4): the id the last replay
+   * named it by, and how many OpenCode user messages it carries. Ids and counts only,
+   * never message text.
+   */
+  journal?: JournalCover[]
   wakes?: string[]
   pending?: string[]
   /** The request in flight, until a replay proves its delivery and the row settles. */
@@ -335,6 +383,8 @@ interface Live {
   accepted?: boolean
   /** The accepted-message count this prompt leaves behind, when the count is known. */
   messages?: number
+  /** The journal coverage this accepted prompt leaves behind, when it is known. */
+  covers?: number[]
   /** The marker this turn wrote, kept so an unsettled turn blocks the next one here too. */
   marker?: { readonly inflight: Seen & { readonly wakes?: readonly string[] }; readonly prior?: Seen; readonly messages?: number }
   /**
@@ -343,7 +393,7 @@ interface Live {
    * because the abandoned turn's teardown can otherwise leave the entry counting a message
    * that was never sent (§3.1).
    */
-  prior?: { readonly seen?: Seen; readonly messages?: number; readonly wakes?: readonly string[] }
+  prior?: { readonly seen?: Seen; readonly messages?: number; readonly covers?: readonly number[]; readonly wakes?: readonly string[] }
   /**
    * Set while this turn waits out a refusal a stale turn has to finish paying for. That
    * turn's own teardown arrives as this session's updates, so until an attempt is admitted
@@ -455,6 +505,14 @@ interface Entry {
    */
   messages?: number
   /**
+   * How many OpenCode user messages each journal entry of the current Vibe
+   * session carries, parallel to `replayedIds`. The seed packs every message
+   * visible when it opened into one entry; a follow-up packs the messages not
+   * delivered yet. Persisted because a seed's coverage cannot be read back from
+   * a replay, and it is what makes the branch anchor positional (§3.4).
+   */
+  covers?: number[]
+  /**
    * A row whose in-flight marker outlived its turn, kept instead of refused outright:
    * the reopened session's replay decides whether those messages arrived (§3.1).
    * `prior` is the delivered count the marker was written over, absent for a row that
@@ -470,6 +528,8 @@ interface Entry {
   }
   /** The user messages a `session/load` replay carried, in arrival order. */
   replayed?: string[]
+  /** Vibe's journal id for each entry of `replayed`, parallel to it. */
+  replayedIds?: Array<string | undefined>
   /** The `messageId` `replayed` ends with, so that message's chunks concatenate. */
   replayId?: string
   /** Set while a `session/load` replay is arriving, so its updates are dropped. */
@@ -549,6 +609,16 @@ const RESOURCE_FIELDS: Readonly<Record<string, { readonly field: string; readonl
 /** MCP's own tool-name rule: what Vibe can announce back to the model. */
 const MCP_TOOL_NAME = /^[A-Za-z0-9_-]{1,64}$/
 
+/** Whether a request message carries media, whose lineage key includes a fingerprint. */
+function hasMedia(content: RequestContent): boolean {
+  if (!Array.isArray(content)) return false
+  const parts: ReadonlyArray<{ readonly type?: string }> = content
+  return parts.some((part) => part.type === "file" || part.type === "media")
+}
+
+/** A string value, decoded rather than probed. */
+const isString: (value: unknown) => value is string = Schema.is(Schema.String)
+
 /** Whether a host-supplied schema is the object schema MCP can publish. */
 function objectSchema(schema: unknown): boolean {
   if (typeof schema !== "object" || schema === null || Array.isArray(schema)) return false
@@ -625,6 +695,80 @@ function extendsDelivered(seen: Seen | undefined, keys: ReadonlyArray<string>): 
   if (seen === undefined) return false
   if (keys.length < seen.count) return false
   return hash(keys.slice(0, seen.count)) === seen.hash
+}
+
+/** Where a branch cuts: before a message, through it, or removing it in place. */
+type BranchEdge = "before" | "through" | "rewind"
+
+/**
+ * The journal entry a branch edge names, by position rather than by text.
+ *
+ * `covers[i]` is how many OpenCode user messages journal entry i carries: a seed
+ * packs every message visible when it opened, and a follow-up packs the messages
+ * not delivered yet. `through` copies up to and including `index`, `before`
+ * stops before it, and `rewind` removes `index` and everything after it. A
+ * boundary inside an entry that carried several messages cannot be named by
+ * Vibe's cursor, so it answers undefined and the lineage seed stays the
+ * fallback (§3.4).
+ */
+const EDGE_MATCHES: Readonly<Record<BranchEdge, (start: number, end: number, index: number) => boolean>> = {
+  before: (_start, end, index) => end === index,
+  through: (_start, end, index) => end === index + 1,
+  rewind: (start, _end, index) => start === index,
+}
+
+function journalEntryAt(covers: ReadonlyArray<number>, index: number, edge: BranchEdge): number | undefined {
+  const matches = EDGE_MATCHES[edge]
+  let start = 0
+  for (let entry = 0; entry < covers.length; entry += 1) {
+    const end = start + covers[entry]!
+    if (matches(start, end, index)) return entry
+    start = end
+  }
+  return undefined
+}
+
+/** A count that can only be one prompt's coverage: a whole number above zero. */
+const COVERED = Schema.Int.pipe(Schema.check(Schema.isGreaterThan(0)))
+
+/** One journal entry as storage holds it: an id a replay named, and what it covers. */
+const JOURNAL_ENTRY = Schema.Struct({ id: Schema.optional(Schema.String), covers: COVERED })
+
+/**
+ * Whether a stored value is a journal list: one `{ id?, covers }` per Vibe entry, each a
+ * whole positive count (§3.4).
+ */
+const isJournal: (value: unknown) => value is ReadonlyArray<JournalCover> = Schema.is(Schema.Array(JOURNAL_ENTRY))
+
+/**
+ * The journal as the row keeps it: the counts the positional anchor walks, paired
+ * with the ids the last replay named each entry by. A replay supplies those ids
+ * again on the next branch, and an entry accepted since the last one has its count
+ * alone until a replay names it (§3.4).
+ */
+function journalOf(covers: ReadonlyArray<number>, ids: ReadonlyArray<string | undefined> | undefined): JournalCover[] {
+  // A replay that does not describe this journal names nothing: its ids are parallel to
+  // the entries it carried, so only an equal-length list can label these counts.
+  const named = ids !== undefined && ids.length === covers.length ? ids : undefined
+  return covers.map((width, entry) => {
+    const id = named?.[entry]
+    return id === undefined ? { covers: width } : { id, covers: width }
+  })
+}
+
+/** Whether this prompt is a fork child's first request, which OpenCode marks with a notice. */
+function hasForkNotice(prompt: LanguageModelV3Prompt): boolean {
+  for (const message of prompt) {
+    const content = message.content
+    if (!Array.isArray(content)) {
+      if (content.includes("<fork-notice>")) return true
+      continue
+    }
+    for (const part of content) {
+      if (part.type === "text" && part.text?.includes("<fork-notice>")) return true
+    }
+  }
+  return false
 }
 
 /** Whether `message` is an answer another provider wrote, which this session never saw. */
@@ -1065,6 +1209,49 @@ export class Sessions {
   private readonly serving = new Map<string, readonly string[]>()
   /** The tools the host offered each session, as the last request carried them. */
   private readonly tools = new Map<string, readonly BridgeTool[]>()
+  /**
+   * OpenCode's own user messages per session, as its `context` hook last showed
+   * them. This is the only place an OpenCode message id exists: the provider
+   * request carries text, not ids, so a fork/revert event is matched here.
+   */
+  private readonly contexts = new Map<string, readonly ContextMessage[]>()
+  /**
+   * Native forks that completed before the child session's first request. The
+   * child maps to the forked Vibe session on that request; a plugin restart in
+   * between falls back to the ordinary lineage seed because this map is memory.
+   */
+  private readonly pendingForks = new Map<
+    string,
+    {
+      readonly vibeSessionId: string
+      readonly seen: Seen
+      readonly covers?: readonly number[]
+      readonly messages?: number
+      readonly cwd: string
+    }
+  >()
+  /** A fork still resolving when its child's first request arrives. */
+  private readonly forking = new Map<string, Promise<void>>()
+  /**
+   * OpenCode reverted this session and the next request must not be treated as
+   * an extension of what Vibe already holds. The event is recorded here before
+   * any journal read, so a prompt that arrives while the native attempt is
+   * running still sees it; the flag is cleared only when the rewrite succeeded.
+   */
+  private readonly revertPending = new Set<string>()
+  /**
+   * The revert the host staged but has not committed, with the context that was
+   * visible when it staged. The desktop stages a rewind and commits it in the
+   * same send that follows; the commit event can arrive after the new truncated
+   * context has replaced the old one, so the boundary and its context are kept
+   * here until a prompt or the commit event consumes them.
+   */
+  private readonly stagedReverts = new Map<
+    string,
+    { readonly to: string; readonly context?: ReadonlyArray<ContextMessage> }
+  >()
+  /** A rewind attempt still resolving when the next request arrives. */
+  private readonly rewinding = new Map<string, Promise<void>>()
   /** Sessions whose passed tools already carried no `subagent`, so it is said once. */
   private readonly noDelegation = new Set<string>()
   /** Host tools already reported as not advertisable, keyed `sessionID|name`. */
@@ -1163,6 +1350,32 @@ export class Sessions {
     return this.parks.size
   }
 
+  /**
+   * Records the user messages OpenCode itself holds, from the `context` hook — the
+   * same rows `ctx.session.context` reports, so the ids and the render are the ones
+   * the boundary is proven against. A message carrying media makes the whole snapshot
+   * unusable for native branching: a text-only block would not match the lineage key
+   * that carries an image fingerprint, and a guessed anchor is worse than the lineage
+   * restart it would replace. The provider request's own `transcript` remains the
+   * source of truth for what is sent.
+   */
+  observeContext(sessionID: string, messages: ReadonlyArray<RequestMessageInput>): void {
+    const users: ContextMessage[] = []
+    for (const message of messages) {
+      if (message.role !== "user") continue
+      const { id, content } = message
+      const usable = isString(content) || Array.isArray(content)
+      const block = usable ? renderRequestUser(content) : undefined
+      if (!isString(id) || !usable || block === undefined || hasMedia(content)) {
+        this.contexts.delete(sessionID)
+        return
+      }
+      users.push({ id, key: block })
+    }
+    if (users.length === 0) this.contexts.delete(sessionID)
+    else this.contexts.set(sessionID, users)
+  }
+
   /** Runs one request; a non-primary kind is refused with its setting (§3.3). */
   async run(input: RunInput): Promise<void> {
     if (input.kind !== "primary") {
@@ -1214,11 +1427,267 @@ export class Sessions {
     this.pendingWakes.delete(sessionID)
     this.serving.delete(sessionID)
     this.tools.delete(sessionID)
+    this.contexts.delete(sessionID)
+    this.pendingForks.delete(sessionID)
+    this.forking.delete(sessionID)
+    this.revertPending.delete(sessionID)
+    this.stagedReverts.delete(sessionID)
+    this.rewinding.delete(sessionID)
     const entry = this.entries.get(sessionID)
     if (!entry) return
     if (entry.live) await this.fence(entry.live, reason)
     await this.retire(entry, "graceful")
     if (this.entries.get(sessionID) === entry) this.entries.delete(sessionID)
+  }
+
+  /**
+   * OpenCode forked a session. When its parent is open and its boundary is a
+   * Vibe journal id this plugin can identify, the child starts from Vibe's own
+   * `session/fork` instead of a text seed. Anything uncertain is left to the
+   * existing lineage fallback: a wrong native fork would hide history, while a
+   * seed only loses native state.
+   */
+  async forked(input: { readonly sessionID: string; readonly parentID: string; readonly boundary: ForkBoundary }): Promise<void> {
+    const parent = this.entries.get(input.parentID)
+    // A fork while the parent is mid-turn has no idle journal to read, but the event
+    // can arrive while the turn is still settling the reply the user already saw. The
+    // child's first request waits on `forking`, so this work waits for that turn's own
+    // end instead of dropping the only signal that makes the fork native.
+    if (parent === undefined) {
+      this.note("session.fork.skipped", { sessionID: input.sessionID, reason: "parent absent" })
+      return
+    }
+    // A late event must not replace the Vibe session of a child that has already
+    // run a turn: its own row and journal are what its next prompt extends.
+    const child = this.entries.get(input.sessionID)
+    if (child !== undefined && (child.seen !== undefined || child.vibeSessionId !== undefined)) {
+      this.note("session.fork.skipped", { sessionID: input.sessionID, reason: "child already ran" })
+      return
+    }
+    if (this.pendingForks.has(input.sessionID)) return
+    // The boundary is placed before any child is retired: an event the registry
+    // cannot point at a journal entry must not cost a restart and a full replay.
+    const context = this.contexts.get(input.parentID) ?? []
+    const index = context.findIndex((message) => message.id === input.boundary.messageID)
+    if (index < 0) {
+      this.note("session.fork.skipped", { sessionID: input.sessionID, reason: "boundary absent" })
+      return
+    }
+    const work = this.serialised(input.parentID, async () => {
+      try {
+        const live = parent.live
+        if (live !== undefined) {
+          let timer: NodeJS.Timeout | undefined
+          await Promise.race([
+            live.done,
+            new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, FORK_SETTLE_MS)
+              timer.unref?.()
+            }),
+          ])
+          if (timer !== undefined) clearTimeout(timer)
+        }
+        if (parent.live !== undefined || this.disposed || this.closed.has(input.parentID)) return
+        await this.restore(parent)
+        if (parent.vibeSessionId === undefined) return
+        const at = this.branchAt(parent, index, input.boundary.type)
+        if (at === undefined) {
+          this.note("session.fork.skipped", { sessionID: input.sessionID, reason: "no journal edge" })
+          return
+        }
+        const client = await this.ensureClient(parent)
+        if (!client.capabilities.fork) {
+          this.note("session.fork.skipped", { sessionID: input.sessionID, reason: "runtime has no fork" })
+          return
+        }
+        const reopened = await this.refreshReplay(parent, client)
+        const ids = parent.replayedIds
+        const covers = parent.covers
+        if (ids === undefined || covers === undefined || ids.length !== covers.length) {
+          this.note("session.fork.skipped", { sessionID: input.sessionID, reason: "replay does not match coverage" })
+          return
+        }
+        const messageId = ids[at]
+        if (messageId === undefined) {
+          this.note("session.fork.skipped", { sessionID: input.sessionID, reason: "no journal id" })
+          return
+        }
+        const forked = await reopened.forkSession(
+          parent.vibeSessionId,
+          parent.cwd,
+          messageId,
+          this.bridge?.servers(input.parentID) ?? [],
+        )
+        // The fork is opened on the parent's connection. Release it there so the
+        // child's own `vibe-acp` can load the durable journal; skipping this is
+        // "Session is already open" on the child's first turn.
+        try {
+          await reopened.closeSession(forked.sessionId)
+        } catch (error) {
+          this.note("session.fork.close-failed", { sessionID: input.sessionID, reason: sanitize(error, 300) })
+          return
+        }
+        const kept = covers.slice(0, at + 1)
+        const count = kept.reduce((sum, width) => sum + width, 0)
+        if (count > context.length) return
+        const seen = seenOf(context.slice(0, count).map((message) => message.key))
+        this.pendingForks.set(input.sessionID, {
+          vibeSessionId: forked.sessionId,
+          seen,
+          covers: kept,
+          messages: kept.length,
+          cwd: parent.cwd,
+        })
+        this.note("session.forked", {
+          sessionID: input.sessionID,
+          parentID: input.parentID,
+          vibeSessionId: forked.sessionId,
+          boundary: input.boundary.type,
+        })
+      } catch (error) {
+        // A native fork is an optimization over the seed, never a new failure
+        // surface: the child's first turn still distinguishes its own errors.
+        this.note("session.fork.failed", { sessionID: input.sessionID, reason: sanitize(error, 300) })
+      }
+    })
+    this.forking.set(input.sessionID, work)
+    try {
+      await work
+    } finally {
+      if (this.forking.get(input.sessionID) === work) this.forking.delete(input.sessionID)
+    }
+  }
+
+  /**
+   * OpenCode staged a revert. The target may only be addressable while the old
+   * context is still in memory; the context hook that follows a committed revert
+   * replaces it with the shorter one before the next prompt reaches this
+   * registry. Keep that snapshot until the commit event or the prompt consumes it.
+   */
+  revertStaged(input: { readonly sessionID: string; readonly to: string }): void {
+    const context = this.contexts.get(input.sessionID)
+    this.stagedReverts.set(input.sessionID, {
+      to: input.to,
+      ...(context === undefined ? {} : { context }),
+    })
+  }
+
+  /** The host cleared a staged revert, so no prompt may treat it as committed. */
+  revertCleared(sessionID: string): void {
+    this.stagedReverts.delete(sessionID)
+  }
+
+  /**
+   * OpenCode reverted a session to `to`. Vibe's `rewind/to` removes that user
+   * message and everything after it in place, which is the same cut, so the
+   * retained history keeps its native tool, approval and cache state. The
+   * mapping is only attempted when `to` starts a journal entry; a message inside
+   * a multi-message prompt cannot be named by Vibe's user-message cursor.
+   */
+  async reverted(input: { readonly sessionID: string; readonly to: string }): Promise<void> {
+    // Recorded before any await: a prompt that arrives while the journal is
+    // being read must not be judged against the old delivered count.
+    this.revertPending.add(input.sessionID)
+    // The staged snapshot is the one that still holds the boundary after the
+    // host has replaced its context with the shorter, post-revert one.
+    const staged = this.stagedReverts.get(input.sessionID)
+    this.stagedReverts.delete(input.sessionID)
+    const existing = this.rewinding.get(input.sessionID)
+    if (existing !== undefined) return existing
+    const entry = this.entries.get(input.sessionID)
+    if (entry === undefined || entry.live !== undefined) return
+    const work = this.serialised(input.sessionID, () => this.applyRevert(entry, input.to, staged?.context))
+    this.rewinding.set(input.sessionID, work)
+    try {
+      await work
+    } finally {
+      if (this.rewinding.get(input.sessionID) === work) this.rewinding.delete(input.sessionID)
+    }
+  }
+
+  /**
+   * The one rewind body. The event path reaches it through `reverted` and its
+   * session queue; a prompt that finds a staged revert calls it directly,
+   * because that turn already holds the queue.
+   */
+  private async applyRevert(
+    entry: Entry,
+    to: string,
+    contextSnapshot?: ReadonlyArray<ContextMessage>,
+  ): Promise<void> {
+    const sessionID = entry.sessionID
+    try {
+      if (entry.live !== undefined || this.disposed || this.closed.has(sessionID)) return
+      // The boundary is read before the child is retired or the journal replayed: an
+      // event no journal entry can name must not cost either.
+      const context = contextSnapshot ?? this.contexts.get(sessionID) ?? []
+      const index = context.findIndex((message) => message.id === to)
+      if (index < 0) return
+      await this.restore(entry)
+      if (entry.vibeSessionId === undefined) return
+      const at = this.branchAt(entry, index, "rewind")
+      if (at === undefined) return
+      const client = await this.ensureClient(entry)
+      const reopened = await this.refreshReplay(entry, client)
+      const ids = entry.replayedIds
+      const covers = entry.covers
+      if (ids === undefined || covers === undefined || ids.length !== covers.length) return
+      const messageId = ids[at]
+      if (messageId === undefined) return
+      await reopened.rewindTo(entry.vibeSessionId, messageId, false)
+      // The entries before the removed one stay: their messages are exactly the
+      // OpenCode messages before `to`, which `branchAt` established starts that entry.
+      const kept = covers.slice(0, at)
+      const count = kept.reduce((sum, width) => sum + width, 0)
+      if (count !== index) return
+      entry.seen = seenOf(context.slice(0, count).map((message) => message.key))
+      entry.covers = kept
+      entry.messages = kept.length
+      // The replay above already opened the shortened session on this child;
+      // keeping its options lets the next turn reuse that one wrapper instead
+      // of loading the same id a second time (which Vibe would subscribe again).
+      entry.pinned = undefined
+      entry.checkedModel = undefined
+      entry.unverified = undefined
+      entry.replayed = undefined
+      // The entries before the removed one are still Vibe's, with the ids the replay
+      // just gave them, so the row keeps naming them (§3.4).
+      entry.replayedIds = ids.slice(0, at)
+      const stored = await this.persist(entry, entry.seen, entry.messages)
+      if (stored !== undefined) {
+        this.note("session.rewind.persist-failed", { sessionID, reason: stored.message })
+        return
+      }
+      // The journal is now genuinely shorter, so the next request is a new
+      // prompt even when its text is identical to the one OpenCode restored.
+      this.revertPending.delete(sessionID)
+      this.note("session.rewound", {
+        sessionID,
+        vibeSessionId: entry.vibeSessionId,
+        boundary: to,
+      })
+    } catch (error) {
+      // The flag stays set: the next turn forces the lineage seed rather
+      // than judging a shorter history as already delivered.
+      this.note("session.rewind.failed", { sessionID, reason: sanitize(error, 300) })
+    }
+  }
+
+  /**
+   * The journal entry an OpenCode boundary names, by position. The coverage list
+   * and the delivered count have to describe the same journal: a turn that added
+   * no entry (a command) leaves a gap, and a replay Vibe trimmed cannot be lined
+   * up at all, so both answer undefined and the lineage seed remains the fallback.
+   */
+  private branchAt(entry: Entry, index: number, edge: BranchEdge): number | undefined {
+    const covers = entry.covers
+    const seen = entry.seen
+    if (covers === undefined || seen === undefined) return undefined
+    if (entry.messages !== undefined && entry.messages !== covers.length) return undefined
+    let total = 0
+    for (const width of covers) total += width
+    if (total !== seen.count) return undefined
+    return journalEntryAt(covers, index, edge)
   }
 
   /** Fences every live turn and terminates every child this object started. */
@@ -1233,6 +1702,12 @@ export class Sessions {
     // No session owns the spare, so it is not in `entries`: `stopAll` below ends it with
     // every other tree of this owner (§3.5), and the reference goes with them.
     this.spare = undefined
+    this.contexts.clear()
+    this.pendingForks.clear()
+    this.forking.clear()
+    this.revertPending.clear()
+    this.stagedReverts.clear()
+    this.rewinding.clear()
     await Promise.allSettled(this.pending)
     const results = await stopAll(this.owner).catch(() => undefined)
     for (const result of results?.values() ?? []) {
@@ -1280,6 +1755,42 @@ export class Sessions {
     const sources = (trust: WorkspaceTrust | undefined) =>
       instructionSources(this.options.launcher.env, cwd, trust)
     await this.restore(entry)
+    // A fork child's first request carries OpenCode's `<fork-notice>` and no copied
+    // messages: the parent's turn may still be settling when the durable
+    // `session.forked` event arrives. Give that event a moment to register `forking`
+    // before this turn plans a seed from the child's otherwise empty history.
+    if (entry.vibeSessionId === undefined && hasForkNotice(input.prompt)) {
+      const until = Date.now() + FORK_NOTICE_GRACE_MS
+      while (Date.now() < until && !this.forking.has(sessionID) && !this.pendingForks.has(sessionID)) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 25)
+          timer.unref?.()
+        })
+      }
+    }
+    // A fork that completed before this child's first request replaces the
+    // seeded copy: the forked Vibe session already holds the history through the
+    // boundary, so only the visible keys up to it count as delivered. If the
+    // event is still resolving, wait for it instead of racing into a seed.
+    const forking = this.forking.get(sessionID)
+    if (forking !== undefined) await forking
+    const pending = this.pendingForks.get(sessionID)
+    if (pending !== undefined) {
+      this.pendingForks.delete(sessionID)
+      if (pending.cwd === cwd) {
+        entry.vibeSessionId = pending.vibeSessionId
+        entry.seen = pending.seen
+        entry.covers = pending.covers === undefined ? undefined : [...pending.covers]
+        entry.messages = pending.messages
+        entry.options = undefined
+        entry.pinned = undefined
+        entry.checkedModel = undefined
+        entry.unverified = undefined
+        this.note("session.fork.applied", { sessionID, vibeSessionId: pending.vibeSessionId })
+      } else {
+        this.note("session.fork.skipped", { sessionID, reason: "directory changed" })
+      }
+    }
     // A row left behind by a host that died mid-request is checked against the
     // reopened session's replay, never resumed blindly — and a request that cannot
     // reconstruct the marker's payload cannot be checked at all. That row keeps the
@@ -1321,7 +1832,26 @@ export class Sessions {
     // unverified is never reseeded: a seeded copy would run messages the reopened
     // session may already hold, so that row keeps its own session and `confirm`
     // decides, after the replay, what was delivered.
+    // A rewind still resolving when this request arrived is joined before the
+    // plan reads `seen`: the native path may leave the mapping empty, and the
+    // fallback flag must be visible even when it could not. A staged revert
+    // whose commit event has not run yet is applied here, with the context
+    // snapshot from when it was staged; the desktop commits it in the same send
+    // that builds this request. This turn already holds the session queue, so
+    // it calls the rewind body directly instead of re-entering that queue.
+    const rewinding = this.rewinding.get(sessionID)
+    if (rewinding !== undefined) {
+      await rewinding
+    } else {
+      const staged = this.stagedReverts.get(sessionID)
+      if (staged !== undefined) {
+        this.stagedReverts.delete(sessionID)
+        this.revertPending.add(sessionID)
+        await this.applyRevert(entry, staged.to, staged.context)
+      }
+    }
     const unverified = entry.unverified !== undefined
+    const reverted = this.revertPending.has(sessionID)
     const fresh = !seededForeign(entry.foreign, foreign)
     if (fresh) this.note("lineage.foreign", { sessionID, assistants: foreign.length })
     // What Vibe missed can often be caught up in the session it still has: the other
@@ -1338,11 +1868,16 @@ export class Sessions {
     const catchUp = missed !== undefined && !held ? missed : undefined
     // A held delta is neither a catch-up nor a reason to reseed: the command adds no
     // message to Vibe's history, so the session is still the one to catch up in.
+    //
+    // A revert keeps its flag until a rewind has really shortened the journal: the
+    // history OpenCode now shows is shorter, and reading it as already delivered would
+    // drop the turns the user went back to.
     const restart =
       !unverified &&
-      entry.vibeSessionId !== undefined &&
-      catchUp === undefined &&
-      ((fresh && !held) || !extendsDelivered(entry.seen, visible.keys))
+      (reverted ||
+        (entry.vibeSessionId !== undefined &&
+          catchUp === undefined &&
+          ((fresh && !held) || !extendsDelivered(entry.seen, visible.keys))))
     const seedSession = !unverified && (entry.vibeSessionId === undefined || restart)
     // Only the turns the prompt actually carries may be recorded as delivered: a seed
     // renders what the request holds, a catch-up renders the segment it measured.
@@ -1393,6 +1928,9 @@ export class Sessions {
     entry.live = live
     try {
       await this.start(entry, live, input, plan)
+      // The fallback consumed the revert; a failure above keeps the flag so the
+      // next request still refuses to read the shorter history as delivered.
+      if (reverted && !unverified) this.revertPending.delete(sessionID)
     } finally {
       if (entry.live === live) entry.live = undefined
       // A turn that ends with a park still injected never answers it: the park
@@ -1481,11 +2019,19 @@ export class Sessions {
         ...(isCount(marker.messages) ? { messages: marker.messages } : undefined),
         ...(wakes.length > 0 ? { wakes } : undefined),
       }
+      const journal = isJournal(record.journal) ? record.journal.map((entry) => entry.covers) : undefined
+      if (journal !== undefined && (!isCount(marker.messages) || journal.length === marker.messages)) {
+        entry.covers = journal
+      }
       return
     }
     entry.vibeSessionId = record.vibeSessionId
     if (isSeen(record.seen)) entry.seen = record.seen
     if (isCount(record.messages)) entry.messages = record.messages
+    const journal = isJournal(record.journal) ? record.journal.map((entry) => entry.covers) : undefined
+    if (journal !== undefined && (!isCount(record.messages) || journal.length === record.messages)) {
+      entry.covers = journal
+    }
   }
 
   /**
@@ -1529,6 +2075,7 @@ export class Sessions {
     const row: SessionRow = { vibeSessionId }
     if (seen !== undefined) row.seen = seen
     if (messages !== undefined) row.messages = messages
+    if (entry.covers !== undefined) row.journal = journalOf(entry.covers, entry.replayedIds)
     if (entry.foreign !== undefined) row.foreign = [...entry.foreign]
     if (entry.wakes !== undefined) row.wakes = [...entry.wakes]
     if (pending.length > 0) row.pending = [...pending]
@@ -1552,6 +2099,7 @@ export class Sessions {
     const vibeSessionId = entry.vibeSessionId
     if (seen === undefined || vibeSessionId === undefined) return
     if (live.messages !== undefined) entry.messages = live.messages
+    if (live.covers !== undefined) entry.covers = [...live.covers]
     this.commitWakes(entry, live)
     entry.unverified = undefined
     // The row is built once and what storage took is remembered as the text it took, so the
@@ -1577,12 +2125,14 @@ export class Sessions {
     if (text === undefined) return
     const id = typeof update.messageId === "string" ? update.messageId : undefined
     const replayed = (entry.replayed ??= [])
+    const ids = (entry.replayedIds ??= [])
     const last = replayed[replayed.length - 1]
     if (last !== undefined && entry.replayId === id) {
       replayed[replayed.length - 1] = last + text
       return
     }
     replayed.push(text)
+    ids.push(id)
     entry.replayId = id
   }
 
@@ -1631,6 +2181,12 @@ export class Sessions {
     }
     entry.seen = inflight
     entry.unverified = undefined
+    // The journal entry the marker added, by position: a seed is the whole replay,
+    // a follow-up is the messages the marker carried, and a command adds no entry.
+    if (prior === undefined) entry.covers = [inflight.count]
+    else if (entry.covers !== undefined && adds > 0) {
+      entry.covers = [...entry.covers, inflight.count - prior.count]
+    }
     // The replay proved the marker's messages arrived, so the notification ids
     // that request carried are committed with them.
     const committed = entry.wakes
@@ -1699,6 +2255,7 @@ export class Sessions {
     if (prior === undefined) return
     entry.seen = prior.seen
     entry.messages = prior.messages
+    entry.covers = prior.covers === undefined ? undefined : [...prior.covers]
     if (live.wakes === undefined || live.wakes.length === 0) return
     // An id this request carried that the row had already committed stays committed; one it
     // did not goes back to the pending set the `context` hook publishes from, because the
@@ -1863,6 +2420,17 @@ export class Sessions {
       // message was delivered.
       const adds = command === undefined ? 1 : 0
       live.messages = entry.messages === undefined ? undefined : entry.messages + adds
+      // Which journal entry this prompt adds, by position. A command adds none; a seed
+      // covers every visible message, and a follow-up covers exactly the ones it carries.
+      const added = command === undefined ? undelivered.length : 0
+      live.covers =
+        plan.seedSession
+          ? [plan.all.length]
+          : entry.covers === undefined
+            ? undefined
+            : added === 0
+              ? [...entry.covers]
+              : [...entry.covers, added]
       // The in-flight marker exactly as `mark` writes it into the row, so the in-memory
       // reading and the durable one agree. `pending` is not part of it: that set lives in
       // `pendingWakes`, and `mark` writes the row's copy from there.
@@ -1878,7 +2446,7 @@ export class Sessions {
       // Where the entry stands before this prompt. `marker` above is the row's shape and
       // only this one carries the ids the row had already committed, which a request Vibe
       // never admitted has to give back (§3.1).
-      live.prior = { seen: entry.seen, messages: entry.messages, wakes: entry.wakes }
+      live.prior = { seen: entry.seen, messages: entry.messages, covers: entry.covers, wakes: entry.wakes }
       await this.mark(entry, delivering, live.wakes)
       try {
         // The mark is the last wait before the prompt, and a cancel can land inside
@@ -1956,6 +2524,7 @@ export class Sessions {
       // taken back above accepted nothing, whatever the teardown made `accepted` say.
       const taken = live.accepted === true && !spent
       if (taken) this.commitWakes(entry, live)
+      if (taken && live.covers !== undefined) entry.covers = [...live.covers]
       // The foreign assistant ids this prompt actually carried are recorded only when
       // the prompt was taken: an answer or tool round rendered into a refused request
       // was never delivered to Vibe (§3.4).
@@ -2133,8 +2702,21 @@ export class Sessions {
     // child: without this check the replacement would spawn and wait on a handshake
     // for a turn nobody is waiting for. Nothing starts or is reused past a fence.
     if (live.fenced.value) throw cancelled()
+    return this.ensureClient(entry, live)
+  }
+
+  /**
+   * The child, spawned and initialized if this entry has none. Branch operations
+   * need one without a turn (they run from an event), so the spawn lives here
+   * rather than in `connection`; the turn path still owns its fence check and
+   * passes `live` so a warmed spare can be adopted.
+   */
+  private async ensureClient(entry: Entry, live?: Live): Promise<AcpClient> {
     const existing = entry.child
     if (existing) return existing
+    if (entry.closing) await entry.closing
+    await this.reap(entry)
+    if (live?.fenced.value === true) throw cancelled()
     const launcher = this.options.launcher
     if (!launcher.binary) {
       throw new Refused(
@@ -2144,9 +2726,12 @@ export class Sessions {
     }
     if (this.disposed || this.closed.has(entry.sessionID)) throw new Refused("vibe-agent: the session is closed")
     // A spare warmed for this very directory is this entry's child, already contained
-    // and already initializing: adopting it is what the pre-start is for (§3.1).
-    const adopted = await this.adopt(entry, live)
-    if (adopted !== undefined) return adopted
+    // and already initializing: adopting it is what the pre-start is for (§3.1). A branch
+    // operation runs with no turn, so it spawns its own child rather than adopting one.
+    if (live !== undefined) {
+      const adopted = await this.adopt(entry, live)
+      if (adopted !== undefined) return adopted
+    }
     const client = AcpClient.start({
       binary: launcher.binary,
       args: launcher.args,
@@ -2325,6 +2910,56 @@ export class Sessions {
   }
 
   /**
+   * Reopens this entry's Vibe session just to read its journal ids. A fork or a
+   * revert needs the id Vibe gave a user message, and 3.2.0 does not echo live
+   * prompts to a non-VS-Code client (`vibe/acp/agent.py:964-1000`); `session/load`
+   * is the only protocol read that carries them. The session is idle when the
+   * event runs, so reopening it here is safe and leaves it usable.
+   *
+   * The child is retired first. Vibe 3.2.0 keeps every `session/load` wrapper
+   * subscribed to the session id, and `session/close` only closes the newest one,
+   * so a second load in the same child would make every later notification
+   * arrive once per wrapper. A fresh child has exactly the wrapper this load
+   * creates, and its replay is still the same durable journal.
+   */
+  private async refreshReplay(entry: Entry, client: AcpClient): Promise<AcpClient> {
+    if (entry.vibeSessionId === undefined) return client
+    if (entry.child === client) {
+      await this.retire(entry, "immediate")
+      client = await this.ensureClient(entry)
+    }
+    entry.loading = true
+    entry.replayed = []
+    entry.replayedIds = []
+    entry.replayId = undefined
+    try {
+      const loaded = await client.loadSession(entry.vibeSessionId, entry.cwd, this.bridge?.servers(entry.sessionID) ?? [])
+      this.trust(entry, loaded)
+      entry.options = loaded.configOptions ?? []
+      entry.messages = entry.replayed?.length ?? 0
+    } catch (error) {
+      // The replacement child has no session open, so the old options no longer
+      // describe anything this entry may reuse. Dropping them sends the next turn
+      // through `open`, which loads the session again; keeping them would prompt an
+      // id this child never loaded.
+      entry.options = undefined
+      entry.pinned = undefined
+      entry.checkedModel = undefined
+      entry.replayed = undefined
+      entry.replayedIds = undefined
+      entry.replayId = undefined
+      // A child whose load failed may have left a wrapper behind; retiring it is the
+      // one way to be sure the next turn opens exactly one. The next turn spawns a
+      // replacement and loads the session again.
+      await this.retire(entry, "immediate")
+      throw error
+    } finally {
+      entry.loading = false
+    }
+    return client
+  }
+
+  /**
    * Adopts the spare for this entry, or answers `undefined` when there is nothing this
    * session may take (§3.1): a spare warmed for another directory, one that already
    * exited, and one whose handshake failed all leave the turn to spawn as it always did.
@@ -2440,6 +3075,7 @@ export class Sessions {
     // reconciled against, so what it says about the user's messages is collected
     // from here on instead of dropped (`replay`).
     entry.replayed = []
+    entry.replayedIds = []
     entry.replayId = undefined
     // A reopened session carries its saved pins into the next turn boundary, not
     // into this snapshot: nothing here is a write this child has made (§3.2).
@@ -2473,6 +3109,7 @@ export class Sessions {
     entry.vibeSessionId = undefined
     entry.seen = undefined
     entry.messages = undefined
+    entry.covers = undefined
     entry.foreign = undefined
     try {
       await this.options.store.remove(STORAGE_SESSION + entry.sessionID)
@@ -3096,20 +3733,15 @@ export class Sessions {
   private async permission(entry: Entry, request: PermissionRequest): Promise<PermissionAnswer> {
     const live = entry.live
     if (!live || live.closing.value || live.fenced.value) return "cancelled"
-    const mapping = map({
-      request,
-      acpSessionId: entry.vibeSessionId ?? "",
-      calls: live.calls,
-      location: entry.cwd,
-      ...(this.bridge === undefined
-        ? {}
-        : {
-            bridge: {
-              prefix: this.bridge.prefix,
-              tools: new Set(this.advertised(entry.sessionID).map((tool) => tool.name)),
-            },
-          }),
-    })
+    const bare = { request, acpSessionId: entry.vibeSessionId ?? "", calls: live.calls, location: entry.cwd }
+    const bridge = this.bridge
+    const mapping =
+      bridge === undefined
+        ? map(bare)
+        : map({
+            ...bare,
+            bridge: { prefix: bridge.prefix, tools: new Set(this.advertised(entry.sessionID).map((tool) => tool.name)) },
+          })
     const id = request.toolCall.toolCallId
     const call = id === undefined ? undefined : live.calls.get(id)
     // A request consumes its announcement: a second ask for the same call can
