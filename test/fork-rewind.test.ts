@@ -395,6 +395,24 @@ describe("native branch", () => {
     await h.dispose()
   })
 
+  test("a fork through the last message of a notice pair keeps that pair", async () => {
+    const h = scripted(4)
+    await noticed(h)
+
+    // m4 is the second message of the second pair, so the boundary sits inside that entry
+    // rather than on an edge. `through` still keeps it: Vibe can name it, and only the two
+    // messages after it are delivered again.
+    const forkRequest = await fork(h, { type: "through", messageID: "m4" })
+    expect(forkRequest.messageId).toBe("u2")
+    expect(forkRequest._meta).toEqual({ messageId: "u2" })
+
+    const parts = await say(h, "session-2", "recall A", "one", "recall B", "two", "recall C", "four")
+    noFreshSession(h)
+    expect(h.prompts().at(-1)).toBe("<user>\nrecall C\n</user>\n<user>\nfour\n</user>")
+    expect(text(parts)).toBe("d")
+    await h.dispose()
+  })
+
   test("a rewind to a message its own notice shares an entry with removes that entry", async () => {
     const h = scripted(4)
     await noticed(h)
