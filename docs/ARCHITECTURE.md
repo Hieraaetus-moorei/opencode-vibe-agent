@@ -395,21 +395,39 @@ brings the toast, and nothing needs installing twice. One caveat is worth knowin
 fails to resolve there is *skipped silently*, because a server-reported plugin is `optional: true`, so a packaging
 mistake in `exports` leaves no trace at all.
 
-`startupNotices` reads what activation reads — the same settings file (§3.12), the same `resolveRuntime`, one bounded
-`vibe-acp --version` spawn — and returns the notices it has (§3.11): the settings file's ignored entries, an option it
-cannot honour, and the resolution failure. A usable runtime and a clean file say nothing. A resolution failure is an
-`error` toast titled `Vibe Agent` carrying the failure's own message and the sentence that follows it: the provider stays
-registered with one placeholder model, and selecting that model gives the full steps.
+`followNotices` is what makes a toast more than a second opinion: the entry calls the plugin's `pending` once at
+setup and shows what it answers (§3.11), subscribes to `rpc.opencode-vibe-agent.notice` on the bus it already has
+(`ctx.data.on`, whose type union carries `rpc.*`), and drops any payload that is not a whole notice before showing it.
+`startupNotices` then reads what activation reads — the same settings file (§3.12), the same `resolveRuntime`, one
+bounded `vibe-acp --version` spawn — and returns the notices it has: the settings file's ignored entries, an option it
+cannot honour, and the resolution failure. A usable runtime and a clean file say nothing. Both readings go through one
+`Notifier`, so the replay and the startup check cannot show one problem twice in two sentences, and the startup check
+stays for the case the replay cannot cover: an unreachable server, or a build whose registration was refused.
 
-The server part has no surface for this and, in OpenCode 2.4.x, no way to reach one. Its Effect context carries `event`
-(subscribe only, `@opencode/plugin/dist/effect/event.d.ts`) and `rpc`, whose emitted events are `rpc.*`; `tui.toast.show`
-is an ephemeral event of the host's own (`@opencode/schema/dist/tui-event.js`) that the *server* publishes internally
-(`packages/opencode/src/mcp/index.ts` calls `events.publish(TuiEvent.ToastShow, …)`), and 2.4.2 exposes no way in: no
-`tui` group in `@opencode/protocol/dist/groups`, no `showToast` in `@opencode/client/dist`. So the notice has to be a
-second entrypoint, and a warning the server raises stays a log line (§3.11). The GUI has none either: a GUI entry must be
-a prebuilt CommonJS `./gui-experimental` bundle that the app evaluates as text (`@opencode/plugin/dist/host.js:41`,
-`Plugin.GuiBundle`), which this package — no build step, TypeScript sources only — does not ship. In the desktop app the
-placeholder model's reply is the notice.
+The server part has no surface of its own, and the host's own `tui.toast.show` is not a door a plugin may use: it is an
+ephemeral event of the host's own (`@opencode/schema/dist/tui-event.js`) that the *server* publishes internally, and
+2.4.2 exposes no `tui` group in `@opencode/protocol/dist/groups` and no `showToast` in `@opencode/client/dist`. What a
+server plugin does have is its own rpc (`ctx.rpc.register`, `RpcDomain` in `@opencode/plugin/dist/effect/rpc.d.ts`): a
+definition of methods and events, published on the host's bus as `rpc.<id>.<name>` and callable from every client that
+can reach the server. That is the channel, and the plugin registers exactly two things on it:
+
+- `rpc.opencode-vibe-agent.notice`, one notice per event, emitted for every warning and error the activation accepts.
+- `pending`, which answers the log — bounded, deduplicated by level and message — so a surface that started after
+  activation is not blind to what came before it.
+
+Both surfaces read those two and nothing else. The TUI is one; the desktop app is the other, and its entry is not a
+module the app imports. It is a prebuilt CommonJS `./gui-experimental` bundle the app evaluates as text once per window
+(`@opencode/plugin/dist/host.js`, `Host.resolve`, which accepts only a `.cjs`/`.js` file), which is why
+`src/gui-experimental.cjs` is hand-written JavaScript that inlines the contract instead of importing it. A focused window
+shows a toast (`ctx.toast.show({ title, description, variant })`, where a `warning` takes the neutral `default` tone
+because `error` is for something that failed); an unfocused one sends a system notification
+(`ctx.attention.notify({ id, title, message, variant })`), which the app shows once per id across its windows — and the
+id is a digest of the notice, so two windows replaying one log notify once rather than twice.
+
+One notice, one wording. The resolution failure is the case that forced the rule: activation raises it, and so does the
+TUI when it cannot reach activation, and two sentences for one missing runtime read as two problems. `runtimePlaceholder`
+is the sentence both raise, so the dedupe key — the level and the message — covers the overlap, and a notice whose
+surfaced sentence is prose still carries its `runtime.placeholder` code in the log line (§3.11).
 
 Where 0.2.0 went wrong, and what changed here: the entry read `binary` from the plugin options, but OpenCode hands a
 server-reported TUI entry *no options at all* (`serverTuiPlugins()` in `context.tsx` builds its entries with
@@ -417,25 +435,32 @@ server-reported TUI entry *no options at all* (`serverTuiPlugins()` in `context.
 `VIBE_ACP_PATH`, then `PATH` — and stayed silent whenever the unusable `binary` was the only thing wrong, which is
 exactly what a manual check against OpenCode 2.4.3 with an unresolvable `binary` saw: the placeholder model and its
 reply, and no toast. The entry now reads the plugin's own file, which the server reads too, so both parts judge one
-runtime; and the toast is a notice, so the same sentence reaches the log whether or not a surface exists.
+runtime; and the toast is a notice, so the same sentence reaches the log whether or not a surface exists. The GUI entry
+0.3.x never shipped is the other half of that lesson: a surface is a second entrypoint, and one the host refuses by id
+is a surface that does not exist.
 
 ### 3.11 Diagnostics
 
-Every warning and error this plugin raises goes through one sender, `Notifier` (`src/notify.ts`), and is read twice: a
-line in the host's log, which is what a support report starts from and the only reading that survives a TUI that was not
-running, and a toast on whichever surface the current process has. The line is `[vibe-agent] <message>`, written to
-stderr, and `Notifier` is the only place that composes the marker — the helpers that word a failure (`discovery.failed`,
-`catalog.empty`, `catalog.failed`, `hostTools.disabled`) return the message alone, so a line cannot be logged without it.
-`info` is the log line and nothing else: nothing is wrong, so nothing interrupts a session. A repeat of the same level
-and message is dropped, and the level is part of the key, because the same sentence promoted from a warning to an error
-is a new notice. The notifier never throws: a surface that went away mid-notice costs the line nothing (§2.4).
+Every warning and error this plugin raises goes through one sender, `Notifier` (`src/notify.ts`), and is read three
+times: a line in the host's log, which is what a support report starts from and the only reading that survives a TUI
+that was not running; a toast or a system notification on whichever surface is watching (§3.10); and the sink, which is
+how the server part keeps its own log and publishes each notice as it accepts it. The line is `[vibe-agent] <message>`,
+written to stderr, and `Notifier` is the only place that composes the marker — the helpers that word a failure
+(`discovery.failed`, `catalog.empty`, `catalog.failed`, `hostTools.disabled`) return the message alone, so a line cannot
+be logged without it. A notice whose surfaced sentence is prose carries its code separately (`runtime.placeholder`), so
+the toast says what a user has to do and the log still says what to grep for.
+
+`info` is the line and the sink: nothing is wrong, so nothing interrupts a session. A repeat of the same level and
+message is dropped, and the level is part of the key, because the same sentence promoted from a warning to an error is a
+new notice. The notifier never throws: a surface that went away mid-notice, or an emit whose registration was torn down,
+costs the line nothing (§2.4).
 
 The surfaced set is the two levels, at the durations OpenCode's own toasts use: an `error` for 20 s, a `warning` for 8 s.
-What is toasted today is what the TUI entrypoint can know at startup (§3.10) — the settings file's ignored entries, an
-option it cannot honour, a runtime that is missing or too old, and a credential refusal the session raises (§5). A
-warning the *server* raises reaches the log and no toast: in OpenCode 2.4.x a server plugin has no UI surface and no way
-to publish the host's own `tui.toast.show` (§3.10), and the placeholder model's reply remains the one notice both the TUI
-and the GUI show.
+What is surfaced is everything the plugin raises — the settings file's ignored entries (§3.12), an option it cannot
+honour, a runtime that is missing or too old, a discovery that failed or found nothing, a catalogue that could not be
+written, the containment opt-in (§3.5), a bridge or skill that could not be registered (§4.6), and a credential refusal
+a session raises (§5). A surface that cannot be reached — an older host, a registration the rpc domain refused — costs
+the toast and not the line, and says so once as `notices.unavailable`.
 
 Where the lines land is the host's business, but it is worth naming for a report. `console.error` from a plugin is the
 server process's stderr, which OpenCode records in its own log directory — `<XDG_DATA_HOME|~/.local/share>/opencode/log`

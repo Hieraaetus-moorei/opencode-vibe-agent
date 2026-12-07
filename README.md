@@ -215,10 +215,19 @@ steps. The entry judges the runtime named by [`vibe-agent.json`](#the-configurat
 `opencode.json`, so it and the server refuse the same install; a settings file it had to ignore is a `warning` toast in
 the same place. A usable runtime and a clean file say nothing at all.
 
-The server part cannot raise a toast: OpenCode 2.4.x gives a server plugin no UI surface, and the TUI toast event is not
-one a plugin can publish. So a warning the server raises — a discovery that failed, a bridge that could not start — is a
-log line in OpenCode's own log ([Diagnostics](#diagnostics)), and the desktop GUI shows no toast at all: a GUI entry
-would have to be a prebuilt CommonJS bundle, which this package does not ship.
+A warning the server raises reaches both surfaces. The server part has no surface of its own and cannot publish the
+TUI's own toast event, so it publishes its notices over its own RPC instead: the TUI calls `pending` once at startup and
+subscribes to `rpc.opencode-vibe-agent.notice`, shows one `error` or `warning` toast per notice, and drops a problem the
+server already reported rather than wording it a second time. The desktop app does the same through
+`exports["./gui-experimental"]` (`src/gui-experimental.cjs`): a focused window gets a toast, an unfocused one a system
+notification, once per notice across every window. The GUI entry is the reason the plugin declares the id
+`opencode-vibe-agent`: the app refuses a plugin id that is `opencode` or nests under it, and the plugin used to declare
+`opencode.vibe-agent`.
+
+Both surfaces also word the one notice they can raise themselves — a runtime that is missing or too old — with the same
+sentence the server uses, so one problem is one toast. What the id change costs is stated in the
+[CHANGELOG](CHANGELOG.md#unreleased): the id names the plugin's storage, so a catalogue cache and a session mapping
+written by 0.3.x are not read.
 
 ### From source
 
@@ -781,8 +790,8 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
 - Host tool calls that legitimately run longer than Vibe's fixed 60 s MCP cap.
 - Per-session tool toggles, if Vibe adds a switch for them.
 - An OpenCode-native mode in which Vibe's own built-in tools are off.
-- A toast for a server-raised warning, and any toast at all in the desktop GUI. Both need a surface OpenCode does not
-  offer a server plugin today ([The startup notice](#the-startup-notice)).
+- Notifications in the desktop app for a notice raised before the app window exists. The window replays the server's log
+  when it starts, so nothing is lost; what is missing is a toast for a window that has not opened yet.
 
 ### Diagnostics
 
@@ -792,10 +801,12 @@ is `[vibe-agent] <message>`, written to stderr, which OpenCode records in its ow
 repeat of the same line at the same level is dropped, so a discovery that fails on every refresh leaves one line per
 reason rather than one per attempt. `info` notices (`runtime.resolved`, `skill.registered`) are log lines only.
 
-A toast is shown by the TUI entrypoint ([The startup notice](#the-startup-notice)) for what it can know at startup: the
-settings file's ignored entries, an option it cannot honour, and a runtime that is missing or too old. An `error` stays up
-20 s and a `warning` 8 s. A server-side warning is a log line: OpenCode 2.4.x offers a server plugin no UI surface, so the
-placeholder model's reply remains the notice that reaches both the TUI and the GUI.
+Every one of those lines is also a toast on the surface that is running ([The startup notice](#the-startup-notice)): the
+TUI shows what the server replayed or published — the settings file's ignored entries, an option it cannot honour, a
+runtime that is missing or too old, a discovery or catalogue failure, the containment opt-in, a bridge or skill that
+could not be registered, a credential refusal — plus what it reads itself at startup. An `error` stays up 20 s and a
+`warning` 8 s. In the desktop app a focused window shows a toast and an unfocused one a system notification. An `info`
+notice is never a toast.
 
 One line is printed at every activation whatever `VIBE_AGENT_DEBUG` says: `runtime.resolved <binary> v<version>`, or
 `runtime.placeholder` with the failure. The catalogue reports itself as well, because an activation that offers no model

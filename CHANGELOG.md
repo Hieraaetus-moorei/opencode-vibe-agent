@@ -8,6 +8,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- A desktop-app entrypoint, `exports["./gui-experimental"]` (`src/gui-experimental.cjs`): a prebuilt CommonJS bundle the
+  app evaluates in every window. A focused window shows a toast and an unfocused one sends a system notification, once per
+  notice across the app's windows. Hand-written because the app takes no build output, and it inlines the contract rather
+  than importing it.
+- The plugin's own RPC, which is how the server part tells a surface anything: `rpc.opencode-vibe-agent.notice` carries
+  one notice per warning and error as it is accepted, and `pending` answers the bounded log of what was raised before a
+  surface started. A host whose rpc domain refuses the registration costs the toasts, not the activation.
 - The plugin's own configuration file, `vibe-agent.json`, in OpenCode's global config directory (`$OPENCODE_CONFIG_DIR`
   when set, else `<XDG_CONFIG_HOME|~/.config>/opencode`). It is strictly validated: a key this build does not know, or a
   value that does not fit its key, is ignored with one warning that names the file and lists every entry left out, and
@@ -37,7 +44,10 @@ All notable changes to this project are documented here. The format follows
   history (ARCHITECTURE §3.4), which is the same path a missing mapping has always taken.
 - The TUI entrypoint reads `vibe-agent.json` instead of the plugin options, so it judges the runtime the server judged.
   The warnings it can raise at startup — a settings file it had to ignore, an option it cannot honour, a runtime that is
-  missing or too old — are notices, so each one is a log line whether or not a toast is shown.
+  missing or too old — are notices, so each one is a log line whether or not a toast is shown. It also shows what the
+  server raised, replayed from `pending` and then as it happens, so a discovery or catalogue failure, a bridge or skill
+  that could not be registered, the containment opt-in and a credential refusal reach a session instead of only the log.
+  The two readings share one dedupe, so a problem the server already reported is not toasted again in the TUI's words.
 - A catalogue refresh that found nothing new still renews the cache row, so an activation past the six-hour mark no
   longer runs full discovery — and the runtime cold start in front of it — when nothing changed.
 - A cached catalogue is tied to the runtime that discovered it: repointing `binary`, or upgrading the runtime behind the
