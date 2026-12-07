@@ -43,6 +43,13 @@ All notable changes to this project are documented here. The format follows
   own exit was observed. The choice reaches every session and discovery child, so a host without `bun:ffi` gets a
   model catalogue as well as sessions. The opt-in gives up kill-on-close, so a host crash can leave the child and its
   descendants running, and a Windows host logs one `containment.taskkill` line at activation saying so. POSIX is
+  unchanged, and any value other than `"job"` or `"taskkill"` fails activation.
+- `allowPayg` in `vibe-agent.json`, now with a meaning: `false` refuses a turn before it is sent while the account's Vibe
+  allowance is at or past 100%, naming the setting and the reset day the account reports; absent follows the account.
+  Read from the file alone, so a cloned repository cannot set it. At most one turn per allowance period can still cross
+  100%, because the reading that shows it arrives after the turn that spent it — the setting is an early refusal, not a
+  guarantee. A reading whose reset day has already passed is read again before the refusal, so a period that rolled over
+  is judged on its fresh figure.
 - Native session branching: an OpenCode fork or revert at a Vibe prompt edge now uses `session/fork` or Vibe's
   `rewind/to` extension instead of re-seeding a fresh session as text. OpenCode message ids come from the `context`
   hook, Vibe journal ids from a `session/load` replay, and the boundary is matched by position — the `k`-th OpenCode
@@ -60,19 +67,31 @@ All notable changes to this project are documented here. The format follows
   appends to `opencode-vibe-agent.log` in OpenCode's log directory — `<XDG_DATA_HOME|~/.local/share>/opencode/log`, the
   same XDG rule on every platform, so `%USERPROFILE%\.local\share\opencode\log` on Windows — with the instant and the
   process id, which is what tells two OpenCode processes' lines apart in one file. Past 1 MiB the file is renamed to
-  `opencode-vibe-agent.log.1` and a fresh one is started, so neither file holds more than 1 MiB plus the line that made
-  it exceed, and the backup a rotation replaces is the only copy that goes. Rotation tolerates the two races concurrent
-  appends produce (a peer that rotated first, a peer holding the file open on Windows); while a rotation is refused the
-  live file keeps growing, because a plugin that threw over a log would cost the turn. An append that cannot be made
-  disables the file for that process after one `log.disabled` line on stderr rather than throwing into a turn. A debug
-  note's payload is `sanitize(JSON.stringify(data), 400)` and one activation writes at most 200 of them, then one
-  `debug.suppressed <n>` line at dispose. Both entrypoints write the file, so a line only the TUI could raise — a runtime
-  it could not resolve while no server answered — is in it too, and a notice carrying a child's multi-line stderr tail is
-  one line there. `README` has the paths under "Troubleshooting: where the logs are" and `ARCHITECTURE` §3.11 the
-  contract.
+  `opencode-vibe-agent.log.1` and a fresh one is started, so a rotation that works leaves neither file holding more than
+  1 MiB plus the line that made it exceed, and the backup a rotation replaces is the only copy that goes. Rotation
+  tolerates the two races concurrent appends produce (a peer that rotated first, a peer holding the file open on
+  Windows), and the bound survives them: a live file at 2 MiB whose rotation is refused takes no more lines, and one
+  `log.rotation_blocked` line on stderr says so once per process, so the file stops at 2 MiB plus the one line that
+  carried it over. The appends return by themselves when a rotation works again or another process has rotated the
+  oversized file away. An append that cannot be made disables the file for that process after one `log.disabled` line on
+  stderr rather than throwing into a turn; the log directory is made once per process, and a line that finds it gone
+  makes it again and retries. A debug note's payload is `sanitize(JSON.stringify(data), 400)` and one activation writes
+  at most 200 of them, then one `debug.suppressed <n>` line at dispose. Both entrypoints write the file, so a line only
+  the TUI could raise — a runtime it could not resolve while no server answered — is in it too, and a notice carrying a
+  child's multi-line stderr tail is one line there. `README` has the paths under "Troubleshooting: where the logs are"
+  and `ARCHITECTURE` §3.11 the contract.
 
 ### Changed
 
+- The credential gate follows the account's pay-as-you-go setting instead of refusing an enabled top-up. Status `ready`,
+  plan kind `chat`, the Vibe-scoped or absent key and the Team-plan refusal are unchanged; an account whose budget view
+  is absent, or whose `budget.paygEnabled` is not a literal boolean, is still refused with the value named, because the
+  plugin follows the account it must be able to read.
+- The account is read again after every turn the plugin completes. The first reading at or past 100% with the top-up
+  on raises one notice per allowance period — a log line and a toast — that turns are now paid from the top-up credit,
+  rather than one per turn.
+- A turn Mistral refuses because the allowance is spent now fails with the dashboard switch and the day the allowance
+  resets, instead of Vibe's own `You're out of Vibe allowance.` sentence, and the same sentence reaches a toast.
 - The plugin declares the id `opencode-vibe-agent` instead of `opencode.vibe-agent`. `opencode` is the host's own id
   namespace: the desktop app refuses an id equal to it, or one that nests under it, and a refused id means the GUI
   entrypoint never runs — with no message, because a server-reported plugin is optional. The provider id `vibe-agent`

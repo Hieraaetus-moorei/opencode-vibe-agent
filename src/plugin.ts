@@ -247,6 +247,9 @@ export default Plugin.define({
         notify: (level, message, options) => {
           notifier.notify(level, message, options)
         },
+        // The billing switch (§5), from the file alone: `false` refuses a turn while the
+        // account's allowance is spent, and a missing key follows the account.
+        allowPayg: merged.settings.allowPayg ?? true,
         // Opt-in diagnostics: lifecycle notes (ids, reasons, outcomes; never content) on
         // stderr and in this plugin's own log file (§3.11), each payload bounded and one
         // activation capped at 200 of them.

@@ -31,7 +31,8 @@ policy of its own.
   or older runtime does not fail activation: the provider registers one placeholder model (`vibe-not-installed` /
   `vibe-outdated`) whose reply is the command that fixes it. Keep this install your own: `uv tool install mistral-vibe`
   puts `vibe-acp` in `~/.local/bin`, and another application's managed copy is upgraded on that application's schedule.
-- **A Vibe subscription** with pay-as-you-go **disabled** — see [Sign in](#sign-in-once).
+- **A Vibe subscription** — see [Sign in](#sign-in-once). The plugin follows the account's own pay-as-you-go setting:
+  usage past the allowance is billed to the top-up when it is on, and refused by Mistral when it is off.
 - **Bun** on the host that runs OpenCode. The Windows containment path uses `bun:ffi` and fails closed when the runtime
   cannot provide it.
 
@@ -187,7 +188,7 @@ activation.
 | `bridgeBinary` | non-empty string | The JavaScript runtime for the host bridge, as the option of the same name. |
 | `hostTools` | `null`, or an array of names | As the `hostTools` option; `null` turns the bridge off. |
 | `containment` | `"job"` or `"taskkill"` | The Windows containment mode ([Options](#options)). **Read from this file only.** |
-| `allowPayg` | boolean | Reserved. It parses and is reported, and it changes no behaviour in this release: pay-as-you-go stays refused until a later release implements it. |
+| `allowPayg` | boolean | `false` refuses a turn before it is sent while the account's Vibe allowance is spent, naming this setting and the reset day; absent follows the account, which is what Mistral does anyway. At most one turn per allowance period can still cross 100%, because the reading that shows it arrives after the turn that spent it. **Read from this file only.** |
 
 Two rules decide where a setting may come from. `containment` and `allowPayg` are read from this file **only**, because a
 cloned project's `opencode.json` can carry plugin options and neither a relaxed containment nor a spending switch may be
@@ -264,9 +265,10 @@ cd opencode-vibe-agent && bun install
 
    The browser sign-in stores the Vibe key in the OS keyring (service `ai.mistral.vibe`) and deletes any plaintext copy
    from that run's home `.env`. The plugin reads nothing, stores nothing and copies nothing.
-3. **Turn off pay-as-you-go billing** for that account. The plugin refuses to send a prompt when Vibe reports
-   `budget.paygEnabled` anything other than `false`, so an enabled top-up stops the provider rather than billing you
-   past the subscription.
+3. **Decide where usage past the allowance goes.** Pay-as-you-go is the account's own setting and the plugin follows it:
+   with the top-up off, Mistral refuses a turn past 100% of the subscription allowance; with it on, Mistral bills that
+   usage to the top-up. Set [`allowPayg: false` in `vibe-agent.json`](#the-configuration-file) to have the plugin refuse
+   such a turn before it is sent instead.
 4. Add the plugin entry and restart OpenCode.
 
 The child inherits your environment with exactly one name removed: `MISTRAL_API_KEY`. Vibe then selects the credential
@@ -285,11 +287,18 @@ extensions — `_identity/read` and `_account/read` — and requires all of:
   other product lines on other allowances;
 - **the credential is Vibe's** — either an `apiKey` view whose scope is `vibe` (what the official sign-in stores) or no
   `apiKey` at all, which is Vibe's own user token;
-- **`budget.paygEnabled === false`**, literally. A budget view that is absent or malformed is not evidence that
-  pay-as-you-go is off, so the request is refused before any prompt rather than risk billing past the allowance.
+- **a budget view whose `paygEnabled` is a literal boolean.** The setting itself is followed, never overridden: it says
+  which allowance the account runs on. An answer the plugin cannot read — no budget view, or a `paygEnabled` that is
+  not a boolean — is refused before any prompt, with the value named, because following the account means being able to
+  read it.
 
-Anything missing or malformed fails closed. What the gate does **not** verify is the remaining allowance: Vibe enforces
-that itself and a quota error surfaces as Vibe reports it.
+Anything missing or malformed fails closed. Pay-as-you-go is otherwise the account's own setting, and Mistral enforces
+the allowance. The plugin reads the account again after every turn it completes, so a turn that spends the allowance
+past 100% with the top-up on is reported once per allowance period (a log line and a toast) instead of billing silently.
+With the top-up off, the same turn is refused by Mistral, and the plugin turns that refusal into the sentence that names
+the dashboard switch and the day the allowance resets. [`allowPayg: false`](#the-configuration-file) refuses the turn
+locally instead, at the cost of at most one turn per period: the reading that shows the allowance is spent arrives after
+the turn that spent it.
 
 ## Models and reasoning effort
 
@@ -874,11 +883,16 @@ Each line looks like `2026-12-07T08:24:47.123Z [4242] [vibe-agent] runtime.resol
 every OpenCode process appends to the same file.
 
 The file is bounded and nothing has to be cleaned up by hand. Past 1 MiB it is renamed to `opencode-vibe-agent.log.1`
-and a fresh file is started, so neither file holds more than 1 MiB plus the line that made it exceed, and there is only
-ever one backup: the one a rotation replaces is the only copy that goes. A rotation that another process's open handle
-refuses on Windows costs size, not lines — the live file keeps growing until a rotation succeeds. A write that fails — a
-directory with no room, a permission problem — disables the file for that process after one `log.disabled` line on
-stderr: the plugin keeps serving turns and keeps writing its stderr lines.
+and a fresh file is started, so a rotation that works leaves neither file holding more than 1 MiB plus the line that
+made it exceed, and there is only ever one backup: the one a rotation replaces is the only copy that goes. A refused
+rotation does not lift that bound either, which is what another process's open handle on Windows causes for as long as it
+holds the file: once the live file reaches 2 MiB, a line whose rotation was refused stays on stderr instead of entering
+it. The live file therefore never holds more than 2 MiB plus one line, and the backup no more than the live file a
+rotation renamed, so the pair is bounded at 4 MiB in the worst case and at 2 MiB while rotations keep up. One
+`log.rotation_blocked` line on stderr says which file stopped and at what size, and the file takes lines again by itself
+once a rotation succeeds or another process has rotated the oversized file away. A write that fails — a directory with no
+room, a permission problem — disables the file for that process after one `log.disabled` line on stderr: the plugin keeps
+serving turns and keeps writing its stderr lines.
 
 ## What is written where, and rollback
 
@@ -887,7 +901,7 @@ stderr: the plugin keeps serving turns and keeps writing its stderr lines.
 | `vibe-agent.json` in OpenCode's global config directory | Your own settings for this plugin ([The configuration file](#the-configuration-file)). Read at activation and by the TUI entrypoint; never written. | you |
 | OpenCode plugin storage | `opencodeSessionId → {vibeSessionId, seen, messages, foreign, journal, inflight}`, where `seen` is a count and a hash over the delivered messages' lineage keys — their rendered text plus a fingerprint per attached image, never the text or the payload itself, `foreign` is the ids of the assistant messages another provider produced that this Vibe session already received, `journal` is one `{ id, covers }` per Vibe journal entry — the id a `session/load` replay named it by and how many OpenCode user messages it carries, ids and counts only — and `inflight` marks a request that was admitted but whose outcome was never recorded. No message text. | this plugin |
 | The OS temp directory, `opencode-vibe-agent/` | one `discovery-*` directory per catalogue refresh, removed when that refresh ends; `discovery-*` entries older than 30 minutes are swept at the next activation, and so are 0.1.1's own `vibe-agent-discovery-*` directories beside it, within one budget of 200 removals per activation. A parent that is a link, a file or another user's directory is neither entered nor swept, and discovery falls back to `vibe-agent-discovery-*` beside it. On Linux and macOS, a bridge socket a crashed host left in the temp directory is swept at the next activation once nothing answers on it, and is never removed while it does. | this plugin |
-| OpenCode's log directory, `log/` | `opencode-vibe-agent.log`, one line per warning, error and debug note, each stamped with the instant and the process id; past 1 MiB it becomes `opencode-vibe-agent.log.1` and a fresh file starts, so each file stays under 1 MiB plus the line that made it exceed ([Troubleshooting](#troubleshooting-where-the-logs-are)). | this plugin |
+| OpenCode's log directory, `log/` | `opencode-vibe-agent.log`, one line per warning, error and debug note, each stamped with the instant and the process id; past 1 MiB it becomes `opencode-vibe-agent.log.1` and a fresh file starts, so a rotation that works leaves each file under 1 MiB plus the line that made it exceed, and a rotation that is refused stops the live file at 2 MiB plus one line instead of letting it grow ([Troubleshooting](#troubleshooting-where-the-logs-are)). | this plugin |
 | Your Vibe home (`~/.vibe`, or your `VIBE_HOME`) | Vibe's own `config.toml` defaults (model and thinking, when a session selects them), migration notes, session logs, caches | Vibe |
 | OS keyring | the Vibe credential | Vibe's setup flow |
 
