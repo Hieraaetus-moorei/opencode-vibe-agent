@@ -96,14 +96,11 @@ const CATALOG_TTL_MS = 6 * 60 * 60 * 1000
  *
  * 5: the row names the runtime that discovered it, so another install's catalogue is
  * never served for this one.
- *
- * 6: the row carried the model's published rates and output cap.
- *
- * 7: the row carries an output cap and no rate, because OpenCode cannot price a Vibe turn from
- * a rate the plugin publishes (§3.6, §3.7). A 0.3.1 row (6) states rates the host would show in
- * every spend view, so it is re-discovered rather than served.
+ * 8: the cost shapes are withdrawn — 6 carried a rate, 7 an output cap — so a row written
+ * under either is refused instead of served. The tag rises rather than return to 5, so a
+ * row a withdrawn build wrote never passes for this build's row.
  */
-const CATALOG_VERSION = 7
+const CATALOG_VERSION = 8
 
 export default Plugin.define({
   id: PLUGIN_ID,
@@ -259,12 +256,6 @@ export default Plugin.define({
         // The billing switch (§5), from the file alone: `false` refuses a turn while the
         // account's allowance is spent, and a missing key follows the account.
         allowPayg: merged.settings.allowPayg ?? true,
-        // What a turn was charged, from Vibe's own meter (§3.6): one line per turn in this
-        // plugin's log, and the step a surface is told about. The line is a record rather than a
-        // notice, so it is written through the same sender without the dedupe a repeated sentence
-        // earns — every turn's figure is news.
-        record: (line) => notifier.line(line),
-        ...(merged.settings.costNoticeStep === undefined ? undefined : { costNoticeStep: merged.settings.costNoticeStep }),
         // How long a session may have nothing to do before its child is retired (§3.1),
         // read in milliseconds so the registry decides nothing about the setting's unit.
         idleTimeoutMs: idleMs,
@@ -1050,20 +1041,12 @@ export function modelInfo(model: CatalogModel, image = false): Model.Info {
       input: image && model.vision !== false ? ["text", "image"] : ["text"],
       output: ["text"],
     },
-    // What the host prices each turn with is nothing: OpenCode prices a turn from a model's
-    // `cost` entries, and the one input a plugin provider can price there is the final internal
-    // call's prompt while a Vibe turn makes many calls, so a rate published here would state a
-    // number several times too low on every tool-loop turn. The host's empty list is therefore
-    // published, and what a session actually spent comes from Vibe's own meter instead — a line
-    // per turn and the step a surface may announce (§3.6, §3.7). Faking the tokens to make a
-    // published rate add up is not an option either: the same tokens are what the context bar
-    // and compaction read.
     // ACP publishes no window, so this is either the catalogue's
     // `max_context_length` or OpenCode's own default when it establishes none.
     // `usage_update.size` is Vibe's compaction budget, never used here (§3.6).
-    // The output cap is the one a published entry states, absent where none does: Vibe
-    // imposes no cap of its own, and a zero would read as "no output at all".
-    limit: { context: model.context ?? defaults.limit.context, output: model.output ?? defaults.limit.output },
+    // Vibe publishes no output cap either: generation is its own, and the default
+    // stands rather than a zero that would read as "no output at all".
+    limit: { context: model.context ?? defaults.limit.context, output: defaults.limit.output },
     variants: model.thinking.map((level) => ({
       id: Model.VariantID.make(level),
       settings: { thinking: level },

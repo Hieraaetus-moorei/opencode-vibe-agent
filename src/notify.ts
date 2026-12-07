@@ -49,12 +49,6 @@ export interface NoticeOptions {
    * report is grepped by, in front of the message a user reads. Absent is the message itself.
    */
   readonly line?: string
-  /**
-   * This notice is about a moment, so a surface shows it although `info` is otherwise a log line
-   * alone (§3.11): the step a session's spend has just crossed, which nothing is wrong with and
-   * which the operator asked to be told (§3.6). It is published and not kept for a replay.
-   */
-  readonly moment?: true
 }
 
 export interface NotifierOptions {
@@ -89,18 +83,9 @@ export class Notifier {
   notify(level: NoticeLevel, message: string, options: NoticeOptions = {}): boolean {
     if (!this.#accept(level, message)) return false
     this.#write(`[vibe-agent] ${options.line ?? message}`)
-    this.#emit(notice(level, message, Date.now(), options.moment === true))
-    this.#toast(NOTICE_TITLE, level, message, options.moment === true)
+    this.#emit(notice(level, message))
+    this.#toast(NOTICE_TITLE, level, message)
     return true
-  }
-
-  /**
-   * One line and nothing else: no dedupe, no event, no toast. This is a record a turn leaves —
-   * what it cost, which differs every turn and is news even when it reads the same — so it is not
-   * a notice and must not be dropped as a repeat (§3.6, §3.11). Never throws.
-   */
-  line(message: string): void {
-    this.#write(`[vibe-agent] ${message}`)
   }
 
   /**
@@ -111,7 +96,7 @@ export class Notifier {
    */
   show(entry: Notice): boolean {
     if (!this.#accept(entry.level, entry.message)) return false
-    this.#toast(entry.title, entry.level, entry.message, entry.moment === true)
+    this.#toast(entry.title, entry.level, entry.message)
     return true
   }
 
@@ -130,12 +115,9 @@ export class Notifier {
     }
   }
 
-  /**
-   * A toast, for the levels worth interrupting a session for and for a notice that says it is
-   * about a moment; a no-op without a surface.
-   */
-  #toast(title: string, level: NoticeLevel, message: string, moment = false): void {
-    if (!SURFACED.has(level) && !moment) return
+  /** A toast, for the levels worth interrupting a session for; a no-op without a surface. */
+  #toast(title: string, level: NoticeLevel, message: string): void {
+    if (!SURFACED.has(level)) return
     const surface = this.#surface
     if (surface === undefined) return
     try {

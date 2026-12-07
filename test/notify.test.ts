@@ -80,31 +80,6 @@ describe("one notice", () => {
     expect(shown[0]?.message).toBe("vibe-agent: no runtime was found")
     expect(sunk[0]?.message).toBe("vibe-agent: no runtime was found")
   })
-
-  test("a notice about a moment is the one info notice a surface shows", () => {
-    // The step a session's spend crosses (§3.6) is nothing to act on, and the operator asked to
-    // be told: it is surfaced although its level is the one that is otherwise a log line only,
-    // and it travels marked, so a surface can tell it from the record around it.
-    const { lines, shown, sunk, notifier } = rig()
-    const message = "This session has used $1.50 of Vibe credit (Vibe's own count)."
-    notifier.notify("info", message, { moment: true, line: "cost.step session=session-1 total=$1.5000 step=1" })
-    expect(lines).toEqual(["[vibe-agent] cost.step session=session-1 total=$1.5000 step=1"])
-    expect(shown).toEqual([{ title: NOTICE_TITLE, message, variant: "info", duration: 5_000 }])
-    expect(sunk[0]).toMatchObject({ level: "info", message, moment: true })
-  })
-
-  test("a record is a line every time, with no dedupe and no toast", () => {
-    // A turn's own cost differs every turn and is news even when it reads the same, so it is a
-    // record rather than a notice: two identical lines are both written, nothing is surfaced, and
-    // the sink — which is what a surface replays — is not told (§3.6, §3.11).
-    const { lines, shown, sunk, notifier } = rig()
-    const line = "cost.turn session=session-1 turn=$0.0000 total=$1.5000 model=test-model"
-    notifier.line(line)
-    notifier.line(line)
-    expect(lines).toEqual([`[vibe-agent] ${line}`, `[vibe-agent] ${line}`])
-    expect(shown).toEqual([])
-    expect(sunk).toEqual([])
-  })
 })
 
 describe("the sink", () => {
@@ -234,20 +209,5 @@ describe("a notice another process already wrote", () => {
     const { shown, notifier } = rig()
     notifier.show(notice("info", "runtime.resolved /usr/local/bin/vibe-acp v3.2.0", 1))
     expect(shown).toEqual([])
-  })
-
-  test("an info notice about a moment is shown, with the level it carries", () => {
-    // A surface that receives one live reads the flag, not the level: the same notice would be
-    // silence without it.
-    const { shown, notifier } = rig()
-    notifier.show(notice("info", "This session has used $2.40 of Vibe credit (Vibe's own count).", 1, true))
-    expect(shown).toEqual([
-      {
-        title: NOTICE_TITLE,
-        message: "This session has used $2.40 of Vibe credit (Vibe's own count).",
-        variant: "info",
-        duration: 5_000,
-      },
-    ])
   })
 })

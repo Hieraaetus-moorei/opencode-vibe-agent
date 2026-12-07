@@ -93,20 +93,6 @@ All notable changes to this project are documented here. The format follows
   the TUI could raise — a runtime it could not resolve while no server answered — is in it too, and a notice carrying a
   child's multi-line stderr tail is one line there. `README` has the paths under "Troubleshooting: where the logs are"
   and `ARCHITECTURE` §3.11 the contract.
-- Every discovered model now publishes its `limit.output`, from its own entry in models.dev's `mistral` provider,
-  because neither Mistral's model pages, Vibe's model settings nor ACP state an output limit. It is metadata for the
-  host: no request is sized to it, and a model no published entry names keeps OpenCode's default. The cached
-  catalogue's shape changes, so `CATALOG_VERSION` goes to 7 and a row written by 0.3.1 — which also carried rates — is
-  re-discovered instead of served.
-- Vibe's own cost of a session, reported as the runtime does rather than as an estimate. The plugin reads
-  `usage_update.cost` (a cumulative amount in USD, priced by Vibe at the active model's rates) and writes one line per
-  turn to its own log — `cost.turn session=<id> turn=<USD> total=<USD> model=<id>` — where `turn` is the rise in the
-  meter since the turn's prompt left and `total` the running sum for that OpenCode session. A meter that restarts under
-  a turn (a session reopened or replaced) is read as the new session's spend, never as a negative charge, and a turn that
-  reported no reading writes no line. `costNoticeStep` in `vibe-agent.json` (or the plugin options, the file winning)
-  sets the USD step at which a toast says how much the session has used; `1` is the default and `0` keeps the line and
-  drops the toast. OpenCode's own spend views stay empty for a Vibe model on purpose: an estimate there would price one
-  internal call's prompt, which reads several times too low on a turn that runs tools.
 
 ### Changed
 

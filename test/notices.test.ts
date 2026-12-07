@@ -193,19 +193,6 @@ describe("the channel the server part keeps", () => {
     expect(published).toEqual([])
     expect(channel.pending().notices).toHaveLength(1)
   })
-
-  test("a notice about a moment is published and not replayed", () => {
-    // The step a session's spend crossed (§3.6) is true of the moment it happened in: a surface
-    // that starts afterwards has nothing to do with it, while one that is listening is told at
-    // once. Every other notice keeps both readings.
-    const channel = new NoticeChannel()
-    const published: Notice[] = []
-    channel.accept(notice("warning", "vibe-agent: no runtime was found", 1))
-    channel.attach((entry) => published.push(entry))
-    channel.accept(notice("info", "This session has used $1.50 of Vibe credit (Vibe's own count).", 2, true))
-    expect(published.map((entry) => [entry.level, entry.moment])).toEqual([["info", true]])
-    expect(channel.pending().notices.map((entry) => entry.message)).toEqual(["vibe-agent: no runtime was found"])
-  })
 })
 
 describe("the shape guard a surface reads an event with", () => {
@@ -219,17 +206,5 @@ describe("the shape guard a surface reads an event with", () => {
     expect(isNotice({ level: "warning", message: "one" })).toBe(false)
     expect(isNotice({ ...at("warning", "one"), at: "now" })).toBe(false)
     expect(isNotice({ ...at("warning", "one"), title: 1 })).toBe(false)
-  })
-
-  test("a notice about a moment travels marked, and only as marked", () => {
-    // The flag is what tells a surface to show an `info` notice (§3.6). It is `true` rather than a
-    // boolean so a payload that says `false` is a payload nobody wrote: the default is the absent
-    // field, and the guard refuses what the schema does.
-    const moment = notice("info", "This session has used $1.50 of Vibe credit (Vibe's own count).", 1, true)
-    expect(isNotice(moment)).toBe(true)
-    expect(moment.moment).toBe(true)
-    expect(isNotice({ ...at("info", "runtime.resolved"), moment: true })).toBe(true)
-    expect(isNotice({ ...at("info", "runtime.resolved"), moment: false })).toBe(false)
-    expect(isNotice({ ...at("info", "runtime.resolved"), moment: "yes" })).toBe(false)
   })
 })
