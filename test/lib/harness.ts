@@ -22,6 +22,7 @@ import {
   type SessionStore,
 } from "../../src/acp/sessions.ts"
 import type { Assert, AssertRequest } from "../../src/acp/permission.ts"
+import type { FormBridge, FormSource } from "../../src/acp/forms.ts"
 import { toolSpecs } from "../../src/model/language-model.ts"
 import { make as converter, type TurnEvent } from "../../src/model/convert.ts"
 import type { SessionKind } from "../../src/config.ts"
@@ -190,6 +191,14 @@ export interface HarnessOptions {
   readonly bridgeName?: string
   /** The host's pending-permission surface, for the unattended-ask path. */
   readonly permissionWatch?: PermissionWatch
+  /**
+   * OpenCode's form surface; absent leaves elicitation off and `question` bridged. A
+   * bridge is wrapped into a source that answers with it; a source is used as given,
+   * for the tests that care when it is asked.
+   */
+  readonly forms?: FormBridge | FormSource
+  /** How long a question waits; tests set a short bound where they need one. */
+  readonly elicitationTimeoutMs?: number
 }
 
 export interface Harness {
@@ -244,7 +253,7 @@ export interface LiveTurn {
 export class MemoryPermissionWatch implements PermissionWatch {
   readonly replies: Array<{ sessionID: string; requestID: string; decision: string; message?: string }> = []
   async reply(sessionID: string, requestID: string, decision: "reject", message?: string): Promise<void> {
-    this.replies.push({ sessionID, requestID, decision, ...(message === undefined ? {} : { message }) })
+    this.replies.push({ sessionID, requestID, decision, ...(message === undefined ? undefined : { message }) })
   }
 }
 
@@ -276,18 +285,20 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
     store: storage,
     assert: options.assert ?? allowing(assertions),
     directory: options.directory ?? (async () => cwd),
-    ...(options.cancelSettleMs === undefined ? {} : { cancelSettleMs: options.cancelSettleMs }),
-    ...(hostTools === undefined ? {} : { hostTools }),
+    ...(options.cancelSettleMs === undefined ? undefined : { cancelSettleMs: options.cancelSettleMs }),
+    ...(hostTools === undefined ? undefined : { hostTools }),
     ...(hostTools === undefined
       ? {}
       : {
           bridge: {
             binary: options.bridgeBinary ?? process.execPath,
             script: BRIDGE_SCRIPT,
-            ...(options.bridgeName === undefined ? {} : { name: options.bridgeName }),
+            ...(options.bridgeName === undefined ? undefined : { name: options.bridgeName }),
           },
         }),
-    ...(options.permissionWatch === undefined ? {} : { permissionWatch: options.permissionWatch }),
+    ...(options.permissionWatch === undefined ? undefined : { permissionWatch: options.permissionWatch }),
+    ...(options.forms === undefined ? undefined : { forms: formSourceOf(options.forms) }),
+    ...(options.elicitationTimeoutMs === undefined ? undefined : { elicitationTimeoutMs: options.elicitationTimeoutMs }),
     note: (event, data) => events.push(data === undefined ? { event } : { event, data }),
   })
 
@@ -369,12 +380,12 @@ export async function settleTurn(
     kind: options.kind ?? "primary",
     agent: options.agent ?? "build",
     model: options.model ?? "test-model",
-    ...(options.thinking === undefined ? {} : { thinking: options.thinking }),
-    ...(options.mode === undefined ? {} : { mode: options.mode }),
+    ...(options.thinking === undefined ? undefined : { thinking: options.thinking }),
+    ...(options.mode === undefined ? undefined : { mode: options.mode }),
     prompt: options.prompt,
     tools: toolSpecs(options.tools ?? [...PASSED_TOOLS]),
     signal: options.signal ?? new AbortController().signal,
-    ...(options.wakes === undefined ? {} : { wakes: options.wakes }),
+    ...(options.wakes === undefined ? undefined : { wakes: options.wakes }),
     emit: (event: TurnEvent) => {
       for (const part of convert(event)) parts.push(part)
     },
@@ -444,4 +455,13 @@ export async function waitFor<T>(probe: () => T | undefined, timeoutMs = 10_000)
     if (Date.now() - start > timeoutMs) throw new Error("waitFor timed out")
     await new Promise((resolve) => setTimeout(resolve, 20))
   }
+}
+
+/** The source a test's form surface is handed to the sessions through. */
+function formSourceOf(forms: FormBridge | FormSource): FormSource {
+  // A single bridge answers like `formSource` does: a surface that stopped working is
+  // not handed out again, so the session that spawns after it keeps `question` bridged.
+  // `usable` is what a bridge has and a source function does not.
+  if ("usable" in forms) return async () => (forms.usable() ? { forms } : { disabled: "the form service is gone" })
+  return forms
 }

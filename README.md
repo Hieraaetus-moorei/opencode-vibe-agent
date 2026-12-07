@@ -129,9 +129,15 @@ plugin reload, or a new OpenCode session. An explicit array narrows the list to 
 Vibe's own fails activation. A name the host does not pass is inert: the advertised set is whatever the host sends, so
 it cannot be enumerated at activation, and a typo narrows instead of failing. Two descriptors are skipped rather than
 costing the session: a name outside MCP's `^[A-Za-z0-9_-]{1,64}$`, and an `inputSchema` that is not an object schema,
-each logged once per session as `tools.skipped` with the reason. `todowrite`, `question` and `skill` are advertised with
-one leading sentence that points the model at the host's version, because those render in OpenCode's interface and read
-OpenCode's skill folders. `subagent` is advertised with one saying its child runs in the background and its result
+each logged once per session as `tools.skipped` with the reason. `todowrite` and `skill` are advertised with one
+leading sentence that points the model at the host's version, because those render in OpenCode's interface and read
+OpenCode's skill folders. `question` is bridged like them, except on a session whose Vibe child was told it can ask
+natively: there the plugin is talking to its own OpenCode service, so Vibe's `ask_user_question` is enabled and
+OpenCode's question dock renders it, with no 60 s MCP bound (§4.7). `question` is then dropped from the automatic
+`hostTools` set, because a second 60 s-bound copy of the same answer would only make the model choose; an explicit
+`hostTools` list that names `question` keeps it. If that surface is missing — no service, another process's service, or
+a runtime that refuses the capability — the bridge keeps `question` exactly as before, and the next session asks again.
+`subagent` is advertised with one saying its child runs in the background and its result
 arrives as a new message only after the turn ends, so the model must not wait or poll for it, including with its own
 wait tool, but finish its remaining steps and end the turn. The same steer says what the call takes: `model` is
 `provider/model` or `provider/model#variant`, written exactly as the user gave it and called at once, or left out so the
@@ -682,7 +688,10 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
 - **Host MCP tools are capped at 60 s.** Vibe caps every tool call provided by an ACP *client* at 60 s, and this
   plugin declares its bridged tools that way, so with `hostTools` at its default every bridged call is under that cap.
   A call that is not fails closed with an `isError` result and the step aborts, rather than hanging.
-  Servers you configure in Vibe's own `config.toml` run natively inside Vibe and are not affected. Upstream:
+  Servers you configure in Vibe's own `config.toml` run natively inside Vibe and are not affected. The native question
+  path is not an MCP call: when the form surface is available it uses ACP elicitation, and its wait is bounded at thirty
+  minutes instead — long enough for a person to read and answer, since a question is not a tool call. When it is not,
+  `question` is bridged and capped like every other bridged tool. Upstream:
   [mistral-vibe#1692](https://github.com/mistralai/mistral-vibe/issues/1692).
 - **The tools offered to a Vibe session are fixed for that session.** Vibe has no per-tool switch over ACP and asks
   a server for its tools once, so a tool that appears later arrives with the next session
