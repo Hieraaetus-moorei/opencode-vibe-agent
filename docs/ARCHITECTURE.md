@@ -254,7 +254,11 @@ stores in front of a user message — cuts at that entry's own edge, and the mes
 are delivered again by the next request rather than dropped. A boundary no entry reaches (a fork before the first
 prompt), a runtime without the methods, or a failed request falls through to the fallback below. The anchor is
 positional: the `k`-th OpenCode user message is placed in the journal entry the stored `covers` counts put it in, so
-repeated text ("go", "continue") names the right entry.
+repeated text ("go", "continue") names the right entry. A boundary may name a message that is not a user message — the
+id OpenCode 2.4.x hands a fork is the answer that ends the last turn — and it is placed by the user messages the host
+showed before it: `through` keeps the turn that answer ended, and `before` and `rewind` keep everything the host showed
+before it — the same prompt edge, because a cut cannot fall inside a turn. A trailing answer leaves `rewind` no entry to
+remove and the seed below runs; an id the hook never showed names nothing at all.
 
 Per Vibe entry the row keeps `{ id, covers }`: the id a `session/load` replay named that entry by, and how many
 OpenCode user messages it carries. The count is the part a replay cannot tell back — a seed or a catch-up packs
