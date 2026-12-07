@@ -185,13 +185,13 @@ export async function settles(value: Promise<unknown>, ms: number): Promise<bool
 }
 
 /**
- * The window the job-less teardown waits for an exit it has already requested: the
- * remaining budget, floored at `EXIT_OBSERVATION_MS` so a remainder too small to carry one
- * event delivery cannot turn a delivered exit into a false negative (`teardownRemainder`
- * in `catalog.ts` describes what an unproven teardown leaves behind). `observeTaskkillExit`
- * is the seam the wiring test drives, with a child-shaped object and a value that resolves
- * after a known delay, so the floor is proven without a child process or the scheduler
- * that ends one.
+ * The window every teardown in this file waits for an exit it has already requested: the remaining
+ * budget, floored at `EXIT_OBSERVATION_MS` so a remainder too small to carry one event delivery
+ * cannot turn a delivered exit into a false negative (`teardownRemainder` in `catalog.ts` describes
+ * what an unproven teardown leaves behind). Both `observeTaskkillExit` and `observeGroupExit` apply
+ * it themselves and are the seams the wiring tests drive, with a child-shaped object and a value
+ * that resolves after a known delay, so the floor is proven without a child process or the
+ * scheduler that ends one.
  */
 function exitObservationMs(remaining: number): number {
   return Math.max(remaining, EXIT_OBSERVATION_MS)
@@ -341,19 +341,41 @@ class Budget {
 }
 
 async function posix(child: ChildProcess, pid: number, budget: Budget): Promise<Teardown> {
+  // The child was spawned detached, so its pid is its process group id; the group is signalled
+  // even when the root itself already exited.
+  const result = await observeGroupExit(child, budget, pid, () => process.kill(-pid, "SIGKILL"))
+  if (result !== undefined) return result
+  killRoot(child)
+  return { confirmed: true, note: "the process group was already empty" }
+}
+
+/**
+ * The POSIX group teardown body.
+ *
+ * It takes the remaining budget as its one input and applies `exitObservationMs` to the wait it
+ * does, exactly as `observeTaskkillExit` does for a job-less Windows child: the group was
+ * signalled, so an exit already on its way must never be squeezed out of the observation window by
+ * a budget that is nearly spent. `signal` is the kill, injected so the wiring test drives this
+ * without a process group. `undefined` means the group was already empty — `process.kill` throws
+ * for a group with nothing left in it — and the caller keeps the registry, so a plain object
+ * passed here cannot disturb the real one.
+ */
+export async function observeGroupExit(
+  child: ExitingChild,
+  budget: { readonly left: number },
+  pid: number,
+  signal: () => void,
+): Promise<Teardown | undefined> {
   const exited = new Promise<void>((resolve) => {
     if (child.exitCode !== null || child.signalCode !== null) return resolve()
     child.once("exit", () => resolve())
   })
   try {
-    // The child was spawned detached, so its pid is its process group id; the
-    // group is signalled even when the root itself already exited.
-    process.kill(-pid, "SIGKILL")
+    signal()
   } catch {
-    killRoot(child)
-    return { confirmed: true, note: "the process group was already empty" }
+    return undefined
   }
-  if (!(await settles(exited, budget.left))) {
+  if (!(await settles(exited, exitObservationMs(budget.left)))) {
     return { confirmed: false, note: `the process group ${pid} did not report its exit` }
   }
   return { confirmed: true, note: "the process group was signalled" }
