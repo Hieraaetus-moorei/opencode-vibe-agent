@@ -62,6 +62,7 @@ describe("a settings file", () => {
       hostTools: ["subagent"],
       bridgeBinary: "/usr/local/bin/node",
       allowPayg: true,
+      costNoticeStep: 2.5,
     })
     const parsed = parseSettings(text)
     expect(parsed.settings.binary).toBe("/opt/vibe/bin/vibe-acp")
@@ -72,6 +73,14 @@ describe("a settings file", () => {
     expect(parsed.settings.bridgeBinary).toBe("/usr/local/bin/node")
     // The billing switch (§5) is a setting like the rest now that it has a meaning.
     expect(parsed.settings.allowPayg).toBe(true)
+    // The spend-notice step (§3.6) is read as the number of USD it is.
+    expect(parsed.settings.costNoticeStep).toBe(2.5)
+    expect(parsed.warnings).toEqual([])
+  })
+
+  test("a spend-notice step of 0 is the off switch, not a bad value", () => {
+    const parsed = parseSettings('{ "costNoticeStep": 0 }')
+    expect(parsed.settings.costNoticeStep).toBe(0)
     expect(parsed.warnings).toEqual([])
   })
 
@@ -103,6 +112,9 @@ describe("a settings file", () => {
     ['{ "bridgeBinary": false }', '"bridgeBinary" must be a non-empty string, so it is ignored'],
     ['{ "hostTools": ["bash"] }', '"hostTools" is not usable: "bash"'],
     ['{ "hostTools": "subagent" }', '"hostTools" must be null or an array of host tool names, so it is ignored'],
+    ['{ "costNoticeStep": -1 }', '"costNoticeStep" must be a number of USD, 0 or more, so it is ignored'],
+    ['{ "costNoticeStep": "2" }', '"costNoticeStep" must be a number of USD, 0 or more, so it is ignored'],
+    ['{ "costNoticeStep": null }', '"costNoticeStep" must be a number of USD, 0 or more, so it is ignored'],
   ])("%p is ignored with one warning", (text, expected) => {
     const parsed = parseSettings(text)
     expect(parsed.warnings).toHaveLength(1)
@@ -223,5 +235,27 @@ describe("what outranks what", () => {
 
   test("an absent file-only option says nothing", () => {
     expect(resolveOptions({ pluginOptions: {}, file: parseSettings("{}"), path }).warnings).toEqual([])
+  })
+
+  test("the spend-notice step works from either place, and the file wins", () => {
+    const resolved = resolveOptions({
+      pluginOptions: { costNoticeStep: 5 },
+      file: parseSettings('{ "costNoticeStep": 2.5 }'),
+      path,
+    })
+    expect(resolved.settings.costNoticeStep).toBe(2.5)
+    expect(resolved.warnings).toEqual([])
+    // The option is the fallback, the way every setting but `containment` and `allowPayg` is.
+    expect(
+      resolveOptions({ pluginOptions: { costNoticeStep: 5 }, file: parseSettings("{}"), path }).settings.costNoticeStep,
+    ).toBe(5)
+  })
+
+  test("a step the options state badly is one warning and no setting", () => {
+    const resolved = resolveOptions({ pluginOptions: { costNoticeStep: "2" }, file: parseSettings("{}"), path })
+    expect(resolved.settings.costNoticeStep).toBeUndefined()
+    expect(resolved.warnings).toEqual([
+      'vibe-agent: the plugin option "costNoticeStep" is ignored: it must be a number of USD, 0 or more',
+    ])
   })
 })

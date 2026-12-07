@@ -80,6 +80,10 @@
 //                                  // one `plan` notification: Vibe's todo list
 //   { "profile": { "model": "m2", "mode": "auto-approve" } }  // unsolicited switch
 //   { "usage": { "promptTokens": 10, "completionTokens": 2 } }
+//                                  // one `usage_update`: `used` (the measured call) and `cost`
+//                                  // (the session's cumulative charge) travel as they are sent —
+//                                  // `{ "cost": { "amount": 0.42, "currency": "USD" } }`, and
+//                                  // `null` for the field Vibe omits while nothing is spent
 //   { "retrying": { "category": "rate_limit", "detail": "slow down" } }
 //                                  // Vibe's `_session/retrying` extension notice; its
 //                                  // `sessionId` defaults to the session being prompted
@@ -706,14 +710,20 @@ function emitTeardown(sessionId: string): void {
   log({ ev: "stale-teardown", updates: teardown.length })
 }
 
-/** One `usage_update`: `used` is the measured call, the rest is the cumulative `_meta`. */
+/**
+ * One `usage_update`: `used` is the measured call, `cost` is the session's cumulative charge, and
+ * the rest is the cumulative `_meta`. The two are separated because ACP puts them beside each other
+ * rather than inside `_meta` (`usage.cost`, `usage_update.cost`), and `null` is what Vibe sends in
+ * place of a charge while the session has spent nothing (`vibe/acp/agent.py:1920-1924`).
+ */
 function emitUsage(usage: Record<string, unknown>, sessionId: string): void {
-  const { used, ...meta } = usage
+  const { used, cost, ...meta } = usage
   update(
     {
       sessionUpdate: "usage_update",
       used: typeof used === "number" ? used : 0,
       size: 200_000,
+      ...(cost === undefined ? undefined : { cost }),
       _meta: meta,
     },
     sessionId,

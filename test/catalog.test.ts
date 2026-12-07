@@ -128,6 +128,28 @@ describe("A2 discovery", () => {
     expect(catalog.find((model) => model.id === "deepseek-v4-1-flash-1017")).not.toHaveProperty("context")
   })
 
+  test("a model's published output cap travels with its catalogue row", async () => {
+    // ACP states no output limit, so the row takes the one models.dev's entry states, exactly,
+    // and no rate at all: a rate published here is what the host would price a turn with, and a
+    // turn's real charge is Vibe's own meter (§3.6, §3.7).
+    const { found } = await discovered()
+    const deepseek = found.models.find((model) => model.id === "deepseek-v4-1-flash-1017")
+    expect(deepseek?.output).toBe(128_000)
+    const flash = found.models.find((model) => model.id === "zai-glm-5-3-flash")
+    expect(flash?.output).toBe(131_072)
+    expect(found.models.every((model) => !("cost" in model))).toBe(true)
+  })
+
+  test("a model no published entry names carries no cap", async () => {
+    // The host's own default is its decision, never an invented number: a model the published
+    // entries do not establish stays unstated (§2.4, §3.7).
+    const invented = { id: "glm-5-4-preview", name: "GLM 5.4", thinking: ["high"] }
+    const f = fixture({ models: [invented], initialModels: [invented.id] })
+    const { models: catalog } = await discover({ binary: process.execPath, args: f.args, env: process.env })
+    expect(catalog[0]!.id).toBe("glm-5-4-preview")
+    expect(catalog[0]).not.toHaveProperty("output")
+  })
+
   test("it reports what the runtime accepts in a prompt", async () => {
     const plain = fixture({ models: MODELS, initialModels: [MODELS[0]!.id] })
     expect((await discover({ binary: process.execPath, args: plain.args, env: process.env })).image).toBe(false)

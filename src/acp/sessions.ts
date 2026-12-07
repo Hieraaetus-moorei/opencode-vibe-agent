@@ -32,6 +32,7 @@ import {
 } from "../config.ts"
 import { sanitize } from "../redact.ts"
 import type { NoticeOptions } from "../notify.ts"
+import type { NoticeLevel } from "../notices.ts"
 import { settles, stopAll, type SpawnSeam, type Teardown } from "../runtime/process.ts"
 import {
   AcpClient,
@@ -91,6 +92,7 @@ import {
   type Counts,
   type TurnEvent,
 } from "../model/convert.ts"
+import { costDelta, costFromUpdate, costSteps, money } from "../model/cost.ts"
 
 /** One request the plugin admits and runs. */
 export interface RunInput {
@@ -210,7 +212,19 @@ export interface SessionOptions {
    * the stream error it becomes, and that marker is `Notifier`'s to compose, not a refusal's
    * to repeat.
    */
-  readonly notify?: (level: "warning" | "error", message: string, options?: NoticeOptions) => void
+  readonly notify?: (level: NoticeLevel, message: string, options?: NoticeOptions) => void
+  /**
+   * Where a record goes: one line for the log and nothing else, no dedupe and no surface. This is
+   * the cost a turn added (§3.6), which differs every turn and is news even when it reads the same,
+   * so it is not a notice. The plugin hands it `Notifier.line`, which is the one place that
+   * composes the log marker (§3.11).
+   */
+  readonly record?: (line: string) => void
+  /**
+   * The step a session's own spend is announced at, in USD (§3.6): `costNoticeStep`, 1 by
+   * default, and 0 turns the announcement off while the per-turn line stays.
+   */
+  readonly costNoticeStep?: number
   /**
    * The `allowPayg` setting from `vibe-agent.json` (§5, §3.12). `false` refuses a turn before it
    * is sent while the last reading of the account says the allowance is spent; absent follows
@@ -419,6 +433,13 @@ interface Live {
   /** Vibe's measurement of its newest model call (`usage_update.used`), if any. */
   context?: number
   /**
+   * Vibe's meter when this turn's prompt left, and its newest reading while the turn was live, in
+   * USD (§3.6). The difference is what this turn was charged; the reading is absent until the
+   * session has spent something, because the runtime omits a zero cost.
+   */
+  costBefore?: number
+  cost?: number
+  /**
    * The baseline this turn's counters are measured from, set only when a retirement took
    * the entry's copy away with the child: the turn still reports against it, while the
    * entry starts the next turn from whatever it loads (§3.6).
@@ -481,6 +502,21 @@ interface Entry {
   foreign?: string[]
   /** Cumulative counters as of `session/new` or `session/load` (ARCHITECTURE §3.6). */
   baseline?: Counts
+  /**
+   * Vibe's own meter for this Vibe session, in USD: the newest reading any `usage_update` carried
+   * (§3.6). A fresh session has spent nothing — a known zero, like `baseline` — and a reopened one
+   * reports what it spent before it was reopened, so the first reading either way is a baseline
+   * and never a charge.
+   */
+  costSeen?: number
+  /**
+   * What this OpenCode session has spent, summed from its turns' deltas, in USD (§3.6). This
+   * activation's memory: a restarted plugin starts a session's total at zero and says so in the
+   * line it writes, while each turn's own charge is still measured from Vibe's meter.
+   */
+  costTotal?: number
+  /** How many `costNoticeStep` steps of `costTotal` were already announced (§3.6). */
+  costNotice?: number
   /** The model whose §5 gate passed on this ACP session. */
   checkedModel?: string
   /**
@@ -1116,6 +1152,15 @@ export function decideAllowance(account: Record<string, unknown>): Balance {
 
 /** The one notice a spent allowance earns with the top-up on, once per period (§5). */
 const SPENT_NOTICE = "Your Vibe allowance is used up; turns are now paid from your top-up credit."
+
+/**
+ * The one sentence a crossed step is announced with (§3.6): the session's total at two places,
+ * credited to Vibe, because this plugin's arithmetic is only the sum of what Vibe reported. An
+ * operator who wants the figure to four places reads the line this rides beside.
+ */
+function costNotice(total: number): string {
+  return `This session has used ${money(total, 2)} of Vibe credit (Vibe's own count).`
+}
 
 /**
  * What `allowPayg: false` refuses with (§5): the reading, the setting that decided it, and the
@@ -2468,6 +2513,8 @@ export class Sessions {
       // recorded before this point is not cancelled here: a cancel now would race the
       // turn's own start and be dropped, so `update` sends it when Vibe shows it is
       // running (§3.5).
+      // The meter this turn is measured from is the reading its prompt left behind (§3.6).
+      live.costBefore = entry.costSeen
       live.delivered = true
       live.pending = pending
       // A prompt the client abandons never answers, so the turn races its own
@@ -2575,6 +2622,10 @@ export class Sessions {
       // still there keeps this turn's counters: a retirement reset the baseline on
       // purpose, and writing a dead child's counters back would override that reset.
       if (child !== undefined && entry.child === child) entry.baseline = carryCounters(cumulative, advanced)
+      // What Vibe's own meter says this turn was charged, and what the session has spent now
+      // (§3.6). It is read after the same fence the counters wait out, so a snapshot that lands
+      // across it is still this turn's.
+      this.charge(entry, live, input.model)
       // The finish is emitted from the state the turn ended in: a fence that raced
       // the closing path still reports a normal stop, never `other`, which OpenCode
       // reads as an unknown finish reason and reports as a provider failure.
@@ -3062,8 +3113,11 @@ export class Sessions {
       entry.vibeSessionId = created.sessionId
       // A new session has consumed nothing and accepted nothing: those are known
       // zeros, not unknowns, so the first call still has a bracket to measure
-      // against and the first marker a count to start from.
+      // against and the first marker a count to start from. Its meter is the third
+      // (§3.6): the first charge it reports is what it spent, never a delta from a
+      // reading the session it replaced left behind.
       entry.baseline = { input: 0, cached: 0, output: 0 }
+      entry.costSeen = 0
       entry.messages = 0
       entry.options = created.configOptions ?? []
       this.note("session.created", { sessionID: entry.sessionID })
@@ -3399,6 +3453,56 @@ export class Sessions {
     return refusal
   }
 
+  // ----------------------------------------------------------------------- cost
+
+  /**
+   * What this turn was charged, from Vibe's own meter (§3.6).
+   *
+   * The runtime prices every turn at the active model's rates and reports the session's cumulative
+   * charge on each `usage_update`; it omits the field while the session has spent nothing
+   * (`vibe/acp/agent.py:1916-1924`). A turn with no newest reading therefore says nothing — a
+   * session that never reported a charge, or a runtime that sends none — and writes no line: a
+   * `$0.0000` would be a measurement nobody made. What a turn added is the rise from the reading
+   * its prompt left behind, and a meter that restarted under the turn is the new session's own
+   * spend — a turn is never a negative charge.
+   *
+   * The line is the record: `cost.turn session=<id> turn=<USD> total=<USD> model=<id>`, written
+   * without a toast. The step it may cross is the one thing a surface is told about, and only when
+   * `costNoticeStep` asks for it.
+   */
+  private charge(entry: Entry, live: Live, model: string): void {
+    const turn = costDelta(live.cost, live.costBefore)
+    if (turn === undefined) return
+    // Money is stated at four places here, so the running total is kept at that precision: a
+    // sum of decimals that never lands on a step would make a crossing a matter of float noise.
+    const total = Number(((entry.costTotal ?? 0) + turn).toFixed(4))
+    entry.costTotal = total
+    this.options.record?.(
+      `cost.turn session=${entry.sessionID} turn=${money(turn, 4)} total=${money(total, 4)} model=${model}`,
+    )
+    this.announce(entry, total)
+  }
+
+  /**
+   * The step a session's spend has just crossed, said once per step (§3.6): `costNoticeStep` USD,
+   * 1 by default, and 0 turns the announcement off and leaves the log line — which is also what a
+   * negative reads as, though the setting refuses one rather than storing it. The sentence states
+   * the total, not the step, so a turn that crosses several at once is one notice rather than
+   * three; and it is a moment, so a surface shows it although nothing is wrong, and a surface that
+   * starts later is not told it (§3.11).
+   */
+  private announce(entry: Entry, total: number): void {
+    const step = this.options.costNoticeStep ?? 1
+    if (step <= 0) return
+    const crossed = costSteps(total, step)
+    if (crossed <= (entry.costNotice ?? 0)) return
+    entry.costNotice = crossed
+    this.options.notify?.("info", costNotice(total), {
+      moment: true,
+      line: `cost.step session=${entry.sessionID} total=${money(total, 4)} step=${crossed}`,
+    })
+  }
+
   // -------------------------------------------------------------------- stream
 
   /**
@@ -3460,6 +3564,17 @@ export class Sessions {
     // cancelled in the meantime left the record, and an empty one fires nothing.
     if (live?.steer !== undefined) this.steer(live)
     if (update.sessionUpdate === "usage_update") {
+      // What Vibe says the session has spent rides this same snapshot, and it is read before the
+      // counters because it stands on its own: a session's charge moves even when the `_meta`
+      // counters say nothing about this turn, and a reading below the last one is a meter that
+      // restarted rather than a turn with no cost (§3.6).
+      const charge = costFromUpdate(update)
+      if (charge !== undefined) {
+        entry.costSeen = charge
+        // Until this turn reports it is still that turn's newest reading; afterwards only the
+        // baseline the next turn measures from can move, exactly as the counters above.
+        if (live?.delivered === true && !live.finished.value) live.cost = charge
+      }
       const counts = countsFromUpdate(update)
       if (counts === undefined) return
       // A `usage_update` carries the session's cumulative counters. Before this
