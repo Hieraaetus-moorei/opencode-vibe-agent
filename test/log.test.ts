@@ -3,8 +3,8 @@
 // OpenCode does not record a plugin's stderr, so the `[vibe-agent]` line is only readable
 // in a file this plugin writes itself: `opencode-vibe-agent.log` in the host's log
 // directory, appended by every process, rotated at 1 MiB into one backup. The bounds are
-// the contract — at most two mebibytes on disk, at most 200 debug notes per activation, 400
-// characters of any payload — and a write failure may never reach the plugin.
+// the contract — at most the cap plus one line per file, at most 200 debug notes per
+// activation, 400 characters of any payload — and a write failure may never reach the plugin.
 //
 // Every case appends in a directory of its own under this run's temp root, so no case reads
 // or writes the log directory of the machine running the suite.
@@ -93,6 +93,20 @@ describe("one line", () => {
     const { lines, log } = rig()
     log.line("[vibe-agent] catalog.empty discovery returned no model")
     expect(lines).toEqual(["[vibe-agent] catalog.empty discovery returned no model"])
+  })
+
+  test("a notice that carries a child's stderr tail is still one stamped line in the file", () => {
+    // `sanitize` strips control sequences and keeps the newlines a failing child's tail is made
+    // of, and that message is one notice. The file's unit is a line — every file line carries
+    // the instant and the pid (§3.11) — so the tail is escaped there, while stderr keeps the
+    // reading it always had.
+    const { directory, lines, log } = rig()
+    const tail = "[vibe-agent] discovery.failed [stderr: boom\n  at once\n]"
+    log.line(tail)
+    expect(linesOf(join(directory, LOG_FILE))).toEqual([
+      `${STAMP} [${PID}] [vibe-agent] discovery.failed [stderr: boom\\n  at once\\n]`,
+    ])
+    expect(lines).toEqual([tail])
   })
 
   test("the host's log directory is created when the host has written none", () => {

@@ -7,14 +7,16 @@
 // the host's log directory, beside the files it rotates.
 //
 // One file, never one per process: an activation appends to `opencode-vibe-agent.log` and
-// at 1 MiB the file is renamed over `opencode-vibe-agent.log.1` and started again, so the
-// pair is at most two mebibytes and one line. Nothing is ever deleted, because a deletion
-// can only be decided by a process that is still running.
+// at 1 MiB the file is renamed over `opencode-vibe-agent.log.1` and started again, so neither
+// file holds more than the cap and the line that made it exceed. The backup a rotation
+// replaces is the one copy that goes: nothing else is ever deleted, because a deletion can
+// only be decided by a process that is still running.
 //
 // The line is written after the stderr one and may never throw into the caller: a directory
 // that cannot be written disables the file for the rest of the process, after one stderr
 // note, and the plugin keeps serving (§2.4). Two OpenCode processes appending is the normal
-// case and needs no lock; a rotation they race on is tolerated, never repaired.
+// case and needs no lock; a rotation they race on is tolerated, never repaired, and costs
+// size rather than a line.
 
 import { appendFileSync, mkdirSync, renameSync, statSync } from "node:fs"
 import { homedir } from "node:os"
@@ -35,6 +37,9 @@ export const DEBUG_LINES = 200
 
 /** How much of one debug note's payload is kept. */
 export const DEBUG_TEXT = 400
+
+/** What separates the file's lines, and so cannot survive inside one of them. */
+const NEWLINE = /\r\n|[\r\n]/g
 
 /**
  * OpenCode's global data directory, resolved the way the host resolves it.
@@ -105,10 +110,15 @@ export class LogFile {
    * The order is the guarantee. stderr is the reading that always existed and is written
    * first, so a file that cannot be opened costs nothing that a user could have seen
    * before; the file is the reading that survives a host which recorded nothing.
+   *
+   * The file is written one line per call, because every file line carries the instant and
+   * the pid that wrote it (§3.11) and a report greps it line by line. A notice that carries a
+   * child's stderr tail has newlines in it — `sanitize` keeps those, they are what a trace is
+   * made of — so they are escaped on the way into the file and left alone on stderr.
    */
   line(text: string): void {
     this.#write(text)
-    this.#append(text)
+    this.#append(text.replaceAll(NEWLINE, "\\n"))
   }
 
   /**
