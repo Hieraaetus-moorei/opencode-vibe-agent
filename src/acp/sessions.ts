@@ -16,6 +16,7 @@ import { createHash, randomBytes } from "node:crypto"
 import { statSync } from "node:fs"
 import { isAbsolute, resolve } from "node:path"
 import type { LanguageModelV3Prompt, LanguageModelV3Usage } from "@ai-sdk/provider"
+import type { CreateElicitationRequest, CreateElicitationResponse } from "@agentclientprotocol/sdk"
 import { Effect, Fiber } from "effect"
 import {
   NATIVE_TOOL_NAMES,
@@ -52,6 +53,8 @@ import {
   type BridgeTransport,
 } from "./bridge.ts"
 import { answer, decide, map, type AnnouncedCall, type Assert, type AssertRequest } from "./permission.ts"
+import { answerOf, mapElicitation } from "./elicitation.ts"
+import type { FormBridge, FormSource, FormSurface } from "./forms.ts"
 import { instructionSources } from "../model/instructions.ts"
 import {
   MAX_IMAGES_PER_PROMPT,
@@ -168,6 +171,18 @@ export interface SessionOptions {
    * needed to answer exactly that one.
    */
   readonly permissionWatch?: PermissionWatch
+  /**
+   * Where a session asks for OpenCode's form surface (ARCHITECTURE §4.7). The
+   * source answers with a bridge when this activation proved it is the same
+   * process as the local OpenCode service, so `elicitation.form` is advertised
+   * and the native `ask_user_question` is enabled; with no bridge, `question`
+   * stays on the host-tool bridge. It is asked per session, because a host whose
+   * service went away (or came back) must not keep a dead surface for the life of
+   * the activation.
+   */
+  readonly forms?: FormSource
+  /** How long a question may wait for the user; defaults to thirty minutes. */
+  readonly elicitationTimeoutMs?: number
 }
 
 /** The forwarded slice of the host's permission domain. */
@@ -177,6 +192,9 @@ export interface PermissionWatch {
 
 /** How long `session/cancel` gets before the tree is retired. */
 const CANCEL_SETTLE_MS = 5_000
+
+/** A question is human-paced; thirty minutes is a bound, not a deadline. */
+const DEFAULT_ELICITATION_TIMEOUT_MS = 30 * 60_000
 
 /**
  * The waits before each resend of a prompt a stale turn refused (§3.1). Cancelling that
@@ -345,6 +363,13 @@ interface Entry {
    */
   trust?: WorkspaceTrust
   child?: AcpClient
+  /**
+   * The form surface this entry's child asks through (§4.7). Set once the child
+   * handshake advertised `elicitation.form` and clear when the session has none,
+   * which is what keeps `question` on the host-tool bridge for exactly that
+   * session instead of overriding the operator's `hostTools` list everywhere.
+   */
+  forms?: FormBridge
   /** The retirement of the child this entry last owned, joined before a respawn. */
   closing?: Promise<void>
   /**
@@ -430,6 +455,8 @@ interface Spare {
   /** The handshake, awaited by the adopter instead of a second process being started. */
   readonly ready: Promise<void>
   target?: Entry
+  /** The form surface its handshake advertises, handed to the entry that adopts it. */
+  forms?: FormBridge
 }
 
 /**
@@ -662,6 +689,17 @@ export class Sessions {
   private readonly parks = new Map<string, Park>()
   private parkSeq = 0
   /**
+   * Forms this activation is waiting on, keyed `sessionID|formID` (§4.7). They
+   * are cancelled when the session or the plugin goes away, so a closed turn
+   * never leaves a dead question in the OpenCode dock. Each one names the bridge
+   * it was created on, because the surface a session asks through is settled per
+   * child rather than for the whole activation.
+   */
+  private readonly elicitations = new Map<
+    string,
+    { readonly sessionID: string; readonly formID: string; readonly forms: FormBridge }
+  >()
+  /**
    * Plans published so far, so no two `todowrite` ids repeat within one plugin
    * instance (§3.6). It lives on `Sessions`, not on the turn, for the same reason
    * `parkSeq` does: the panel outlives the turn that last wrote it.
@@ -832,6 +870,7 @@ export class Sessions {
   /** `session.deleted` and every other external stop. Idempotent. */
   async stop(sessionID: string, reason: string): Promise<void> {
     this.closed.add(sessionID)
+    await this.cancelElicitations(sessionID)
     this.abandonParks(sessionID, `session stopped: ${reason}`)
     this.pendingWakes.delete(sessionID)
     this.serving.delete(sessionID)
@@ -847,6 +886,7 @@ export class Sessions {
   async dispose(): Promise<void> {
     this.disposed = true
     this.abandonParks(undefined, "dispose")
+    await this.cancelElicitations()
     const entries = [...this.entries.values()]
     await Promise.all(entries.map((entry) => (entry.live ? this.fence(entry.live, "dispose") : undefined)))
     await Promise.all(entries.map((entry) => this.retire(entry, "graceful")))
@@ -1038,9 +1078,9 @@ export class Sessions {
       entry.vibeSessionId = record.vibeSessionId
       entry.unverified = {
         inflight: record.inflight,
-        ...(isSeen(record.seen) ? { prior: record.seen } : {}),
-        ...(isCount(marker.messages) ? { messages: marker.messages } : {}),
-        ...(wakes.length > 0 ? { wakes } : {}),
+        ...(isSeen(record.seen) ? { prior: record.seen } : undefined),
+        ...(isCount(marker.messages) ? { messages: marker.messages } : undefined),
+        ...(wakes.length > 0 ? { wakes } : undefined),
       }
       return
     }
@@ -1413,11 +1453,11 @@ export class Sessions {
       live.marker = {
         inflight: {
           ...delivering,
-          ...(live.wakes === undefined || live.wakes.length === 0 ? {} : { wakes: [...live.wakes] }),
-          ...(entry.messages === undefined ? {} : { messages: entry.messages }),
+          ...(live.wakes === undefined || live.wakes.length === 0 ? undefined : { wakes: [...live.wakes] }),
+          ...(entry.messages === undefined ? undefined : { messages: entry.messages }),
         },
-        ...(entry.seen === undefined ? {} : { prior: entry.seen }),
-        ...(entry.messages === undefined ? {} : { messages: entry.messages }),
+        ...(entry.seen === undefined ? undefined : { prior: entry.seen }),
+        ...(entry.messages === undefined ? undefined : { messages: entry.messages }),
       }
       // Where the entry stands before this prompt. `marker` above is the row's shape and
       // only this one carries the ids the row had already committed, which a request Vibe
@@ -1685,17 +1725,25 @@ export class Sessions {
       onUpdate: (notification) => this.update(entry, notification.sessionId, notification.update),
       onRetrying: (notice) => this.retrying(entry, notice),
       onPermission: (request) => this.permission(entry, request),
+      onElicitation: (request, signal) => this.elicitation(entry, request, signal),
     })
     entry.child = client
     this.note("child.started", { sessionID: entry.sessionID })
     // The child's own exit goes through the same retirement as every other end.
     client.onExit(() => this.exited(entry, client))
+    // The form surface is asked for after the spawn, never before it: the runtime's
+    // cold start (seconds) and the surface's discovery (milliseconds, more when the
+    // host's service is slow) run beside each other, and the capability is only
+    // needed in the handshake below (§3.1, §4.7).
+    const forms = await this.formSurface(entry.sessionID)
+    client.advertiseElicitation(forms !== undefined)
     try {
       await client.initialize()
     } catch (error) {
       await this.retire(entry, "immediate")
       throw error
     }
+    entry.forms = this.settledForms(entry, client, forms)
     // The child is established, so this turn's directory is where this instance is serving: the
     // idle spare follows it (§3.1). Never before that point — a spare warmed beside a spawn that
     // then fails its handshake would be a second process next to a refusal — and never for an
@@ -1802,8 +1850,35 @@ export class Sessions {
           // time, including while the spare is still initializing.
           return target === undefined ? Promise.resolve<PermissionAnswer>("cancelled") : this.permission(target, request)
         },
+        onElicitation: (request, signal) => {
+          const target = spare?.target
+          // The same reading as the permission answer above, for the capability this
+          // child advertised in its own handshake: an ask before adoption has no entry
+          // to create a form for, so it is declined. After adoption it is the session's,
+          // and `entry.forms` travelled with the child that answered here.
+          return target === undefined
+            ? Promise.resolve<CreateElicitationResponse>({ action: "decline" })
+            : this.elicitation(target, request, signal)
+        },
       })
-      const ready = client.initialize().then(() => undefined)
+      // The spare's capability is settled while it boots, exactly as a session's is
+      // (§4.7): the surface is asked for after the spawn, so its discovery never delays
+      // the runtime's cold start, and the adopter reads what this child really advertised.
+      const ready = this
+        .formSurface(undefined)
+        .then(async (found) => {
+          client.advertiseElicitation(found !== undefined)
+          await client.initialize()
+          if (found !== undefined && !client.elicitationOn()) {
+            this.note("elicitation.refused", { cwd: place })
+            return undefined
+          }
+          return found
+        })
+        .then((advertised) => {
+          // A spare has no entry yet; what it advertised travels with it to the adopter.
+          if (spare !== undefined) spare.forms = advertised
+        })
       // An unadopted spare's failure is read by `adopt`, if a session ever asks for it.
       // Rejecting here with no adopter would be an unhandled rejection, not a diagnosis.
       void ready.catch(() => {})
@@ -1849,6 +1924,8 @@ export class Sessions {
       if (live.fenced.value) throw cancelled()
       return undefined
     }
+    // The spare settled this in its own handshake, before it had an entry to hand it to.
+    entry.forms = spare.forms
     this.note("child.adopted", { sessionID: entry.sessionID })
     // One behind it, so the next session's first turn is warm too.
     this.warm(entry.cwd)
@@ -2380,6 +2457,12 @@ export class Sessions {
    * excludes. Empty is a legitimate answer — a first turn that passed no tools
    * advertises none — and there is no fallback list: what the host does not pass,
    * Vibe cannot call.
+   *
+   * The host's `question` is the one exception, and only when this session really has
+   * the native tool: a child that advertised `elicitation.form` answers Vibe's own
+   * `ask_user_question` in OpenCode's question dock, so bridging `question` beside it
+   * would offer the model a second, 60 s-bound copy of the same user input (§4.7). An
+   * explicit `hostTools` list is the operator's decision and is left alone.
    */
   private advertised(sessionID: string): BridgeTool[] {
     const passed = this.tools.get(sessionID) ?? []
@@ -2388,6 +2471,12 @@ export class Sessions {
     const tools: BridgeTool[] = []
     for (const tool of passed) {
       if (tool.name.length === 0 || seen.has(tool.name) || NATIVE_TOOL_NAMES.has(tool.name)) continue
+      // Automatic mode drops `question` while this session's child can ask natively;
+      // an explicit list is left as the operator wrote it (§4.7).
+      if (allow.length === 0 && tool.name === "question" && this.entries.get(sessionID)?.forms !== undefined) {
+        this.skip(sessionID, tool.name, "the native question tool is served by form elicitation")
+        continue
+      }
       if (allow.length > 0 && !allow.includes(tool.name)) continue
       // One unusable descriptor would otherwise cost the whole list, so it is skipped on
       // its own — loudly, because the model simply never sees that tool.
@@ -2411,7 +2500,7 @@ export class Sessions {
             : `${steer} ${tool.description}`
       tools.push({
         name: tool.name,
-        ...(description === undefined ? {} : { description }),
+        ...(description === undefined ? undefined : { description }),
         // MCP requires an object schema, and a tool without one is still callable.
         inputSchema: tool.inputSchema ?? { type: "object", properties: {} },
       })
@@ -2547,6 +2636,156 @@ export class Sessions {
     }
     this.note("permission.answered", { sessionID: entry.sessionID, tool: mapping.tool, outcome })
     return answer(request.options, outcome)
+  }
+
+  // ------------------------------------------------------------- elicitation
+
+  /**
+   * One `elicitation/create` from Vibe (§4.7). The schema is mapped to an
+   * OpenCode form, the turn waits for the user's answer, and the answer travels
+   * back as ACP content. A refusal or a failed form is a decline, never an
+   * error: the model can continue without the answer. A dismissed form is a
+   * cancel, and the form is cancelled in OpenCode so the dock does not keep a
+   * question nobody is waiting for.
+   */
+  private async elicitation(
+    entry: Entry,
+    request: CreateElicitationRequest,
+    signal: AbortSignal,
+  ): Promise<CreateElicitationResponse> {
+    const forms = entry.forms
+    if (forms === undefined) return { action: "decline" }
+
+    let mapped: ReturnType<typeof mapElicitation>
+    try {
+      mapped = mapElicitation(request)
+    } catch (error) {
+      this.note("elicitation.refused", { sessionID: entry.sessionID, reason: sanitize(error, 300) })
+      return { action: "decline" }
+    }
+    if (mapped.kind === "refuse") {
+      this.note("elicitation.refused", { sessionID: entry.sessionID, reason: mapped.reason })
+      return { action: "decline" }
+    }
+
+    let form: { readonly id: string }
+    try {
+      form = await forms.create({ sessionID: entry.sessionID, ...mapped.form })
+    } catch (error) {
+      this.note("elicitation.create-failed", { sessionID: entry.sessionID, reason: sanitize(error, 300) })
+      return { action: "decline" }
+    }
+    const key = `${entry.sessionID}|${form.id}`
+    this.elicitations.set(key, { sessionID: entry.sessionID, formID: form.id, forms })
+    this.note("elicitation.created", { sessionID: entry.sessionID, formID: form.id })
+
+    const controller = new AbortController()
+    const forward = () => controller.abort()
+    signal.addEventListener("abort", forward, { once: true })
+    const timer = setTimeout(
+      () => controller.abort(),
+      this.options.elicitationTimeoutMs ?? DEFAULT_ELICITATION_TIMEOUT_MS,
+    )
+    timer.unref?.()
+    try {
+      const outcome = await forms.wait({
+        sessionID: entry.sessionID,
+        formID: form.id,
+        signal: controller.signal,
+      })
+      if (outcome.status === "answered") {
+        const content = answerOf(mapped.form.fields, outcome.answer)
+        if (content === undefined) {
+          this.note("elicitation.incomplete", { sessionID: entry.sessionID, formID: form.id })
+          return { action: "decline" }
+        }
+        this.note("elicitation.answered", { sessionID: entry.sessionID, formID: form.id })
+        return { action: "accept", content }
+      }
+      this.note("elicitation.ended", {
+        sessionID: entry.sessionID,
+        formID: form.id,
+        reason: outcome.status,
+      })
+      await forms
+        .cancel({
+          sessionID: entry.sessionID,
+          formID: form.id,
+          ...(outcome.status === "aborted" ? { message: "The question was cancelled." } : undefined),
+        })
+        .catch(() => undefined)
+      return { action: outcome.status === "failed" ? "decline" : "cancel" }
+    } catch (error) {
+      this.note("elicitation.wait-failed", { sessionID: entry.sessionID, reason: sanitize(error, 300) })
+      await forms
+        .cancel({
+          sessionID: entry.sessionID,
+          formID: form.id,
+          message: "The question could not be read.",
+        })
+        .catch(() => undefined)
+      return { action: "decline" }
+    } finally {
+      clearTimeout(timer)
+      signal.removeEventListener("abort", forward)
+      this.elicitations.delete(key)
+    }
+  }
+
+  /** Cancels every form this activation still waits on, optionally one session's. */
+  private async cancelElicitations(sessionID?: string): Promise<void> {
+    // Deleting the entry being visited is defined for a Map iterator, so one pass suffices.
+    for (const [key, pending] of this.elicitations) {
+      if (sessionID !== undefined && pending.sessionID !== sessionID) continue
+      this.elicitations.delete(key)
+      await pending.forms
+        .cancel({
+          sessionID: pending.sessionID,
+          formID: pending.formID,
+          message: "The Vibe session ended before this question was answered.",
+        })
+        .catch(() => undefined)
+    }
+  }
+
+  /**
+   * The form surface this session asks through (§4.7), or nothing when the plugin has
+   * no source or the source answers with a disable. The source keeps a working bridge
+   * and probes again after a failure, so a host whose service went away — or came
+   * back — changes only the next child's answer.
+   */
+  private async formSurface(sessionID: string | undefined): Promise<FormBridge | undefined> {
+    const source = this.options.forms
+    if (source === undefined) return undefined
+    const where = sessionID === undefined ? {} : { sessionID }
+    let surface: FormSurface
+    try {
+      surface = await source()
+    } catch (error) {
+      this.note("elicitation.disabled", { ...where, reason: sanitize(error, 300) })
+      return undefined
+    }
+    if (surface.forms === undefined) {
+      this.note("elicitation.disabled", { ...where, reason: surface.disabled ?? "no form surface was found" })
+      return undefined
+    }
+    return surface.forms
+  }
+
+  /**
+   * What the handshake settled (§4.7): the surface the child actually advertised, or
+   * none when this runtime refused the capability. Clearing it is what keeps
+   * `question` on the host-tool bridge for that session, exactly as it is without a
+   * surface at all.
+   */
+  private settledForms(entry: Entry, client: AcpClient, forms: FormBridge | undefined): FormBridge | undefined {
+    if (forms === undefined) return undefined
+    if (client.elicitationOn()) {
+      this.note("elicitation.ready", { sessionID: entry.sessionID })
+      return forms
+    }
+    this.note("elicitation.refused", { sessionID: entry.sessionID })
+    return undefined
   }
 
   // ----------------------------------------------------------- host-tool bridge
@@ -2995,6 +3234,11 @@ export class Sessions {
     // A fenced step abandons its parks: the parked call is failed closed and
     // any late native result is discarded.
     this.abandonParks(live.sessionID, `fenced: ${reason}`)
+    // And its questions: nobody is looking at a form this turn opened, so it is cancelled
+    // in the host — which settles the wait and answers Vibe `cancel` while its child is
+    // still there to hear it. Left to the settle bound below, the answer would be lost:
+    // the child is retired at that point, and a dead pipe delivers nothing (§4.7).
+    await this.cancelElicitations(live.sessionID)
     await this.joinFibers(live)
     const entry = this.entryOf(live)
     const client = entry?.child
@@ -3097,6 +3341,8 @@ export class Sessions {
     const client = entry.child
     if (!client) return entry.closing ?? Promise.resolve()
     entry.child = undefined
+    // The surface belonged to that child's handshake; the next one decides again (§4.7).
+    entry.forms = undefined
     entry.options = undefined
     entry.pinned = undefined
     entry.checkedModel = undefined

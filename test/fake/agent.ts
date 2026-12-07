@@ -307,6 +307,12 @@ interface Step {
   readonly permission?: Ask
   readonly permissions?: ReadonlyArray<Ask>
   readonly backgroundPermission?: Ask
+  /** One `elicitation/create` this script sends, as Vibe's `ask_user_question` does. */
+  readonly elicitation?: {
+    readonly message?: string
+    readonly schema?: unknown
+    readonly toolCallId?: string
+  }
   /** A `tools/call` sent to a spawned MCP server; awaited, like Vibe's bridged call. */
   readonly mcpCall?: McpCall
   /** The same call, started without awaiting it. */
@@ -467,6 +473,17 @@ interface Script {
   readonly levelMeta?: boolean
   /** Advertise `promptCapabilities.image` on `initialize`; absent is text only. */
   readonly imageCapability?: boolean
+  /**
+   * Refuse `initialize` when the client advertises `clientCapabilities.elicitation`,
+   * as a runtime that does not know the unstable ACP capability does.
+   */
+  readonly rejectElicitation?: boolean
+  /**
+   * Hang up right after refusing the capability: the refusal is the last thing this
+   * runtime writes and the process ends with it, as a runtime that closes the connection
+   * over a handshake field it does not know does. Anything written after it has no reader.
+   */
+  readonly closeOnElicitationReject?: boolean
   readonly turns?: ReadonlyArray<ReadonlyArray<Step>>
 }
 
@@ -608,7 +625,7 @@ function notify(method: string, params: unknown): void {
   // Logged as it leaves, so a test can wait for the exact notification the plugin is
   // meant to have seen instead of sleeping on it.
   const update = (params as { update?: { sessionUpdate?: unknown } } | undefined)?.update?.sessionUpdate
-  log({ ev: "send", method, ...(typeof update === "string" ? { update } : {}) })
+  log({ ev: "send", method, ...(typeof update === "string" ? { update } : undefined) })
   send({ method, params })
 }
 
@@ -828,7 +845,7 @@ async function runSteps(steps: ReadonlyArray<Step>, sessionId: string, promptId:
           ...(call.text === undefined
             ? {}
             : { content: [{ type: "content", content: { type: "text", text: call.text } }] }),
-          ...(call.rawOutput === undefined ? {} : { rawOutput: call.rawOutput }),
+          ...(call.rawOutput === undefined ? undefined : { rawOutput: call.rawOutput }),
           _meta: { tool_name: call.tool },
         },
         sessionId,
@@ -889,6 +906,38 @@ async function runSteps(steps: ReadonlyArray<Step>, sessionId: string, promptId:
     }
     if (step.permission) {
       await ask(step.permission, sessionId)
+      continue
+    }
+    if (step.elicitation !== undefined) {
+      const request = {
+        sessionId,
+        ...(step.elicitation.toolCallId === undefined ? undefined : { toolCallId: step.elicitation.toolCallId }),
+        mode: "form",
+        message: step.elicitation.message ?? "User input required",
+        requestedSchema:
+          step.elicitation.schema ??
+          {
+            type: "object",
+            properties: {
+              q0: {
+                type: "string",
+                title: "Pick",
+                description: "Pick A or B",
+                oneOf: [
+                  { const: "A", title: "A" },
+                  { const: "B", title: "B" },
+                ],
+              },
+            },
+            required: ["q0"],
+          },
+      }
+      try {
+        const answer = await requestClient("elicitation/create", request)
+        log({ ev: "elicitation-answer", answer })
+      } catch (error) {
+        log({ ev: "elicitation-error", error: String(error) })
+      }
       continue
     }
     if (step.backgroundPermission) {
@@ -985,13 +1034,13 @@ async function ask(permission: Ask, sessionId: string): Promise<void> {
         optionId: "allow_always",
         name: "Allow for remainder of this session",
         kind: "allow_always",
-        ...(meta ? { _meta: meta } : {}),
+        ...(meta ? { _meta: meta } : undefined),
       },
       {
         optionId: "allow_always_permanent",
         name: "Always allow",
         kind: "allow_always",
-        ...(meta ? { _meta: meta } : {}),
+        ...(meta ? { _meta: meta } : undefined),
       },
       { optionId: "reject_once", name: "Deny", kind: "reject_once" },
     ],
@@ -1028,6 +1077,22 @@ async function handle(line: string): Promise<void> {
     case "initialize": {
       log({ ev: "recv", method, clientInfo: params.clientInfo, capabilities: params.clientCapabilities })
       if (script.stallInitializeMs) await delay(script.stallInitializeMs)
+      // A runtime whose schema predates the unstable ACP elicitation capability refuses
+      // the handshake instead of ignoring the field. The client must still serve.
+      // SAFETY: the fixture logs and inspects the request's `clientCapabilities` verbatim;
+      // this is the one capability the suite asks about.
+      const advertised = (params.clientCapabilities as { elicitation?: unknown } | undefined)?.elicitation
+      if (script.rejectElicitation === true && advertised !== undefined) {
+        log({ ev: "initialize-rejected", reason: "unknown capability elicitation" })
+        send({ id, error: { code: -32602, message: "Invalid params: unknown capability `elicitation`" } })
+        if (script.closeOnElicitationReject === true) {
+          // The pipe goes with the capability: the refusal is the last thing written here,
+          // so a retry issued afterwards is answered by nobody.
+          log({ ev: "connection-closed", reason: "initialize rejected over elicitation" })
+          process.exit(0)
+        }
+        return
+      }
       send({
         id,
         result: {
@@ -1242,7 +1307,7 @@ async function handle(line: string): Promise<void> {
       // The reply ends the turn: a cancel that arrives after it has nothing to interrupt.
       promptServing = false
       turnActive = false
-      send({ id, result: { stopReason, ...(usage === undefined ? {} : { usage }) } })
+      send({ id, result: { stopReason, ...(usage === undefined ? undefined : { usage }) } })
       // Vibe does not wait for its last `usage_update` to reach the client, so the
       // one a turn ends on can follow the reply that turn already answered with.
       const late = script.lateUsage?.[turn]
