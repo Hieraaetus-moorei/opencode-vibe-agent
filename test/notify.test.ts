@@ -10,7 +10,7 @@
 // `ToastOptions`): a title, the message, a variant from that union and a duration.
 
 import { describe, expect, test } from "bun:test"
-import { NOTICE_TITLE, notice, type Notice, type NoticeLevel } from "../src/notices.ts"
+import { NOTICE_SEEN_LIMIT, NOTICE_TITLE, notice, type Notice, type NoticeLevel } from "../src/notices.ts"
 import { Notifier, type ToastOptions } from "../src/notify.ts"
 
 /** One notifier and every reading it produces, so a case can assert them together. */
@@ -124,6 +124,19 @@ describe("the sink", () => {
     for (const level of levels) notifier.notify(level, "catalog.empty discovery returned no models")
     expect(shown.map((toast) => toast.variant)).toEqual(["warning", "error"])
     expect(sunk.map((entry) => entry.level)).toEqual(["warning", "error"])
+  })
+
+  test("the keys it remembers are bounded at 256, oldest first", () => {
+    // An activation lives as long as OpenCode's process does. The set that answers "seen" is
+    // bounded, so a re-rendered turn that raises a fresh sentence every time cannot grow it
+    // without limit; the 257th key is what frees the first, and only then is that one news.
+    const { lines, notifier } = rig()
+    for (let index = 0; index < NOTICE_SEEN_LIMIT; index += 1) notifier.notify("warning", `catalog.failed ${index}`)
+    expect(notifier.notify("warning", "catalog.failed 0")).toBe(false)
+    expect(notifier.notify("warning", "catalog.empty one more")).toBe(true)
+    expect(notifier.notify("warning", "catalog.failed 0")).toBe(true)
+    // One line per accepted notice: the repeat in the middle wrote nothing.
+    expect(lines).toHaveLength(NOTICE_SEEN_LIMIT + 2)
   })
 
   test("a level and a message cannot forge another notice's key", () => {

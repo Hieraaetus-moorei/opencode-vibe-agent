@@ -33,9 +33,10 @@ All notable changes to this project are documented here. The format follows
   `allowPayg` are read from this file alone, because a cloned project's `opencode.json` can carry plugin options; the
   same key there is ignored with a warning naming the file. Every other option works from either place, and the file
   wins. `allowPayg` parses and changes no behaviour in this release.
-- One sender for every warning and error the plugin raises: one `[vibe-agent] <message>` line in OpenCode's log and one
-  toast on whichever surface the process has, with a repeat at the same level dropped so a failure that recurs leaves one
-  line per reason. The TUI entrypoint is the surface that exists today; an `error` stays up 20 s and a `warning` 8 s.
+- One sender for every warning and error the plugin raises: one `[vibe-agent] <message>` line, on stderr and in the
+  plugin's own log file, and one toast on whichever surface the process has, with a repeat at the same level dropped so a
+  failure that recurs leaves one line per reason. The TUI entrypoint is the surface that exists today; an `error` stays up
+  20 s and a `warning` 8 s.
 - The `containment` setting, `"job"` by default, read from `vibe-agent.json`. On Windows a Job Object still owns the
   child and a child that cannot be contained is never started; `containment: "taskkill"` is the explicit job-less opt-in
   for a host without `bun:ffi`, where teardown runs `taskkill /PID <pid> /T /F` and reports the child gone only when its
@@ -43,6 +44,22 @@ All notable changes to this project are documented here. The format follows
   model catalogue as well as sessions. The opt-in gives up kill-on-close, so a host crash can leave the child and its
   descendants running, and a Windows host logs one `containment.taskkill` line at activation saying so. POSIX is
   unchanged, and any value other than `"job"` or `"taskkill"` fails activation.
+- The plugin writes its own log file, because OpenCode does not record a plugin's stderr: the server is spawned with
+  stderr ignored or with an 8 KB in-memory ring, so `grep '[vibe-agent]' opencode.log` found nothing and the line the
+  architecture promises a report starts from did not exist. Every warning, error and `VIBE_AGENT_DEBUG` note now also
+  appends to `opencode-vibe-agent.log` in OpenCode's log directory — `<XDG_DATA_HOME|~/.local/share>/opencode/log`, the
+  same XDG rule on every platform, so `%USERPROFILE%\.local\share\opencode\log` on Windows — with the instant and the
+  process id, which is what tells two OpenCode processes' lines apart in one file. Past 1 MiB the file is renamed to
+  `opencode-vibe-agent.log.1` and a fresh one is started, so neither file holds more than 1 MiB plus the line that made
+  it exceed, and the backup a rotation replaces is the only copy that goes. Rotation tolerates the two races concurrent
+  appends produce (a peer that rotated first, a peer holding the file open on Windows); while a rotation is refused the
+  live file keeps growing, because a plugin that threw over a log would cost the turn. An append that cannot be made
+  disables the file for that process after one `log.disabled` line on stderr rather than throwing into a turn. A debug
+  note's payload is `sanitize(JSON.stringify(data), 400)` and one activation writes at most 200 of them, then one
+  `debug.suppressed <n>` line at dispose. Both entrypoints write the file, so a line only the TUI could raise — a runtime
+  it could not resolve while no server answered — is in it too, and a notice carrying a child's multi-line stderr tail is
+  one line there. `README` has the paths under "Troubleshooting: where the logs are" and `ARCHITECTURE` §3.11 the
+  contract.
 
 ### Changed
 
@@ -74,6 +91,20 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A discovery directory 0.1.1 created — `vibe-agent-discovery-*`, straight in the temp directory — was never swept: the
+  sweep only looked inside `<temp>/opencode-vibe-agent/`, which 0.1.1 never used, so a host that crashed mid-refresh left
+  one behind for good. The same sweep now runs over the temp directory as well, before anything else and whatever the
+  managed parent's verdict is, and both sites share one budget of 200 removals per activation.
+- A bridge endpoint a crashed host left in the temp directory stayed there for as long as the machine lived, because the
+  endpoint name is random per generation and nothing would ever bind it again. A bridge now sweeps the directory it is
+  about to bind in, on Linux and macOS, removing an entry older than 30 minutes only when nothing answers on it: a
+  generation that has been up for hours has a socket file exactly as old as a dead one, and unlinking that would refuse
+  every session the older process opens next. A probe that times out counts as alive and the next activation asks again.
+- The set that decides a line is a repeat grew for as long as the process lived. The notifier and the notice log now
+  share one set bounded at 256 keys, oldest first, so a turn that keeps raising fresh sentences cannot grow it unbounded;
+  the notice log's 50-notice window is unchanged and still forgets the entry, not the repeat.
+- The diagnostics paragraph said OpenCode records a plugin's stderr in its own log directory. It does not; the file above
+  is where the line lands, and `ARCHITECTURE` §3.11, §3.7 and §4.6 now say what the plugin writes and what bounds it.
 - A Vibe session that existed before another provider answered in the same OpenCode session now catches up with the
   turns it missed instead of keeping only the user messages. The registry reads the visible history every turn, compares
   the ids of assistant messages another provider produced with the ones this session already received, and renders the

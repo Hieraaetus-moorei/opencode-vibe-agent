@@ -11,7 +11,7 @@
 // nothing is spawned on its strength.
 
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { PluginOptions } from "@opencode/plugin"
@@ -19,6 +19,7 @@ import type { Plugin } from "@opencode/plugin/effect"
 import { Cause, Effect, Exit, Stream } from "effect"
 import plugin from "../src/plugin.ts"
 import { PRESTART_REFUSAL } from "../src/config.ts"
+import { LOG_FILE, logDirectory } from "../src/log.ts"
 import { NOTICE_TITLE, NOTICES_RPC, noticeId, type Notice, type PendingOutput } from "../src/notices.ts"
 
 /** One notice a registration published, under the event it published it on. */
@@ -242,5 +243,33 @@ describe("a plugin option that is refused", () => {
     // Before the throw, so the surface has it even though the activation is gone by then.
     await settled()
     expect(rig.published.map((entry) => entry.data.message)).toContain(PRESTART_REFUSAL)
+  })
+})
+
+describe("the log file this process keeps", () => {
+  test("an activation's line is under OpenCode's data directory, stamped with the pid", async () => {
+    // §3.11: the host does not record a plugin's stderr, so the line a report is read from is
+    // written to `<XDG_DATA_HOME>/opencode/log`, beside the files the host rotates itself. The
+    // preload points XDG_DATA_HOME at this run's temp root (`test/lib/temp-root.ts`), so a run
+    // never appends to the log directory of the machine it runs on.
+    rmSync(settingsFile, { force: true })
+    const file = join(logDirectory(), LOG_FILE)
+    rmSync(file, { force: true })
+
+    const { exit } = await activate({ ...QUIET })
+
+    expect(exit._tag).toBe("Success")
+    const lines = readFileSync(file, "utf8").split("\n").slice(0, -1)
+    // One line per reason. This activation resolved no runtime, so the placeholder's line is
+    // there, and it is the only one: the file is this run's, and the case started it empty.
+    const line = lines.find((entry) => entry.includes(" [vibe-agent] runtime.placeholder "))
+    const [stamp, pid, marker] = (line ?? "").split(" ")
+    // The instant is exactly what `toISOString` writes, so a line carries a sortable time and
+    // not a locale's rendering of one, and the field after it is the process that wrote it.
+    const text = stamp ?? ""
+    const instant = new Date(text)
+    expect(instant.toISOString()).toBe(text)
+    expect(pid).toBe(`[${process.pid}]`)
+    expect(marker).toBe("[vibe-agent]")
   })
 })

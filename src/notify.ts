@@ -24,6 +24,7 @@ import {
   SURFACED,
   notice,
   noticeKey,
+  remember,
   type Notice,
   type NoticeLevel,
 } from "./notices.ts"
@@ -101,10 +102,7 @@ export class Notifier {
 
   /** Records the notice if it is news. The key is the level and the message (§3.11). */
   #accept(level: NoticeLevel, message: string): boolean {
-    const key = noticeKey(level, message)
-    if (this.#seen.has(key)) return false
-    this.#seen.add(key)
-    return true
+    return remember(this.#seen, noticeKey(level, message))
   }
 
   #emit(entry: Notice): void {
