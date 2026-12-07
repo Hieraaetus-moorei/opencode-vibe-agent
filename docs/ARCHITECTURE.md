@@ -85,9 +85,11 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   `_session/retrying` and permission callbacks are routed through the entry that adopted it and dropped before that,
   and dispose ends it with every other tree of that instance. It costs one idle process per activation (README).
 - One persistent ACP session per OpenCode session (`session/new`, `cwd` = the session directory).
-  `clientCapabilities` advertises no fs or terminal, so Vibe keeps its native tools. When this activation can reach the
-  hosting OpenCode form service it also advertises `elicitation.form` (§4.7); otherwise it advertises neither and
-  `question` stays on the host-tool bridge.
+  `clientCapabilities` advertises no fs or terminal, so Vibe keeps its native tools and reaches the workspace only
+  through the tools it contains itself. The one capability this client can advertise is `elicitation.form`, and only
+  when the child can show that form in OpenCode's own question dock (§4.7): it is a UI, not an action Vibe takes through
+  this process. A child that has no such surface advertises neither capability and keeps `question` on the host-tool
+  bridge.
 - The child uses the user's ordinary Vibe home (`~/.vibe`, or the user's `VIBE_HOME`). No generated home, no tool
   policy, no trust-store handling. The environment is inherited minus `MISTRAL_API_KEY`; Vibe still selects the
   credential itself (it may load its own home `.env`), and §5 checks what it selected.
@@ -435,9 +437,12 @@ replaces the old closed-set error with: the set is no longer enumerable at activ
 throws. A call for a tool the session does not advertise is refused with an `isError` result and a diagnostic, so a
 stale `tools/list` fails closed. Two descriptors are skipped rather than failing the session, each noted once per
 session as `tools.skipped` with its reason: a name outside MCP's `^[A-Za-z0-9_-]{1,64}$`, and an `inputSchema` that is
-not an object schema. `todowrite`, `question` and `skill` are advertised with one leading sentence of their description
-pointing the model at the host's version, because those render in OpenCode's interface and read OpenCode's skill
-folders, so they stay bridged although Vibe has a tool by each name; `subagent` is advertised with one saying its child
+not an object schema. `todowrite` and `skill` are advertised with one leading sentence of their description pointing
+the model at the host's version, because those render in OpenCode's interface and read OpenCode's skill folders, so they
+stay bridged although Vibe has a tool by each name. `question` is bridged the same way, with the same steer, except on a
+session whose child advertised `elicitation.form`: there Vibe's own `ask_user_question` already renders in that same
+dock, so the bridged copy would be a second path for one answer, and it is dropped in automatic mode only — an explicit
+`hostTools` list is the operator's decision and is left as written (§4.7). `subagent` is advertised with one saying its child
 runs in the background and its result arrives as a new message only after the turn ends, so the model must not wait or
 poll for it, including with its own wait tool, but finish its remaining steps and end the turn. That steer also states
 what the call takes, because the host's own schema sends the model looking for a `models` tool this request cannot
@@ -536,14 +541,21 @@ skill folder. The entry is the frontmatter split off the body, the pairing the h
 
 Vibe's `ask_user_question` is enabled only when the ACP client advertises `clientCapabilities.elicitation.form`
 (`vibe/acp/agent.py:203,808`). OpenCode 2.4.x already has the surface those answers belong to: its own `question` tool
-creates a `Form` and the desktop/TUI render it. The plugin uses that same API instead of adding a second UI.
+creates a `Form` and the desktop/TUI render it. The plugin uses that same API instead of adding a second UI, which is
+the mapping this project wants: one side's native tool onto the other's, and no bridge for what neither lacks.
 
-The capability is advertised only when the plugin can prove it is talking to its own host: it discovers the local
-OpenCode service (`@opencode/client/service`), reads `server.info().pid`, and requires that pid to be this process.
-A service belonging to another process would write the form into a database this session's dock never reads, so that
-case is a logged `elicitation.disabled` and no capability — `question` stays on the host-tool bridge (§4.6), with its
-60 s bound. A missing service, a timeout and a form failure are all the same disable-or-decline path, never a failed
-activation.
+The capability is advertised only when the child can prove it is talking to its own host: it discovers the local
+OpenCode service (`@opencode/client/service`), reads `server.info().pid`, and requires that pid to be this process. A
+service belonging to another process would write the form into a database this session's dock never reads, so that case
+is a logged `elicitation.disabled` and no capability. The question is asked for while the child boots, after the spawn
+and before the handshake, so discovery never delays the runtime's cold start (§3.1); until the handshake there is
+nothing to ask. `elicitation` is an UNSTABLE ACP capability, so a runtime that refuses the handshake over it is retried
+once without it, and that session keeps `question` on the host-tool bridge.
+
+The surface is settled per child, not per activation (§2.4). A missing service, a service that went away, and a
+runtime that refused the capability all end in the same place: no `elicitation.form` in that handshake, `question`
+bridged for that session, and the next spawn asks again. That is what keeps the fallback real — a session that loses
+the surface keeps a way to ask, instead of a native tool nothing can answer.
 
 One form elicitation maps to one OpenCode form. `requestedSchema` is a JSON object with primitive properties:
 
@@ -553,25 +565,37 @@ One form elicitation maps to one OpenCode form. `requestedSchema` is a JSON obje
 - a plain `string` becomes free text; `number`, `integer` and `boolean` map directly;
 - every property is required when the schema says so, and its `title`/`description` become the dock's labels.
 
+Vibe builds those properties as `title: header or None` and `description: question` (`vibe/acp/agent.py:299-326`), so a
+question the model gave no header for carries its text in `description` only. That text is the field's label, and a
+property with neither is labelled by its key: the dock must never show the user `q0`.
+
 The form title is the ACP `message`; the schema's `description` becomes the dock's footer note. A schema that is all
-strings/multiselects is created with `metadata.kind = "question"`, so OpenCode's question dock renders it; any other
-primitive shape uses `metadata.kind = "mcp-elicitation"`, the generic form dock. URL elicitation is refused: the
-plugin never sends a user to a URL.
+strings/multiselects is created with `metadata.kind = "question"`, which is the kind OpenCode's own question tool
+creates and the dock keys on; any other primitive shape uses `metadata.kind = "mcp-elicitation"`, the kind OpenCode's
+own MCP elicitation creates (`packages/core/src/mcp/index.ts`). URL elicitation is refused: the plugin never sends a
+user to a URL.
 
-A form field with a secret-like key, title, description or option label does not get the free-text escape hatch, and a
-free-text field that asks for a secret is refused entirely. This mirrors OpenCode's own ACP elicitation and keeps the
-question dock from becoming a credential prompt.
+Only a field that says, structurally, that it collects a credential is refused: a `string` property with
+`format: "password"`. Nothing is inferred from the words in a key, title, description or option label. ACP reserves no
+password format, so a sender that means "secret" says so, and a question dock is not where a credential belongs —
+guessing declined real questions ("What token budget should I stay under?") and told the model nothing.
 
-The turn waits for the form's state, read every 400 ms. `answered` returns an ACP `accept` with exactly the form's
-answer; `cancelled` returns `cancel`; an aborted ACP request cancels the form; a failed read returns `decline`. The
-wait is bounded at thirty minutes (`elicitationTimeoutMs` for tests), and a bound expiry cancels the form rather than
-leaving a question nobody is waiting for. Pending forms are cancelled when the session is deleted or the plugin is
-disposed.
+The wait is event-driven. The bridge reads the form once, subscribes to the host's `form.replied`/`form.cancelled`
+events for that form, and re-reads only when the stream ends or fails, at a 400 ms floor, so a host whose stream is
+unavailable costs reads rather than a busy loop. A read that fails or times out is retried with backoff inside the
+session's own wait: one slow read is not an answer, and it must not become a denial the user never saw. `answered`
+returns an ACP `accept` with exactly the form's answer; `cancelled` returns `cancel`; an aborted ACP request cancels
+the form and returns `cancel`; a form the host no longer knows returns `decline`, because nobody is left to answer it.
 
-Because the native tool now exists, the host's `question` tool is not advertised through the bridge while a form
-surface is present: two paths for the same user input would make the model choose between OpenCode's dock and a
-60 s-bound MCP copy. When the form surface is absent, the bridge keeps `question` and its existing steer. Nothing here
-runs a tool, reads a file or opens a terminal.
+The wait is bounded at thirty minutes (`elicitationTimeoutMs` for tests). That is a bound a person can answer a
+question within, not a deadline: no shorter timer in this plugin may end a parked question, the same rule §4.6 states
+for a parked host-tool call. A bound expiry cancels the form rather than leaving a question nobody is waiting for, and
+pending forms are cancelled when the session is deleted or the plugin is disposed.
+
+Because the native tool then exists for that session, its host `question` is not advertised through the bridge: two
+paths for one user answer would make the model choose between OpenCode's dock and a 60 s-bound MCP copy. This applies
+to automatic `hostTools` only — an explicit list naming `question` is the operator's decision and is advertised as
+written. Nothing here runs a tool, reads a file or opens a terminal.
 
 ## 5. Credentials and billing
 
