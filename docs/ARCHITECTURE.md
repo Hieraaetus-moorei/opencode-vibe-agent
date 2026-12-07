@@ -375,6 +375,16 @@ takes `{ title?, message, variant: "info" | "success" | "warning" | "error", dur
 (`@opencode/plugin/dist/tui/context.d.ts`, `ToastOptions`). The package's `exports["./tui"]` names `src/tui.ts` and lands
 there.
 
+The id a server plugin declares is a name it shares with the host, and `opencode` is the host's own: the desktop app
+refuses an id equal to `opencode` or nested under it (`packages/plugin/src/gui/host.ts`, `pluginIdAvailable`, v2.4.3), so
+an id of `opencode.vibe-agent` was a GUI bundle that never ran — silently, because the plugin it belongs to is optional.
+This plugin declares `opencode-vibe-agent`. The id is also the namespace of the plugin's own storage
+(`plugin:<char codes of the id>:<key>`, `packages/core/src/plugin/host.ts`, `storage()`), which is why moving it moves the
+rows described in §3.1 and §3.7: a cache and a session mapping written under an older id are not read, and the plugin
+cannot read the other namespace to migrate them, because the domain prefixes its own namespace onto every key it is
+handed. The cost is bounded and already a supported path — a rediscovery for the cache, and §3.4's replay for a session
+whose mapping is gone.
+
 The host finds that entry without any help in a user's configuration. Its loader resolves a plugin's parts by subpath —
 `tui: entry(["tui"])` over `<package>/tui` (`@opencode/plugin/dist/host.js:39`) — and reports what it resolved as
 `Plugin.Info.features` beside `source: { type: "package", target: "<package name>" }`

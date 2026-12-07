@@ -51,7 +51,7 @@ const resolved = import.meta.resolve("opencode-vibe-agent");
 const module = await import("opencode-vibe-agent");
 const plugin = module.default;
 if (!plugin || typeof plugin !== "object") throw new Error("the package has no default export object");
-if (plugin.id !== "opencode.vibe-agent") throw new Error("plugin id is " + plugin.id);
+if (plugin.id !== "opencode-vibe-agent") throw new Error("plugin id is " + plugin.id);
 if (typeof plugin.effect !== "function" && typeof plugin.setup !== "function") {
   throw new Error("the plugin definition has neither an effect nor a setup function");
 }

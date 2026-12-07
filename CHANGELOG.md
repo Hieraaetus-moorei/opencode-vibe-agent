@@ -28,6 +28,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- The plugin declares the id `opencode-vibe-agent` instead of `opencode.vibe-agent`. `opencode` is the host's own id
+  namespace: the desktop app refuses an id equal to it, or one that nests under it, and a refused id means the GUI
+  entrypoint never runs — with no message, because a server-reported plugin is optional. The provider id `vibe-agent`
+  and every model id are unchanged, so no session's model selection moves. The id is also what the host namespaces this
+  plugin's storage with, so a catalogue cache and the session mapping written under the old id are not read by this
+  release: the first activation rediscovers the models, and an existing OpenCode session continues by replaying its own
+  history (ARCHITECTURE §3.4), which is the same path a missing mapping has always taken.
 - The TUI entrypoint reads `vibe-agent.json` instead of the plugin options, so it judges the runtime the server judged.
   The warnings it can raise at startup — a settings file it had to ignore, an option it cannot honour, a runtime that is
   missing or too old — are notices, so each one is a log line whether or not a toast is shown.
