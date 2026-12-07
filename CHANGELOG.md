@@ -8,6 +8,16 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Native user questions: a session whose child can reach this host's own OpenCode form service advertises ACP
+  `elicitation.form`, which enables Vibe's `ask_user_question`. The question is mapped to OpenCode's own question dock
+  (`session.form.create`) and the answer travels back as ACP content — no bridged MCP call and no 60 s bound. The host's
+  `question` tool is dropped from the automatic `hostTools` set while that surface exists, so one answer has one path;
+  an explicit `hostTools` list naming `question` is left as written. A question's label is its header, else the question
+  text, so a question the model gave no header for reads as the question instead of `q0`, and only a field that declares
+  `format: "password"` is refused — nothing is inferred from wording. The wait follows the host's `form.replied` and
+  `form.cancelled` events and retries a failed read, bounded at thirty minutes, so a slow read no longer cancels a
+  question a person is still reading. With no surface — no service, another process's service, or a runtime that refuses
+  the unstable capability — `question` stays on the host-tool bridge, and the next session probes again.
 - The `containment` plugin option, `"job"` by default. On Windows a Job Object still owns the child and a child that
   cannot be contained is never started; `containment: "taskkill"` is the explicit job-less opt-in for a host without
   `bun:ffi`, where teardown runs `taskkill /PID <pid> /T /F` and reports the child gone only when its own exit was

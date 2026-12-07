@@ -50,6 +50,7 @@ import {
   type SessionStore,
 } from "./acp/sessions.ts"
 import type { BridgeOptions } from "./acp/bridge.ts"
+import { formSource } from "./acp/forms.ts"
 import { discover, strongest, type CatalogModel, type DiscoverInput, type Discovery } from "./catalog.ts"
 import { VibeLanguageModel } from "./model/language-model.ts"
 import { readLimits } from "./model/limits.ts"
@@ -179,6 +180,21 @@ export default Plugin.define({
       const bridge = wiring.bridge
       const hostTools =
         bridge === undefined ? undefined : decision.mode === "allow" ? [...decision.tools] : []
+      // The question surface (§4.7). It is this host's own form API, not a second
+      // server: the pid check keeps a form from being created in another process's
+      // database. Discovery starts here, beside the activation, and is awaited only by
+      // the handshake of a child — never before the spare's spawn, so a slow host
+      // service cannot delay the runtime's cold start (ARCHITECTURE §3.1).
+      const forms = formSource({ hostPID: process.pid })
+      // One line, from the first answer, without holding activation on it. A failure
+      // is a logged disable and `question` stays bridged.
+      void forms().then((surface) => {
+        console.error(
+          surface.forms === undefined
+            ? `[vibe-agent] elicitation.disabled ${surface.disabled ?? "no form surface was found"}`
+            : "[vibe-agent] elicitation.ready host form surface",
+        )
+      })
       const sessions = new Sessions({
         launcher: { binary, args, env, containment },
         store,
@@ -192,8 +208,9 @@ export default Plugin.define({
         // The public Effect assertion: the session owns the fiber that runs it.
         assert: (input) =>
           ctx.permission.assert(input as unknown as Parameters<typeof ctx.permission.assert>[0]),
-        ...(hostTools === undefined ? {} : { hostTools }),
-        ...(bridge === undefined ? {} : { bridge }),
+        ...(hostTools === undefined ? undefined : { hostTools }),
+        ...(bridge === undefined ? undefined : { bridge }),
+        forms,
         containment,
         // The permission surface, used only to reject the one request an unattended ask
         // for a bridged tool published, as soon as it is published.
@@ -207,7 +224,7 @@ export default Plugin.define({
                       sessionID,
                       requestID,
                       decision,
-                      ...(message === undefined ? {} : { message }),
+                      ...(message === undefined ? undefined : { message }),
                     } as unknown as Parameters<typeof ctx.permission.reply>[0]),
                   )
                 },
@@ -806,7 +823,7 @@ export function modelInfo(model: CatalogModel, image = false): Model.Info {
     // merged over these settings.
     settings: {
       mode: DEFAULT_APPROVAL_MODE,
-      ...(effort === undefined ? {} : { thinking: effort }),
+      ...(effort === undefined ? undefined : { thinking: effort }),
     },
   } as unknown as Model.Info
 }

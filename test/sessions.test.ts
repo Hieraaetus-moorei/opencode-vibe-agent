@@ -563,6 +563,9 @@ describe("delivery accounting", () => {
     const result = await second
     expect(result.error).toBeUndefined()
     expect(steered()).toBe(1)
+    // The note is local and the notification is not: waiting for the fake's log keeps this
+    // read from outrunning the cancel the case is about.
+    await waitFor(() => (h.entries("cancel").length === 2 ? true : undefined), 3_000)
     expect(h.entries("cancel")).toHaveLength(2)
     expect(text(result.parts)).toBe("b")
     expect(finish(result.parts)?.finishReason.unified).toBe("stop")
@@ -1176,7 +1179,8 @@ describe("one accepted turn's durable writes", () => {
 describe("the pre-started spare", () => {
   /** The child of the one spare this instance holds, as the registry keeps it. */
   interface SpareClient {
-    readonly connection: { close(reason?: Error): void }
+    /** The child this client holds: one tree, replaced only by a handshake that fell back. */
+    readonly tree: { readonly connection: { close(reason?: Error): void } }
     close(): Promise<{ readonly confirmed: boolean; readonly note?: string }>
   }
 
@@ -1385,7 +1389,7 @@ describe("the pre-started spare", () => {
     const spare = await waitFor(() => h.entries("start")[0])
 
     // Closing the connection leaves the process alive, exactly as a denied or closed stdout does.
-    spareOf(h)?.connection.close(new Error("stream closed under it"))
+    spareOf(h)?.tree.connection.close(new Error("stream closed under it"))
     await waitFor(() => (h.events.some((event) => event.event === "child.spare-exited") ? true : undefined))
     // The tree is ended rather than kept as a corpse, so no idle process is left behind.
     await waitFor(() => (alive(Number(spare.pid)) ? undefined : true))
