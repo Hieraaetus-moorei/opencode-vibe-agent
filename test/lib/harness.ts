@@ -317,7 +317,9 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
     ...(options.forms === undefined ? undefined : { forms: formSourceOf(options.forms) }),
     ...(options.elicitationTimeoutMs === undefined ? undefined : { elicitationTimeoutMs: options.elicitationTimeoutMs }),
     notify: (level, message, overrides) => {
-      notified.push({ level, message, ...(overrides === undefined ? {} : { options: overrides }) })
+      // One entry per refusal: the level and sentence a surface shows, and the line when it
+      // differs. Built in one statement, because the record is read-only by design.
+      notified.push(overrides === undefined ? { level, message } : { level, message, options: overrides })
       options.notify?.(level, message, overrides)
     },
     note: (event, data) => events.push(data === undefined ? { event } : { event, data }),

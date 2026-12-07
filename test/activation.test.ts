@@ -14,11 +14,12 @@ import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import type { PluginOptions } from "@opencode/plugin"
 import type { Plugin } from "@opencode/plugin/effect"
 import { Cause, Effect, Exit, Stream } from "effect"
 import plugin from "../src/plugin.ts"
 import { PRESTART_REFUSAL } from "../src/config.ts"
-import { NOTICE_TITLE, noticeId, type Notice, type PendingOutput } from "../src/notices.ts"
+import { NOTICE_TITLE, NOTICES_RPC, noticeId, type Notice, type PendingOutput } from "../src/notices.ts"
 
 /** One notice a registration published, under the event it published it on. */
 interface Published {
@@ -26,56 +27,89 @@ interface Published {
   readonly data: Notice
 }
 
+/** A write whose answer is the registration itself: the same value for the one-field ones. */
+function registration(): Effect.Effect<{ readonly dispose: Effect.Effect<void> }> {
+  return Effect.sync(() => ({ dispose: Effect.void }))
+}
+
+/** The one member of the rpc domain a case supplies, in the shape activation reads it. */
+interface Domain {
+  readonly register: (
+    definition: typeof NOTICES_RPC,
+    handlers: { readonly pending: () => Effect.Effect<PendingOutput, unknown> },
+  ) => Effect.Effect<
+    {
+      readonly dispose: Effect.Effect<void>
+      readonly events: { readonly emit: (name: string, data: Notice) => Effect.Effect<void> }
+    },
+    unknown
+  >
+}
+
+/** A member of a domain activation only binds: reached, it says so rather than answering. */
+function unreached(member: string): Effect.Effect<never> {
+  return Effect.die(new Error(`activation read ${member}, which these cases do not serve`))
+}
+
 /**
- * A host context with only the members activation reads. `rpc` is left out unless the case gives
- * one, which is the first case's whole point: `ctx.rpc.register` on a host that publishes no
- * group throws before an Effect exists.
+ * The fake as the type the host hands activation: a bag of the members a case supplies, in the
+ * open record shape OpenCode itself uses for an option bag. Named rather than `object` or an
+ * `unknown` dictionary, and the whole of what the two type assertions below stand on.
  */
-function context(options: Record<string, unknown>, overrides: { readonly rpc?: unknown } = {}): Plugin.Context {
+function host<T>(fake: PluginOptions): T {
+  // SAFETY: every member a case must answer is in the literal at the call site; whatever the host
+  // type also declares is absent on purpose, so a read this fake does not serve fails loudly in
+  // `unreached` instead of passing on a stub nobody wrote for it.
+  return fake as T
+}
+
+/**
+ * A host context with the members activation reads. `rpc` is left undefined unless the case gives
+ * one, which is the first case's whole point: activation may not need an `rpc` group.
+ */
+function context(options: PluginOptions, rpc?: Domain): Plugin.Context {
   const rows = new Map<string, unknown>()
-  /** A domain that only records: what activation binds, not what a turn runs. */
-  const bound = <T>(add: (draft: { add: (item: T) => void }) => void) =>
-    Effect.sync(() => {
-      add({ add: () => {} })
-      return { dispose: Effect.void }
-    })
-  return {
+  return host<Plugin.Context>({
     options,
     location: { directory: process.cwd() },
     storage: {
-      get: (key: string) => Effect.sync(() => rows.get(key) as never),
+      get: (key: string) => Effect.sync(() => rows.get(key)),
       set: (key: string, value: unknown) => Effect.sync(() => void rows.set(key, value)),
       remove: (key: string) => Effect.sync(() => void rows.delete(key)),
     },
-    // These cases prompt nothing, ask for no session directory and relay no assertion:
-    // activation only binds the domains, so a stub that fails loudly is the honest shape.
     session: {
-      get: () => Effect.die(new Error("no session was read")),
-      prompt: () => Effect.die(new Error("no session was prompted")),
-      hook: () => Effect.succeed({ dispose: Effect.void }),
+      get: () => unreached("session.get"),
+      prompt: () => unreached("session.prompt"),
+      hook: registration,
     },
     permission: {
-      assert: () => Effect.die(new Error("no permission was asserted")),
-      reply: () => Effect.die(new Error("no permission was replied")),
+      assert: () => unreached("permission.assert"),
+      reply: () => unreached("permission.reply"),
     },
-    skill: { transform: (add: (draft: { add: (skill: unknown) => void }) => void) => bound(add) },
-    provider: {
-      transform: (add: (draft: { add: (model: unknown) => void }) => void) => bound(add),
-      reload: () => Effect.void,
-    },
-    aisdk: { hook: () => Effect.succeed({ dispose: Effect.void }) },
-    command: { transform: (add: (draft: { add: (command: unknown) => void }) => void) => bound(add) },
+    skill: { transform: registration },
+    provider: { transform: registration, reload: () => Effect.void },
+    aisdk: { hook: registration },
+    command: { transform: registration },
     event: { subscribe: () => Stream.empty },
-    ...overrides,
-  } as unknown as Plugin.Context
+    // Activation reads `register` off the domain and nothing else of the client methods
+    // `RpcDomain` carries, so this is the whole of what a case supplies.
+    rpc,
+  })
 }
 
-/** The rpc domain a case gives activation: one registration, recorded rather than published. */
+/**
+ * The rpc domain a case gives activation: one registration, recorded rather than published, and
+ * the `pending` method a surface would call.
+ */
 function domain() {
   const published: Published[] = []
+  let definition: typeof NOTICES_RPC | undefined
   let ask: (() => Promise<PendingOutput>) | undefined
   return {
     published,
+    get definition() {
+      return definition
+    },
     /** What a surface calls: the `pending` method the plugin registered on this domain. */
     pending: (): Promise<PendingOutput> => {
       if (ask === undefined) throw new Error("nothing was registered")
@@ -83,9 +117,10 @@ function domain() {
     },
     domain: {
       register: (
-        _definition: unknown,
+        registered: typeof NOTICES_RPC,
         handlers: { readonly pending: () => Effect.Effect<PendingOutput, unknown> },
       ) => {
+        definition = registered
         ask = () => Effect.runPromise(handlers.pending())
         return Effect.succeed({
           dispose: Effect.void,
@@ -105,18 +140,18 @@ interface Activation {
 }
 
 /**
- * Runs the activation the host runs. The lines are captured from `console.error`, which is the
- * default the notifier writes to and the stream OpenCode records in its own log directory.
+ * Every line the plugin wrote to the server's stderr, which is `console.error` and the stream
+ * OpenCode records in its own log directory. Collected for the file rather than per case: the
+ * form-service probe activation starts is not awaited, so its line can land after a case ends.
  */
-async function activate(options: Record<string, unknown>, overrides: { readonly rpc?: unknown } = {}): Promise<Activation> {
-  const lines: string[] = []
-  const spy = spyOn(console, "error").mockImplementation((line: string) => void lines.push(line))
-  try {
-    const exit = await Effect.runPromiseExit(Effect.scoped(plugin.effect(context(options, overrides))))
-    return { exit, lines }
-  } finally {
-    spy.mockRestore()
-  }
+const written: string[] = []
+let captor: ReturnType<typeof spyOn> | undefined
+
+/** Runs the activation the host runs, and answers what this case wrote and how it exited. */
+async function activate(options: PluginOptions, rpc?: Domain): Promise<Activation> {
+  const first = written.length
+  const exit = await Effect.runPromiseExit(Effect.scoped(plugin.effect(context(options, rpc))))
+  return { exit, lines: written.slice(first) }
 }
 
 /** One tick of the host's own loop, for an emit the activation forked. */
@@ -135,9 +170,11 @@ const previous = process.env.OPENCODE_CONFIG_DIR
 
 beforeAll(() => {
   process.env.OPENCODE_CONFIG_DIR = directory
+  captor = spyOn(console, "error").mockImplementation((line: string) => void written.push(line))
 })
 
 afterAll(() => {
+  captor?.mockRestore()
   if (previous === undefined) delete process.env.OPENCODE_CONFIG_DIR
   else process.env.OPENCODE_CONFIG_DIR = previous
   rmSync(directory, { recursive: true, force: true })
@@ -155,7 +192,7 @@ describe("a host with no rpc group", () => {
     // `register` failing is the same soft failure as a missing group: §2.4 makes a surface this
     // part cannot reach a logged line, and the provider keeps serving every turn.
     const rpc = { register: () => Effect.fail(new Error("the definition was refused")) }
-    const { exit, lines } = await activate({ ...QUIET }, { rpc })
+    const { exit, lines } = await activate({ ...QUIET }, rpc)
     expect(exit._tag).toBe("Success")
     expect(lines).toContain("[vibe-agent] notices.unavailable the definition was refused")
   })
@@ -167,13 +204,16 @@ describe("what activation publishes", () => {
     // before it hears the event while one that starts afterwards reads the same notice back.
     writeFileSync(settingsFile, JSON.stringify({ nope: true }), "utf8")
     const rig = domain()
-    const { exit, lines } = await activate({ ...QUIET }, { rpc: rig.domain })
+    const { exit, lines } = await activate({ ...QUIET }, rig.domain)
     expect(exit._tag).toBe("Success")
     await settled()
 
+    // The contract is the plugin's own, unchanged: one method, one event.
+    expect(rig.definition).toBe(NOTICES_RPC)
     const message = `vibe-agent: ${settingsFile} is partly ignored: unknown key "nope" is ignored`
     // The log line, not the marker: `Notifier` is the place that composes it (§3.11).
     expect(lines.some((line) => line.endsWith(message))).toBe(true)
+
     // One event, argument for argument: the same notice `Notifier` logged, not a summary of it.
     const published = rig.published.filter((entry) => entry.data.message === message)
     expect(published).toHaveLength(1)
@@ -195,11 +235,9 @@ describe("a plugin option that is refused", () => {
     // a session has. §3.11's rule is the one `containment` follows: report, then throw.
     rmSync(settingsFile, { force: true })
     const rig = domain()
-    const { exit, lines } = await activate({ ...QUIET, prestart: "yes" }, { rpc: rig.domain })
-    expect(Exit.isFailure(exit)).toBe(true)
-    if (Exit.isSuccess(exit)) throw new Error("unreachable")
-    expect(Cause.squash(exit.cause)).toBeInstanceOf(Error)
-    expect((Cause.squash(exit.cause) as Error).message).toBe(PRESTART_REFUSAL)
+    const { exit, lines } = await activate({ ...QUIET, prestart: "yes" }, rig.domain)
+    if (!Exit.isFailure(exit)) throw new Error("a refused `prestart` must fail the activation")
+    expect(String(Cause.squash(exit.cause))).toBe(`Error: ${PRESTART_REFUSAL}`)
     expect(lines).toContain(`[vibe-agent] ${PRESTART_REFUSAL}`)
     // Before the throw, so the surface has it even though the activation is gone by then.
     await settled()

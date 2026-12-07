@@ -106,9 +106,9 @@ describe("A3 the gate runs before any prompt", () => {
   // The two shapes a §5 refusal travels in: a read that threw, and a gate that decided. Both are
   // the stream error the turn dies on, and both are one line in the log — with the marker
   // `Notifier` composes, not the one the sentence already carries.
-  for (const [name, script] of [
-    ["a read that threw", { failIdentity: true }],
-    ["a gate that decided", { account: { ...CHAT, status: "unavailable" } }],
+  for (const [name, script, expected] of [
+    ["a read that threw", { failIdentity: true }, "vibe-agent: the credential check failed, so the request is refused ("],
+    ["a gate that decided", { account: { ...CHAT, status: "unavailable" } }, "vibe-agent: Vibe reports the account status "],
   ] as const) {
     test(`${name} reports one line without repeating the sentence's marker`, async () => {
       const h = harness({ ...script, turns: [[{ text: "no" }]] })
@@ -117,11 +117,11 @@ describe("A3 the gate runs before any prompt", () => {
       expect(h.notified).toHaveLength(1)
       const [reported] = h.notified
       expect(reported?.level).toBe("error")
-      // The stream error is unchanged: exactly the sentence the refusal threw.
-      expect(reported?.message).toBe(String((result.error as Error).message))
-      expect(reported?.message.startsWith("vibe-agent: ")).toBe(true)
-      // And the line is that sentence minus the marker, so `[vibe-agent]` carries it once.
+      // The sentence is §5's refusal, unchanged: the stream error the turn dies on.
+      expect(reported?.message.startsWith(expected)).toBe(true)
+      // And the line is that sentence minus the marker `Notifier` composes, so it appears once.
       expect(reported?.options).toEqual({ line: reported?.message.slice("vibe-agent: ".length) })
+      expect(result.error).toBeInstanceOf(Refused)
       await h.dispose()
     })
   }

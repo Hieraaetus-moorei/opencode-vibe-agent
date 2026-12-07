@@ -595,7 +595,7 @@ describe("elicitation roundtrip", () => {
       if (disabled < 0) return undefined
       const hello = h.events.slice(disabled).find((event) => event.event === "tools.advertised")
       const tools = hello?.data?.tools
-      return Array.isArray(tools) ? (tools as string[]) : undefined
+      return Array.isArray(tools) ? tools : undefined
     })
     expect(offered).toContain("question")
     expect(h.events.some((event) => event.event === "elicitation.disabled")).toBe(true)
