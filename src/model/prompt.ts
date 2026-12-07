@@ -15,6 +15,7 @@
 
 import { createHash } from "node:crypto"
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
+import { VIBE_COMMANDS } from "../config.ts"
 import { stripLoadedInstructions, type InstructionSources } from "./instructions.ts"
 
 const SYSTEM_OPEN = "<opencode-system>"
@@ -177,53 +178,160 @@ function keyOf(text: string, images: ReadonlyArray<ImageBlock>): string {
 }
 
 /**
+ * One block of the seed in the position its message holds. A user block carries its
+ * rendered text, because the lineage check reads it on every turn; every other role carries
+ * the render that builds it, because only a seed reads that.
+ */
+interface SeedBlock {
+  /** The block, rendered with the transcript. */
+  readonly text?: string
+  /** The block, rendered on the first read of the seed. */
+  readonly render?: () => string | undefined
+}
+
+/**
  * Renders the whole visible prompt. Roles become tags even for a single message,
  * so the shape of a one-message request is the shape of every later turn.
  *
- * `note` is the plugin's own sentence, opened in the system block ahead of whatever
- * OpenCode forwarded (`bridgeNote`). It is not an instruction file, so it survives the
- * strip: a system message that carried nothing but files Vibe already has still tells
- * the model how to reach OpenCode's tools. It never reaches a user block, so the
- * lineage keys are the same with or without it.
+ * `note` is the plugin's own paragraph, opened in the system block ahead of whatever
+ * OpenCode forwarded (`VIBE_IDENTITY`, then `bridgeNote` while the bridge is on). It is
+ * not an instruction file, so it survives the strip: a system message that carried
+ * nothing but files Vibe already has, or nothing at all, still says where the model runs.
+ * It never reaches a user block, so the lineage keys are the same with or without it.
+ *
+ * The seed is built the first time it is read, and the users, images and keys are built
+ * once. A turn that only extends the delivered messages reads those three and never
+ * renders the system, assistant and tool blocks — the majority of a long history — while
+ * the first prompt of a session, or a restart, reads the seed and pays for it once.
  */
 export function transcript(
   prompt: LanguageModelV3Prompt,
   sources?: InstructionSources,
   note?: string,
 ): Rendered {
-  const blocks: string[] = []
+  const blocks: SeedBlock[] = []
   const users: string[] = []
   const userImages: Array<ReadonlyArray<ImageBlock>> = []
   const keys: string[] = []
   for (const message of prompt) {
     if (message.role === "system") {
-      const text = typeof message.content === "string" ? message.content : textOf(message.content).join("\n")
-      const forwarded = sources === undefined ? text : stripLoadedInstructions(text, sources)
-      const body = note === undefined ? forwarded : forwarded.length === 0 ? note : `${note}\n${forwarded}`
-      // Everything Vibe already holds: there is nothing left to say. A system message that
-      // was empty to begin with is still forwarded, exactly as 0.1.1 rendered it — nothing
-      // was stripped from it, so nothing about it is this module's to drop.
-      if (body.length === 0 && text.length !== 0) continue
-      blocks.push([SYSTEM_OPEN, body, SYSTEM_CLOSE].join("\n"))
+      const content = message.content
+      // Deferred: the strip and the note are read by the seed alone (§3.2).
+      blocks.push({
+        render: () => {
+          const text = typeof content === "string" ? content : textOf(content).join("\n")
+          const forwarded = sources === undefined ? text : stripLoadedInstructions(text, sources)
+          const body = note === undefined ? forwarded : forwarded.length === 0 ? note : `${note}\n${forwarded}`
+          // Everything Vibe already holds: there is nothing left to say. A system message that
+          // was empty to begin with is still forwarded, exactly as 0.1.1 rendered it — nothing
+          // was stripped from it, so nothing about it is this module's to drop.
+          if (body.length === 0 && text.length !== 0) return undefined
+          return [SYSTEM_OPEN, body, SYSTEM_CLOSE].join("\n")
+        },
+      })
       continue
     }
-    const lines = textOf(message.content)
-    if (lines.length === 0) continue
-    blocks.push(block(message.role, lines))
     if (message.role === "user") {
+      const lines = textOf(message.content)
+      if (lines.length === 0) continue
       const text = block("user", lines)
+      blocks.push({ text })
       const images = imagesOf(message.content)
       users.push(text)
       userImages.push(images)
       keys.push(keyOf(text, images))
+      continue
     }
+    const content = message.content
+    const role = message.role
+    // Deferred for the same reason: an answer or a tool result is history the lineage check
+    // never reads.
+    blocks.push({
+      render: () => {
+        const lines = textOf(content)
+        return lines.length === 0 ? undefined : block(role, lines)
+      },
+    })
   }
-  return { seed: [TRANSCRIPT_OPEN, ...blocks, TRANSCRIPT_CLOSE].join("\n"), users, userImages, keys }
+  let seed: string | undefined
+  return {
+    get seed(): string {
+      // The tags alone make a non-empty seed, so `undefined` is the only "not built yet".
+      if (seed === undefined) {
+        const lines = [TRANSCRIPT_OPEN]
+        for (const part of blocks) {
+          const line = part.render?.() ?? part.text
+          if (line !== undefined) lines.push(line)
+        }
+        lines.push(TRANSCRIPT_CLOSE)
+        seed = lines.join("\n")
+      }
+      return seed
+    },
+    users,
+    userImages,
+    keys,
+  }
 }
 
-/** A later turn: every newly admitted user input, in order, as one text block. */
+/**
+ * The names Vibe runs a prompt's opening command for, lowercased the way it lowercases
+ * them (`.upstream/mistral-vibe/vibe/acp/commands/controller.py:127`). Only the four this
+ * plugin registers are here: `/compact` must stay text, because OpenCode runs its own.
+ */
+const COMMAND_NAMES: ReadonlySet<string> = new Set(VIBE_COMMANDS.map((command) => command.name.toLowerCase()))
+
+/** One line holding `/<name>`, then whatever arguments follow it. */
+const COMMAND_LINE = /^\/(\S+)(?:\s[\s\S]*)?$/
+
+/** The label `textOf` renders for one attachment part; the user typed none of it. */
+const ATTACHMENT_LABEL = /^\[attachment: [^\]\n]*\]$/
+
+/**
+ * The lines a rendered `<user>` block holds: the message's own text, and a label for each
+ * attachment it carried. Absent for anything that is not one of those blocks.
+ */
+function blockLines(rendered: string): ReadonlyArray<string> | undefined {
+  const lines = rendered.split("\n")
+  if (lines[0] !== "<user>" || lines[lines.length - 1] !== "</user>") return undefined
+  return lines.slice(1, -1)
+}
+
+/**
+ * The command line a lone user block opens with, when Vibe will run it (ARCHITECTURE §3.2).
+ *
+ * Vibe executes a command only when the prompt opens with one: it strips the text, takes
+ * the first whitespace-separated token, requires the `/` and looks the name up
+ * (`.upstream/mistral-vibe/vibe/acp/commands/controller.py:123-135`). A rendered `<user>`
+ * block never passes that test, so the one prompt shape that is a command travels as the
+ * bare command line instead.
+ *
+ * Everything else that block rendered to goes with its wrapper. An `[attachment: …]` label
+ * is not an argument any command handler reads, and a second line of text is neither: a
+ * command that took it would be answered with the first line alone and the rest of what
+ * the user typed dropped. Two or more messages delivered together stay wrapped, because
+ * that prompt opens with the first of them and no single line is the whole prompt.
+ */
+export function commandPrompt(users: ReadonlyArray<string>): string | undefined {
+  if (users.length !== 1) return undefined
+  const [line, ...extra] = blockLines(users[0] ?? "") ?? []
+  const command = line?.trim()
+  if (command === undefined) return undefined
+  const name = COMMAND_LINE.exec(command)?.[1]?.toLowerCase()
+  if (name === undefined || !COMMAND_NAMES.has(name)) return undefined
+  // Only what the render added may follow the command: an attachment label is not an
+  // argument a handler reads, and a blank line carries nothing to lose. Anything the user
+  // typed below it would be dropped with the wrapper, so that block stays chat.
+  return extra.every((rest) => rest.trim().length === 0 || ATTACHMENT_LABEL.test(rest.trim())) ? command : undefined
+}
+
+/**
+ * A later turn: every newly admitted user input, in order, as one text block — except a
+ * lone one that is one of Vibe's commands, which is the command line alone, because that
+ * is the only shape Vibe reads as one (`commandPrompt`).
+ */
 export function followUp(users: ReadonlyArray<string>): string {
-  return users.join("\n")
+  return commandPrompt(users) ?? users.join("\n")
 }
 
 /**

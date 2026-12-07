@@ -2,16 +2,18 @@
 //
 // Thin on purpose. It knows how to start a contained child, speak the ACP
 // methods this adapter uses plus Vibe's `_identity/read` and `_account/read`
-// extensions, and answer `session/request_permission` and `elicitation/create`
-// through callbacks the session owns. It decides nothing: no tool is enabled
-// here, no permission is granted here, and no capability is advertised that
-// would let Vibe act through the client (no fs, no terminal; elicitation is a
-// question form only, §4.7).
+// extensions, hear its `_session/retrying` one, and answer
+// `session/request_permission` and `elicitation/create` through callbacks the
+// session owns. It decides nothing: no tool is enabled here, no permission is
+// granted here, and no capability is advertised that would let Vibe act through
+// the client (no fs, no terminal; elicitation is a question form only, §4.7).
 //
-// The two extensions are wire names, not Vibe method names: an ACP extension
-// request must begin with `_`, and the router strips it before Vibe's handler
-// matches the bare name (`vibe/acp/agent.py:1259,1337`). The SDK adds no prefix
-// of its own — `request` sends the string it is given — so it is written here.
+// The extensions are wire names, not Vibe method names: an ACP extension request
+// must begin with `_`, and the router strips it before Vibe's handler matches the
+// bare name (`vibe/acp/agent.py:1259,1337`). Vibe builds the retry notice the
+// same way from the bare `session/retrying` (`vibe/acp/agent.py:478-481`). The
+// SDK adds no prefix of its own — `request` sends the string it is given — so it
+// is written here.
 //
 // The client identity is honest: Vibe reports it upstream, so it is never spoofed.
 
@@ -43,6 +45,16 @@ export interface SessionUpdateNotification {
   readonly update: Record<string, unknown> & { sessionUpdate?: string }
 }
 
+/**
+ * Vibe's `_session/retrying` extension notification (`vibe/acp/agent.py:478-481,905-914`):
+ * the reason it is retrying this turn's model call.
+ */
+export interface RetryingNotification {
+  readonly sessionId: string
+  readonly category: string
+  readonly detail: string
+}
+
 /** What the client tells Vibe about one permission request. */
 export type PermissionAnswer = { readonly optionId: string } | "cancelled"
 
@@ -51,7 +63,14 @@ export interface AcpClientInput {
   readonly args?: readonly string[]
   readonly cwd: string
   readonly env: NodeJS.ProcessEnv
+  /** Windows containment mode (ARCHITECTURE §3.5); absent is the Job Object. */
+  readonly containment?: "job" | "taskkill"
   readonly onUpdate: (notification: SessionUpdateNotification) => void
+  /**
+   * Vibe's own retry notice, while it is retrying this turn's model call. It is an
+   * extension notification, so it is not a `session/update` and carries no update kind.
+   */
+  readonly onRetrying?: (notification: RetryingNotification) => void
   /** Every `session/request_permission`; the answer is an option id or a cancel. */
   readonly onPermission: (params: PermissionRequest) => Promise<PermissionAnswer>
   /**
@@ -60,7 +79,11 @@ export interface AcpClientInput {
    * advertised and the request is refused.
    */
   readonly onElicitation?: (request: CreateElicitationRequest, signal: AbortSignal) => Promise<CreateElicitationResponse>
-  /** Whether `initialize` advertises form elicitation (`elicitation.form`). */
+  /**
+   * Whether `initialize` advertises form elicitation (`elicitation.form`). A
+   * caller that discovers its form surface while the child boots sets it with
+   * `advertiseElicitation` before the handshake.
+   */
   readonly elicitation?: boolean
   readonly seam?: SpawnSeam
   /** The instance that owns this child; `process.stopAll(owner)` stops only its own. */
@@ -121,11 +144,24 @@ export class AcpClient {
   /** What this runtime said it takes; text only until `initialize` says otherwise. */
   private runtime: RuntimeCapabilities = TEXT_ONLY
 
+  private readonly child: ChildProcess
+  private readonly job?: { active(): number | undefined; terminate(): void }
+  /**
+   * Whether `initialize` advertises form elicitation (§4.7). Settable until the
+   * handshake, because the form surface is discovered while the child boots; a
+   * runtime that refuses the unstable capability clears it again.
+   */
+  private elicitation: boolean
+
   private constructor(
-    private readonly child: ChildProcess,
-    private readonly job: { active(): number | undefined; terminate(): void } | undefined,
-    private readonly elicitation: boolean,
-  ) {}
+    child: ChildProcess,
+    job: { active(): number | undefined; terminate(): void } | undefined,
+    elicitation: boolean,
+  ) {
+    this.child = child
+    this.job = job
+    this.elicitation = elicitation
+  }
 
   /**
    * Starts the child and connects. The child is already contained when this
@@ -136,10 +172,11 @@ export class AcpClient {
     const spawned = spawn(
       {
         binary: input.binary,
-        ...(input.args ? { args: input.args } : {}),
+        ...(input.args ? { args: input.args } : undefined),
         cwd: input.cwd,
         env: input.env,
-        ...(input.owner === undefined ? {} : { owner: input.owner }),
+        containment: input.containment,
+        ...(input.owner === undefined ? undefined : { owner: input.owner }),
       },
       input.seam ?? {},
     )
@@ -195,6 +232,19 @@ export class AcpClient {
       .onNotification("session/update", ({ params }) => {
         input.onUpdate(params as unknown as SessionUpdateNotification)
       })
+      // Vibe's retry notice is an extension method, not one the protocol defines, so the
+      // SDK has no spec for it: it dispatches by exact wire name and needs the parser a
+      // custom method is registered with, or the notification is dropped unread.
+      .onNotification(
+        "_session/retrying",
+        (params) => {
+          // SAFETY: Vibe sends this notice as three strings (`vibe/acp/agent.py:905-914`),
+          // and the SDK hands an unregistered method's params through unread, so this is
+          // the boundary that names the shape they have.
+          return params as RetryingNotification
+        },
+        ({ params }) => input.onRetrying?.(params),
+      )
 
     client.connection = app.connect(ndJsonStream(writable, readable)) as unknown as Connection
     child.once("exit", () => {
@@ -202,6 +252,18 @@ export class AcpClient {
       // child left behind, and it is guarded by client identity there.
       client.exitHandler?.()
       client.connection.close(new Error("vibe-acp exited"))
+    })
+    // A runtime can close the ACP stream and stay alive — a denied or closed stdout leaves
+    // exactly that — and this connection never reopens: every later request is rejected on
+    // a stream that is gone, so a reused child fails every turn from there on. The owner
+    // hears about the close the way it hears about an exit, retires this child, and the next
+    // turn spawns one and reopens the session with `session/load` (§3.1).
+    //
+    // Both signals can fire for one end: the exit handler closes the connection, which
+    // resolves `closed`. The handler is guarded by client identity in the owner, so the
+    // second call is a no-op, and a discovery client registers none at all.
+    void client.connection.closed.then(() => {
+      client.exitHandler?.()
     })
     return client
   }
@@ -217,18 +279,47 @@ export class AcpClient {
   }
 
   async initialize(): Promise<RuntimeCapabilities> {
-    const answer = await this.request("initialize", {
-      protocolVersion: PROTOCOL_VERSION,
-      // No fs and no terminal: Vibe reaches the workspace only through its own
-      // contained tools (ARCHITECTURE §3.1). Form elicitation is advertised only
-      // when this activation has OpenCode's own form surface to show it in
-      // (§4.7), so Vibe's `ask_user_question` is enabled without a second UI.
-      clientCapabilities: this.elicitation ? { elicitation: { form: {} } } : {},
-      clientInfo: CLIENT_INFO,
-    })
+    let answer: unknown
+    try {
+      answer = await this.request("initialize", {
+        protocolVersion: PROTOCOL_VERSION,
+        // No fs and no terminal: Vibe reaches the workspace only through its own
+        // contained tools (ARCHITECTURE §3.1). Form elicitation is advertised only
+        // when this activation has OpenCode's own form surface to show it in
+        // (§4.7), so Vibe's `ask_user_question` is enabled without a second UI.
+        clientCapabilities: this.elicitation ? { elicitation: { form: {} } } : {},
+        clientInfo: CLIENT_INFO,
+      })
+    } catch (error) {
+      // `elicitation` is UNSTABLE in ACP: a runtime whose schema does not carry it
+      // can refuse the handshake outright. One retry without it keeps the session
+      // usable — `question` stays on the host-tool bridge (§4.6) — instead of
+      // failing an activation over a capability this runtime never heard of.
+      if (!this.elicitation) throw error
+      this.elicitation = false
+      answer = await this.request("initialize", {
+        protocolVersion: PROTOCOL_VERSION,
+        clientCapabilities: {},
+        clientInfo: CLIENT_INFO,
+      })
+    }
     // The runtime's own answer decides what a prompt may carry (ARCHITECTURE §3.2).
     this.runtime = capabilitiesOf(answer)
     return this.runtime
+  }
+
+  /**
+   * Chooses whether this child's handshake advertises `elicitation.form`, and
+   * answers whether it did. False after a runtime refused the capability: that
+   * session has no native question tool, so its host `question` stays bridged.
+   */
+  advertiseElicitation(on: boolean): void {
+    this.elicitation = on
+  }
+
+  /** Whether this child's `initialize` advertised `elicitation.form` (§4.7). */
+  elicitationOn(): boolean {
+    return this.elicitation
   }
 
   /** What this child advertises; `initialize` must have run first. */
@@ -380,7 +471,17 @@ export interface ConfigOption {
   /** ACP's `thought_level`, `model`, `mode`, … (`@agentclientprotocol/sdk` v1 schema). */
   readonly category?: string
   readonly currentValue?: unknown
-  readonly options?: ReadonlyArray<{ readonly value?: string; readonly name?: string }>
+  readonly options?: ReadonlyArray<{
+    readonly value?: string
+    readonly name?: string
+    /**
+     * ACP's per-value extension bag, unvalidated: Vibe puts a model's own thinking levels
+     * here (`thinking_levels`), so they are readable without switching to it
+     * (vibe/acp/utils.py:190-208). The names are another process's input, so a reader
+     * tells a name from whatever else arrives.
+     */
+    readonly _meta?: { readonly thinking_levels?: readonly unknown[] }
+  }>
 }
 
 /**
@@ -412,6 +513,9 @@ function translate(method: string, error: unknown, stderr = ""): Error {
   const suffix = text.length === 0 ? "" : `: ${text}`
   const detail = stderr.length === 0 ? "" : ` [stderr: ${stderr}]`
   const wrapped = new Error(sanitize(`vibe-acp ${method} failed${suffix}${detail}`, 1_200))
-  if (value?.code !== undefined) Object.assign(wrapped, { code: value.code, data: value.data })
+  // The code is what `PRE_ADMISSION` and `refusedBeforeAdmission` read to decide whether a
+  // turn ran. `error.data` is read by nothing, and the ACP SDK notes it can carry MCP
+  // environment and header values, so it is never copied into an Error the host keeps.
+  if (value?.code !== undefined) Object.assign(wrapped, { code: value.code })
   return wrapped
 }

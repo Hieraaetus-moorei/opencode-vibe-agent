@@ -16,6 +16,7 @@ import type {
   ElicitationPropertySchema,
   ElicitationSchema,
   EnumOption,
+  MultiSelectItems,
 } from "@agentclientprotocol/sdk"
 import type { FormMetadata } from "@opencode/client"
 import type { Form } from "@opencode/schema/form"
@@ -33,18 +34,22 @@ export type MappedElicitation =
   | { readonly kind: "refuse"; readonly reason: string }
 
 /**
- * A free-text answer is the one shape that can carry a secret. OpenCode's own
- * ACP elicitation refuses those rather than turning a question dock into a
- * credential prompt; this mapper does the same. A choice with a secret-like
- * label is still shown, but without the free-text option, because selecting a
- * label cannot disclose a secret.
+ * The one secret this mapper refuses, and the only evidence it accepts: a free
+ * text property that declares `format: "password"`. ACP reserves no such format
+ * (`StringFormat` is `email`, `uri`, `date`, `date-time` plus open values), so a
+ * sender that means "secret" says so here; nothing is inferred from the words in
+ * a key, title, description or option label. Guessing declined real questions —
+ * "What token budget should I stay under?" became a denial with no reason — and
+ * a question dock is not where a credential belongs anyway.
  */
-const CREDENTIAL = /password|passphrase|secret|token|api[_ -]?key|credential|private[_ -]?key/i
+const PASSWORD_FORMAT = "password"
 
 export function mapElicitation(request: CreateElicitationRequest): MappedElicitation {
   if (request.mode !== "form") {
     return { kind: "refuse", reason: `the ${String(request.mode)} elicitation mode is not supported` }
   }
+  // SAFETY: every form elicitation carries `requestedSchema`; the union models the URL
+  // variant, which this mode check has already excluded.
   const schema = (request as { readonly requestedSchema?: ElicitationSchema }).requestedSchema
   if (schema === undefined || schema === null) {
     return { kind: "refuse", reason: "the form elicitation carries no schema" }
@@ -60,20 +65,21 @@ export function mapElicitation(request: CreateElicitationRequest): MappedElicita
   const required = new Set(schema.required ?? [])
   const fields: Form.Field[] = []
   for (const [key, property] of Object.entries(properties)) {
+    if (declaresPassword(property)) {
+      return { kind: "refuse", reason: `the property ${JSON.stringify(key)} declares a password format` }
+    }
     const field = mapField(key, property, required.has(key))
     if (field === undefined) {
       return { kind: "refuse", reason: `the property ${JSON.stringify(key)} has no form field` }
     }
-    fields.push(withoutSecretCustom(field))
-  }
-  if (fields.some(collectsSecret)) {
-    return { kind: "refuse", reason: "the elicitation asks for a secret in a free-text field" }
+    fields.push(field)
   }
 
   const question = fields.every((field) => field.type === "string" || field.type === "multiselect")
   const metadata: FormMetadata = { kind: question ? "question" : "mcp-elicitation" }
-  if (typeof schema.description === "string" && schema.description.length > 0) {
-    metadata.message = schema.description
+  const footer = textOf(schema.description)
+  if (footer !== undefined) {
+    metadata.message = footer
   }
   return {
     kind: "form",
@@ -110,24 +116,32 @@ function mapField(
   property: ElicitationPropertySchema,
   required: boolean,
 ): Form.Field | undefined {
-  const title = typeof property.title === "string" && property.title.length > 0 ? property.title : key
-  const description = typeof property.description === "string" ? property.description : undefined
+  // Vibe builds one property per question as `title: header or None` and
+  // `description: question` (`vibe/acp/agent.py:299-326`), so a question the model
+  // gave no header for has only its text. That text is the field's label: falling
+  // back to the property key showed the user `q0` instead of the question.
+  const labels = labelsOf(property)
+  const header = labels.title
+  const question = labels.description
+  const title = header ?? question ?? key
+  // The text is the label when there is no header, so it is not repeated below it.
+  const description = header === undefined ? undefined : question
   const base = {
     key,
     title,
-    ...(description === undefined ? {} : { description }),
-    ...(required ? { required: true } : {}),
+    ...(description === undefined ? undefined : { description }),
+    ...(required ? { required: true } : undefined),
   }
   switch (property.type) {
     case "string": {
-      const string = propertyOf(property, "string")
+      const string = propertyOf<"string">(property)
       const options = optionsOf(string)
       const format = formatOf(string.format)
       const constraints = {
-        ...(format === undefined ? {} : { format }),
-        ...(string.minLength === null || string.minLength === undefined ? {} : { minLength: string.minLength }),
-        ...(string.maxLength === null || string.maxLength === undefined ? {} : { maxLength: string.maxLength }),
-        ...(string.pattern === null || string.pattern === undefined ? {} : { pattern: string.pattern }),
+        ...(format === undefined ? undefined : { format }),
+        ...(string.minLength === null || string.minLength === undefined ? undefined : { minLength: string.minLength }),
+        ...(string.maxLength === null || string.maxLength === undefined ? undefined : { maxLength: string.maxLength }),
+        ...(string.pattern === null || string.pattern === undefined ? undefined : { pattern: string.pattern }),
       }
       if (options !== undefined && options.length > 0) {
         return { ...base, ...constraints, type: "string", options, custom: true }
@@ -137,11 +151,11 @@ function mapField(
         ...constraints,
         type: "string",
         custom: true,
-        ...(string.default === null || string.default === undefined ? {} : { default: string.default }),
+        ...(string.default === null || string.default === undefined ? undefined : { default: string.default }),
       }
     }
     case "array": {
-      const array = propertyOf(property, "array")
+      const array = propertyOf<"array">(property)
       const options = optionsOfItems(array.items)
       if (options === undefined || options.length === 0) return undefined
       return {
@@ -150,41 +164,64 @@ function mapField(
         options,
         custom: true,
         minItems: required ? Math.max(1, array.minItems ?? 0) : (array.minItems ?? undefined),
-        ...(array.maxItems === null || array.maxItems === undefined ? {} : { maxItems: array.maxItems }),
-        ...(array.default === null || array.default === undefined ? {} : { default: array.default }),
+        ...(array.maxItems === null || array.maxItems === undefined ? undefined : { maxItems: array.maxItems }),
+        ...(array.default === null || array.default === undefined ? undefined : { default: array.default }),
       }
     }
     case "number": {
-      const number = propertyOf(property, "number")
+      const number = propertyOf<"number">(property)
       return {
         ...base,
         type: "number",
-        ...(number.minimum === null || number.minimum === undefined ? {} : { minimum: number.minimum }),
-        ...(number.maximum === null || number.maximum === undefined ? {} : { maximum: number.maximum }),
-        ...(number.default === null || number.default === undefined ? {} : { default: number.default }),
+        ...(number.minimum === null || number.minimum === undefined ? undefined : { minimum: number.minimum }),
+        ...(number.maximum === null || number.maximum === undefined ? undefined : { maximum: number.maximum }),
+        ...(number.default === null || number.default === undefined ? undefined : { default: number.default }),
       }
     }
     case "integer": {
-      const integer = propertyOf(property, "integer")
+      const integer = propertyOf<"integer">(property)
       return {
         ...base,
         type: "integer",
-        ...(integer.minimum === null || integer.minimum === undefined ? {} : { minimum: integer.minimum }),
-        ...(integer.maximum === null || integer.maximum === undefined ? {} : { maximum: integer.maximum }),
-        ...(integer.default === null || integer.default === undefined ? {} : { default: integer.default }),
+        ...(integer.minimum === null || integer.minimum === undefined ? undefined : { minimum: integer.minimum }),
+        ...(integer.maximum === null || integer.maximum === undefined ? undefined : { maximum: integer.maximum }),
+        ...(integer.default === null || integer.default === undefined ? undefined : { default: integer.default }),
       }
     }
     case "boolean": {
-      const boolean = propertyOf(property, "boolean")
+      const boolean = propertyOf<"boolean">(property)
       return {
         ...base,
         type: "boolean",
-        ...(boolean.default === null || boolean.default === undefined ? {} : { default: boolean.default }),
+        ...(boolean.default === null || boolean.default === undefined ? undefined : { default: boolean.default }),
       }
     }
     default:
       return undefined
   }
+}
+
+/**
+ * The label fields every ACP property variant declares. Read through this slice because
+ * one variant of the union is open (`[key: string]: unknown`), which makes the shared
+ * `title`/`description` unknown to the compiler even though every variant carries them.
+ */
+interface PropertyLabels {
+  readonly title?: string | null
+  readonly description?: string | null
+}
+
+/** The same two fields once read as text: absent and empty are both "no text". */
+interface Labels {
+  readonly title?: string | undefined
+  readonly description?: string | undefined
+}
+
+function labelsOf(property: ElicitationPropertySchema): Labels {
+  // SAFETY: `title` and `description` are optional plain text on every variant of
+  // `ElicitationPropertySchema`; only the open variant hides that from the compiler.
+  const labels = property as PropertyLabels
+  return { title: textOf(labels.title), description: textOf(labels.description) }
 }
 
 function formatOf(value: string | null | undefined): "email" | "uri" | "date" | "date-time" | undefined {
@@ -193,9 +230,9 @@ function formatOf(value: string | null | undefined): "email" | "uri" | "date" | 
 
 function propertyOf<T extends ElicitationPropertySchema["type"]>(
   property: ElicitationPropertySchema,
-  type: T,
 ): Extract<ElicitationPropertySchema, { type: T }> {
-  // SAFETY: the caller switches on the same discriminant, so the variant is the one named.
+  // SAFETY: the caller names the variant it already switched on, so the discriminant it
+  // reads next is that variant's own.
   return property as Extract<ElicitationPropertySchema, { type: T }>
 }
 
@@ -212,9 +249,13 @@ function optionsOf(property: {
   return undefined
 }
 
-function optionsOfItems(items: unknown): Form.Option[] | undefined {
-  if (typeof items !== "object" || items === null) return undefined
-  const record = items as { readonly anyOf?: readonly EnumOption[] | null; readonly enum?: readonly string[] | null }
+function optionsOfItems(items: MultiSelectItems): Form.Option[] | undefined {
+  // SAFETY: a multi-select's items are either titled options (`anyOf`) or plain strings
+  // (`enum`); the union's open variant carries neither, and yields no options below.
+  const record = items as {
+    readonly anyOf?: readonly EnumOption[] | null
+    readonly enum?: readonly string[] | null
+  }
   if (Array.isArray(record.anyOf)) {
     return record.anyOf.map((option: EnumOption) => ({ value: option.const, label: option.title }))
   }
@@ -232,33 +273,16 @@ function withoutCustom(field: Form.Field): Form.Field {
   return field
 }
 
-/**
- * A secret-like choice keeps its labels but loses the free-text escape hatch.
- * A free-text string has no labels to choose from, so removing `custom` would
- * not remove the text box; that shape is refused in `collectsSecret` instead.
- */
-function withoutSecretCustom(field: Form.Field): Form.Field {
-  const select =
-    field.type === "multiselect" ||
-    (field.type === "string" && field.options !== undefined && field.options.length > 0)
-  if (select && field.custom === true && credentialLike(field)) {
-    return { ...field, custom: false }
-  }
-  return field
+/** Whether this property says, structurally, that it collects a credential. */
+function declaresPassword(property: ElicitationPropertySchema): boolean {
+  if (property.type !== "string") return false
+  // `StringFormat` reserves four values and accepts others, so the wire can carry a
+  // format this SDK's union does not name; reading it as text is what makes the check
+  // honest rather than vacuous.
+  return String(propertyOf<"string">(property).format) === PASSWORD_FORMAT
 }
 
-function collectsSecret(field: Form.Field): boolean {
-  if (field.type === "boolean") return false
-  if ((field.type === "string" || field.type === "multiselect") && field.custom !== true) return false
-  return credentialLike(field)
-}
-
-function credentialLike(field: Form.Field): boolean {
-  const labels =
-    field.type === "string" || field.type === "multiselect"
-      ? (field.options ?? []).map((option) => option.label)
-      : []
-  return [field.key, field.title, field.description, ...labels].some(
-    (text) => typeof text === "string" && CREDENTIAL.test(text),
-  )
+/** A non-empty string value, or `undefined` when the wire carried no usable text. */
+function textOf(value: string | null | undefined): string | undefined {
+  return value === null || value === undefined || value.length === 0 ? undefined : value
 }

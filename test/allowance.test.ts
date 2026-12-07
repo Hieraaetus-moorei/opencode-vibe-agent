@@ -156,3 +156,28 @@ describe("A3 the gate runs before any prompt", () => {
     await h.dispose()
   })
 })
+
+describe("the two reads are independent", () => {
+  // §5's gate asks two questions that do not depend on each other: who the account is, and
+  // what allowance the session's active model runs on. The fixture holds the first answer
+  // until the second request arrives, so a client that asks them one after the other learns
+  // that from the wire instead of from a clock: the hold expires and is logged, and the turn
+  // fails on the fact rather than on a timeout.
+  test("identity and account are read together, in that order", async () => {
+    const h = harness({ holdIdentityUntilAccount: true, turns: [[{ text: "ok" }]] })
+    const result = await h.settle({ prompt: userPrompt("go") })
+
+    expect(result.error).toBeUndefined()
+    // The order the runtime reads them in is unchanged: identity first, then account.
+    const reads = h
+      .entries("recv")
+      .map((entry) => String(entry.method))
+      .filter((method) => method === "_identity/read" || method === "_account/read")
+    expect(reads).toEqual(["_identity/read", "_account/read"])
+    // The first answer waited for the second request, never for its own hold to expire.
+    expect(h.entries("identity-released")).toHaveLength(1)
+    expect(h.entries("identity-hold-timeout")).toHaveLength(0)
+    expect(h.prompts()).toHaveLength(1)
+    await h.dispose()
+  })
+})

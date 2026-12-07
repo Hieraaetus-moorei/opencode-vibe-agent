@@ -18,11 +18,13 @@
 import { randomUUID } from "node:crypto"
 import { fileURLToPath } from "node:url"
 import { Model, Plugin, Provider } from "@opencode/plugin/effect"
-import { Effect, Stream } from "effect"
+import { Cause, Effect, Exit, Stream, type Scope } from "effect"
 import {
   AGENT_HEADER,
+  commandText,
   DEFAULT_APPROVAL_MODE,
   decideHostTools,
+  INBOX_EVENTS,
   KIND_HEADER,
   PACKAGE_NAME,
   PLUGIN_ID,
@@ -31,9 +33,14 @@ import {
   PROVIDER_PACKAGE,
   ROUTE_HEADER,
   STORAGE_CATALOG,
+  VIBE_COMMANDS,
   VIBE_NOT_INSTALLED,
   VIBE_OUTDATED,
   WAKE_CHANNEL,
+  PRESTART_REFUSAL,
+  CONTAINMENT_REFUSAL,
+  isContainment,
+  isPrestart,
   type HostToolsDecision,
 } from "./config.ts"
 import {
@@ -42,8 +49,8 @@ import {
   type SessionStore,
 } from "./acp/sessions.ts"
 import type { BridgeOptions } from "./acp/bridge.ts"
-import { connectOpenCodeForms, type FormsConnection } from "./acp/forms.ts"
-import { discover, strongest, type CatalogModel } from "./catalog.ts"
+import { formSource } from "./acp/forms.ts"
+import { discover, strongest, type CatalogModel, type Discovery } from "./catalog.ts"
 import { VibeLanguageModel } from "./model/language-model.ts"
 import { readLimits } from "./model/limits.ts"
 import { sanitize } from "./redact.ts"
@@ -52,7 +59,9 @@ import {
   canonicalPath,
   locateNode,
   resolveRuntime,
+  type Runtime,
   type RuntimeFailure,
+  type RuntimeResolution,
 } from "./runtime/locate.ts"
 import { register, retire } from "./runtime/router.ts"
 
@@ -65,6 +74,10 @@ interface CatalogCache {
   readonly image?: boolean
   /** The shape this plugin wrote; a cache from another shape is re-discovered. */
   readonly v?: number
+  /** The runtime that discovered it: another install serves another catalogue (§3.7). */
+  readonly binary?: string
+  /** The version that runtime reported, when it reported one. */
+  readonly version?: string
 }
 
 /** How long a cached catalogue is trusted before discovery runs again. */
@@ -74,17 +87,27 @@ const CATALOG_TTL_MS = 6 * 60 * 60 * 1000
  * Bumped whenever what a catalogue entry holds changes. A cache written by an
  * older plugin carries no limits and no default effort, and serving it would keep
  * publishing the old values for six hours.
+ *
+ * 5: the row names the runtime that discovered it, so another install's catalogue is
+ * never served for this one.
  */
-const CATALOG_VERSION = 4
+const CATALOG_VERSION = 5
 
 export default Plugin.define({
   id: PLUGIN_ID,
   effect: (ctx) =>
     Effect.gen(function* () {
       const options = ctx.options as Record<string, unknown>
+      // An option that cannot name a runtime is reported before anything is looked up: a
+      // fallback to `VIBE_ACP_PATH` or `PATH` would run an install the operator did not
+      // point at, and look like a working setup (§3.1, README "Options").
+      const refused = optionFailure(options)
       // The `--version` probe runs inside Effect.promise: awaited, never blocking the
       // host's event loop while the runtime answers.
-      const resolved = yield* Effect.promise(() => resolveRuntime({ binary: stringOption(options.binary) }))
+      const resolved: RuntimeResolution =
+        refused === undefined
+          ? yield* Effect.promise(() => resolveRuntime({ binary: stringOption(options.binary) }))
+          : refused
       // One line per activation, before anything else can fail: which runtime this
       // process runs on, or why there is none. A support report starts with this line.
       console.error(
@@ -98,6 +121,25 @@ export default Plugin.define({
       const binary = resolved.runtime?.binary
       const args = argsOption(options.args)
       const env = process.env
+      // The spare is on unless the option says otherwise; a value that is neither absent
+      // nor a boolean fails activation here, before any child is started on its strength.
+      const raw = options.prestart
+      if (!isPrestart(raw)) throw new Error(PRESTART_REFUSAL)
+      const prestart = raw ?? true
+      // Windows containment (ARCHITECTURE §3.5): absent is the Job Object, and a child
+      // that cannot be assigned to one is refused. `"taskkill"` is the explicit opt-in
+      // to a job-less spawn, read and validated before any child is started on it. What
+      // it gives up is a Windows guarantee, so only a Windows host is told about it;
+      // POSIX ignores the option and keeps its process group.
+      const rawContainment = options.containment
+      if (!isContainment(rawContainment)) throw new Error(CONTAINMENT_REFUSAL)
+      const containment = rawContainment ?? "job"
+      if (containment === "taskkill" && process.platform === "win32") {
+        console.error(
+          "[vibe-agent] containment.taskkill the Windows Job Object is skipped, so kill-on-close is not available " +
+            "and a child orphaned by a host crash is not cleaned up",
+        )
+      }
 
       // The host's storage domain is Effect-based; the session registry is plain
       // promises, so this is the one adapter between them.
@@ -130,21 +172,21 @@ export default Plugin.define({
         bridge === undefined ? undefined : decision.mode === "allow" ? [...decision.tools] : []
       // The question surface (§4.7). It is this host's own form API, not a second
       // server: the pid check keeps a form from being created in another process's
-      // database. A failure is a logged disable, and `question` stays bridged.
-      const forms = yield* Effect.promise(() =>
-        connectOpenCodeForms({ hostPID: process.pid }).catch(
-          (error: unknown): FormsConnection => ({
-            disabled: error instanceof Error ? error.message : String(error),
-          }),
-        ),
-      )
-      if (forms.disabled !== undefined) {
-        console.error(`[vibe-agent] elicitation.disabled ${forms.disabled}`)
-      } else {
-        console.error("[vibe-agent] elicitation.ready host form surface")
-      }
+      // database. Discovery starts here, beside the activation, and is awaited only by
+      // the handshake of a child — never before the spare's spawn, so a slow host
+      // service cannot delay the runtime's cold start (ARCHITECTURE §3.1).
+      const forms = formSource({ hostPID: process.pid })
+      // One line, from the first answer, without holding activation on it. A failure
+      // is a logged disable and `question` stays bridged.
+      void forms().then((surface) => {
+        console.error(
+          surface.forms === undefined
+            ? `[vibe-agent] elicitation.disabled ${surface.disabled ?? "no form surface was found"}`
+            : "[vibe-agent] elicitation.ready host form surface",
+        )
+      })
       const sessions = new Sessions({
-        launcher: { binary, args, env },
+        launcher: { binary, args, env, containment },
         store,
         // Opt-in diagnostics: lifecycle notes (ids, reasons, outcomes; never content)
         // on stderr, which OpenCode's server log captures.
@@ -155,9 +197,10 @@ export default Plugin.define({
         // The public Effect assertion: the session owns the fiber that runs it.
         assert: (input) =>
           ctx.permission.assert(input as unknown as Parameters<typeof ctx.permission.assert>[0]),
-        ...(hostTools === undefined ? {} : { hostTools }),
-        ...(bridge === undefined ? {} : { bridge }),
-        ...(forms.forms === undefined ? {} : { forms: forms.forms }),
+        ...(hostTools === undefined ? undefined : { hostTools }),
+        ...(bridge === undefined ? undefined : { bridge }),
+        forms,
+        containment,
         // The permission surface, used only to reject the one request an unattended ask
         // for a bridged tool published, as soon as it is published.
         ...(bridge === undefined
@@ -170,7 +213,7 @@ export default Plugin.define({
                       sessionID,
                       requestID,
                       decision,
-                      ...(message === undefined ? {} : { message }),
+                      ...(message === undefined ? undefined : { message }),
                     } as unknown as Parameters<typeof ctx.permission.reply>[0]),
                   )
                 },
@@ -224,7 +267,8 @@ export default Plugin.define({
       // A placeholder catalogue is never read from the cache and never written to it:
       // the cache belongs to a runtime that exists, and a failed resolution must not
       // overwrite what a working install discovered.
-      const cached = resolved.runtime === undefined ? undefined : yield* Effect.promise(() => readCache(ctx))
+      const runtime = resolved.runtime
+      const cached = runtime === undefined ? undefined : yield* Effect.promise(() => readCache(ctx, runtime))
       let catalog: CatalogModel[] = resolved.runtime === undefined ? placeholders(resolved) : [...(cached?.models ?? [])]
       // What this runtime accepts, as its own `initialize` reported it. A cache
       // written before the flag existed is text-only until discovery runs again.
@@ -239,6 +283,14 @@ export default Plugin.define({
           } as unknown as Provider.Info,
           models: catalog.map((model) => modelInfo(model, image)) as unknown as Model.Info[],
         })
+      })
+
+      // Vibe's commands, listed as `/vibe-<name>` beside OpenCode's own (README).
+      yield* registerCommands(ctx.command, {
+        // SAFETY: the command submits the session id it was invoked with, unchanged; the
+        // host brands that id itself, and nothing here invents one.
+        prompt: (input) =>
+          ctx.session.prompt(input as unknown as Parameters<typeof ctx.session.prompt>[0]).pipe(Effect.asVoid),
       })
 
       yield* ctx.aisdk.hook(
@@ -311,80 +363,124 @@ export default Plugin.define({
               Effect.catchCause(() => Effect.void),
             ),
         )
+      }
 
-        // The wake channel (§3.9): a subagent background notification is enqueued
-        // on the bus before the request that carries it is built, and the ids
-        // cannot travel in the prompt itself — core strips them — so the
-        // `context` hook intersects the pending set with the request's message
-        // ids and publishes them as a provider option the model reads back in
-        // `doStream`. With the bridge off neither hook nor subscription exists.
-        yield* ctx.session.hook(
-          "context",
-          (event) =>
-            Effect.sync(() => {
-              const ids = sessions.wakeIdsFor(
-                event.sessionID,
-                event.messages.map((message) => message.id),
-              )
-              if (ids.length > 0) event.options[WAKE_CHANNEL] = { notifications: ids }
-            }),
-          { providerID: PROVIDER_ID },
-        )
-        yield* Effect.forkScoped(
-          ctx.event
-            .subscribe({ types: ["session.inbox.enqueued"] })
-            .pipe(
-              Stream.runForEach((event) =>
-                Effect.promise(async () => {
-                  const data = (event as { data?: unknown }).data
-                  if (data !== undefined) sessions.inboxEnqueued(data)
-                }),
-              ),
-              Effect.catchCause(() => Effect.void),
+      // The `context` hook is not the bridge's: the request's message ids are what keep
+      // a steer from cancelling the turn its own message starts, because the host
+      // publishes an inbox event for every prompt and the inbox id is the message id
+      // (§3.5). The wake publication inside it stays the bridge's (§3.9): a subagent
+      // background notification is enqueued on the bus before the request that carries
+      // it is built, and the ids cannot travel in the prompt itself — core strips them —
+      // so the intersection of the pending set with those ids is published as a provider
+      // option the model reads back in `doStream`. With the bridge off nothing is
+      // tracked and no option is written.
+      yield* ctx.session.hook(
+        "context",
+        (event) =>
+          Effect.sync(() => {
+            const ids = event.messages.map((message) => message.id)
+            sessions.requestIds(
+              event.sessionID,
+              ids.filter((id): id is string => id !== undefined),
+            )
+            if (!hostBridge) return
+            const wakes = sessions.wakeIdsFor(event.sessionID, ids)
+            if (wakes.length > 0) event.options[WAKE_CHANNEL] = { notifications: wakes }
+          }),
+        { providerID: PROVIDER_ID },
+      )
+      // Every inbox event decides something for a running turn: an enqueue is a steer or a
+      // wake, a delivery change can promote a queued message into a steer, and a
+      // cancellation withdraws both a steer the turn recorded before Vibe started it and a
+      // notification id no request carried yet (§3.5, §3.9).
+      yield* Effect.forkScoped(
+        ctx.event
+          .subscribe({ types: INBOX_EVENTS })
+          .pipe(
+            Stream.runForEach((event) =>
+              Effect.promise(async () => {
+                const data = (event as { data?: unknown }).data
+                if (data !== undefined) sessions.inboxEvent(event.type, data)
+              }),
             ),
-        )
+            Effect.catchCause(() => Effect.void),
+          ),
+      )
+
+      // The pre-started spare (§3.1): one idle child warmed for this location's directory,
+      // so a session's first turn is not the one that pays the runtime's boot. A session in
+      // another directory, as a worktree session is, simply spawns its own.
+      const warm = () => {
+        if (prestart) sessions.warm(ctx.location.directory)
       }
 
       // A refresh that starts after teardown must not spawn a child, so the
       // controller is aborted by the finalizer above (which also joins it).
       const refresh = Effect.gen(function* () {
-        if (!binary) return
+        if (runtime === undefined) return
         const discovered = yield* Effect.promise(() =>
           discover({
-            binary,
-            ...(args ? { args } : {}),
+            binary: runtime.binary,
+            ...(args ? { args } : undefined),
             env,
             limits: readLimits({ env }),
             signal: discovery.signal,
           })
-            // A refresh that fails publishes no provider and therefore no route, and
-            // the catch below is silent by design, so these two lines are the only
-            // trace such an activation leaves (ARCHITECTURE §3.7).
+            // A refresh that fails publishes no provider and therefore no route, and the
+            // catch below is silent by design, so this line is the only trace such a
+            // failure leaves (ARCHITECTURE §3.7). It is produced for every error, never
+            // only for the shapes `discoveryFailureLine` names.
             .then((found) => {
               if (found.warning) console.error(`[vibe-agent] discovery.cleanup ${sanitize(found.warning)}`)
               return found
             })
             .catch((error: unknown) => {
-              const line = discoveryFailureLine(error, discovery.signal.aborted)
+              const line = discoveryFailureLog(error, discovery.signal.aborted)
               if (line) console.error(line)
               throw error
             }),
         )
-        if (discovered.models.length === 0) return
-        if (JSON.stringify([discovered.models, discovered.image]) === JSON.stringify([catalog, image])) return
-        catalog = [...discovered.models]
-        image = discovered.image
-        yield* ctx.storage.set(
-          STORAGE_CATALOG,
-          { models: discovered.models, image: discovered.image, fetched: Date.now(), v: CATALOG_VERSION } as never,
+        const next = catalogueRefresh({ discovered, catalog, image, now: Date.now(), runtime })
+        // The case that registers a provider with no model and, until now, said nothing:
+        // a discovery that ran and named none. Activation cannot report it, because there
+        // the same condition is "no cache yet", which is the ordinary first start.
+        if (next === undefined) {
+          console.error(catalogEmptyLine())
+          return
+        }
+        catalog = [...next.row.models]
+        image = next.row.image === true
+        // The row is written whether or not the catalogue moved: it is the cache's own
+        // lifetime being renewed, and a discovery that found no change is still the
+        // evidence that the next six hours need no Python cold start (§3.7).
+        //
+        // Persisting and reloading are what a successful discovery can still fail at, and
+        // the catch around this refresh is silent: an exit keeps the reason, so a failure
+        // reads as one line instead of disappearing (§3.7).
+        const published = yield* Effect.exit(
+          Effect.gen(function* () {
+            yield* ctx.storage.set(STORAGE_CATALOG, next.row as never)
+            if (next.changed) yield* ctx.provider.reload()
+          }),
         )
-        yield* ctx.provider.reload()
+        if (Exit.isFailure(published) && (Cause.hasFails(published.cause) || Cause.hasDies(published.cause))) {
+          console.error(catalogPublishLine(Cause.squash(published.cause)))
+        }
       }).pipe(Effect.catchCause(() => Effect.void))
-      // Only a missing or stale cache is refreshed; a fresh one is served as is.
-      if (!cached || Date.now() - cached.fetched > CATALOG_TTL_MS) yield* Effect.forkScoped(refresh)
+      // Only a missing or stale cache is refreshed; a fresh one is served as is. The spare
+      // starts after that fiber finishes rather than beside it: discovery boots a runtime of
+      // its own, and two Python cold starts at once only make each other slower (§3.1).
+      if (!cached || Date.now() - cached.fetched > CATALOG_TTL_MS) {
+        yield* Effect.forkScoped(warmAfterRefresh(refresh, warm))
+      } else {
+        warm()
+      }
 
     }).pipe(Effect.orDie),
 })
+
+/** The marker every failed discovery carries, and what the empty-reason check measures against. */
+const FAILED = "[vibe-agent] discovery.failed "
 
 /**
  * What a refresh reports when discovery fails (ARCHITECTURE §3.7). A refresh aborted
@@ -398,7 +494,137 @@ export function discoveryFailureLine(error: unknown, stopped: boolean): string |
   if (stopped) return undefined
   const reason = error instanceof Error ? error.message : String(error)
   const cause = (error as { cause?: { message?: string } }).cause?.message
-  return `[vibe-agent] discovery.failed ${sanitize(cause ? `${reason} <- ${cause}` : reason)}`
+  return `${FAILED}${sanitize(cause ? `${reason} <- ${cause}` : reason)}`
+}
+
+/**
+ * The line a failed refresh logs (§3.7), and the only place that decides whether there
+ * is one. A refresh aborted by teardown still reports nothing. Every other failure
+ * reports exactly one line: `discoveryFailureLine` when it can read the cause, and
+ * otherwise a bounded generic line carrying `sanitize(cause, 400)` — a null-prototype
+ * rejection or a throwing `cause`/`toString` must never vanish into the silent catch
+ * around the refresh. A reason that is empty or only whitespace counts as unreadable
+ * too: `new Error("")` would otherwise log `discovery.failed ` and name nothing.
+ */
+export function discoveryFailureLog(cause: unknown, stopped: boolean): string | undefined {
+  if (stopped) return undefined
+  let line: string | undefined
+  try {
+    line = discoveryFailureLine(cause, stopped)
+  } catch {
+    // The cause has no readable message or nested `cause`; the fallback's `sanitize`
+    // decides what is printable and never throws in turn.
+    line = undefined
+  }
+  if (line !== undefined && line.slice(FAILED.length).trim().length > 0) return line
+  return `${FAILED}${failureText(cause)}`
+}
+
+/**
+ * The fallback reason, bounded and sanitised, and never empty: a failure whose shape has
+ * nothing printable in it still reports that it happened.
+ */
+function failureText(cause: unknown): string {
+  const text = sanitize(cause, 400).trim()
+  return text.length === 0 ? "no reason reported" : text
+}
+
+/**
+ * The line a refresh logs when discovery ran and named no model (§3.7). It is the case
+ * that registers a provider with an empty model list and no route to any of them, and
+ * the reason activation cannot report it: there the same condition is "no cache yet",
+ * which every fresh start has for a second before the models arrive.
+ */
+export function catalogEmptyLine(): string {
+  return "[vibe-agent] catalog.empty discovery returned no models; the provider keeps the model list it had"
+}
+
+/**
+ * The line a refresh logs when a discovered catalogue could not be persisted or the
+ * provider could not be reloaded (§3.7). Both steps sit inside the refresh's silent
+ * catch, so without this line a catalogue that was found and then dropped leaves the
+ * cache on the previous list with nothing in the host's log to say why.
+ */
+export function catalogPublishLine(cause: unknown): string {
+  return `[vibe-agent] catalog.failed ${sanitize(cause, 400)}`
+}
+
+/**
+ * Warms the spare once the refresh has finished, and only then (ARCHITECTURE §3.1).
+ *
+ * It is `andThen`, not a finalizer on the refresh: a scope's finalizers run in reverse
+ * order, so the fork's interrupt arrives at teardown while the discovery child is still
+ * being waited on. A finalizer would start a spare at that moment — beside the process it
+ * exists not to compete with, and at shutdown, where nothing would adopt it.
+ */
+export function warmAfterRefresh(refresh: Effect.Effect<void>, warm: () => void): Effect.Effect<void> {
+  return refresh.pipe(Effect.andThen(Effect.sync(warm)))
+}
+
+/** What one refresh established, and the row the cache keeps it in. */
+export interface CatalogueRefresh {
+  /** Exactly what `STORAGE_CATALOG` is written with, so the cache and what is served cannot disagree. */
+  readonly row: CatalogCache
+  /** Whether the provider must be reloaded; renewing the row alone publishes nothing new. */
+  readonly changed: boolean
+}
+
+/**
+ * The decision a finished refresh makes (ARCHITECTURE §3.7): write the row, and republish
+ * only when the catalogue or what a prompt may carry moved.
+ *
+ * The row is written on every refresh that established a catalogue, including one that
+ * found no change. `fetched` is the cache's lifetime, and a refresh that leaves it where it
+ * was is a cache that expires after six hours and rediscovers the same runtime on every
+ * activation after that — a Python cold start in front of the spare warm (§3.1). A refresh
+ * that established no model writes nothing: the row would be served for six hours, and
+ * publishing it would leave the provider with no model at all.
+ *
+ * The row also carries the runtime it came from. A `binary` the user repointed, or a
+ * version that changed under the same path, is a different set of models and effort
+ * levels, so its cache is not this activation's to serve.
+ */
+export function catalogueRefresh(input: {
+  readonly discovered: Discovery
+  readonly catalog: readonly CatalogModel[]
+  readonly image: boolean
+  readonly now: number
+  readonly runtime: Runtime
+}): CatalogueRefresh | undefined {
+  if (input.discovered.models.length === 0) return undefined
+  const changed =
+    JSON.stringify([input.discovered.models, input.discovered.image]) !== JSON.stringify([input.catalog, input.image])
+  const row = {
+    models: input.discovered.models,
+    image: input.discovered.image,
+    fetched: input.now,
+    v: CATALOG_VERSION,
+    binary: input.runtime.binary,
+  }
+  const version = input.runtime.version
+  return { row: version === undefined ? row : { ...row, version }, changed }
+}
+
+/**
+ * The catalogue a stored row serves this runtime, or `undefined` when the row is not this
+ * activation's to serve (ARCHITECTURE §3.7): another shape (a build that wrote no limits),
+ * another binary, or another version of the same binary. Anything else is re-discovered,
+ * because a cache is only worth its lifetime while it describes the runtime serving it —
+ * and a runtime whose `--version` does not parse keeps its row, since nothing says the
+ * install moved.
+ */
+export function catalogueFromCache(row: CatalogCache | undefined, runtime: Runtime): CatalogCache | undefined {
+  // Every field is checked here before it is served: a row another build wrote, or a row
+  // from another runtime, is re-discovered instead of trusted.
+  if (!row || !Array.isArray(row.models) || row.v !== CATALOG_VERSION) return undefined
+  if (row.binary !== runtime.binary || row.version !== runtime.version) return undefined
+  return {
+    models: row.models,
+    fetched: typeof row.fetched === "number" ? row.fetched : 0,
+    image: row.image === true,
+    binary: row.binary,
+    version: row.version,
+  }
 }
 
 /**
@@ -423,6 +649,89 @@ export function vetRetry(): (event: { decision: { retry: boolean; delay?: number
     Effect.sync(() => {
       event.decision = { retry: false }
     })
+}
+
+/** What the host hands a command when it runs: the arguments typed after it, and how to deliver it. */
+export interface CommandInvocation {
+  readonly sessionID: string
+  readonly prompt: { readonly text: string }
+  readonly delivery: unknown
+}
+
+/** One command as the host's editor takes it: the name it is listed under, its line, and what it does. */
+export interface CommandEntry {
+  readonly name: string
+  readonly description?: string
+  readonly execute: (input: CommandInvocation) => Effect.Effect<void, unknown>
+}
+
+/** What the editor offered to the callback holds; only `add` is called. */
+export interface CommandDraft {
+  add(entry: CommandEntry): void
+}
+
+/** A registration the plugin never disposes separately: the host's own reload drops it. */
+export interface CommandRegistration {
+  readonly dispose: Effect.Effect<void>
+}
+
+/**
+ * The part of the host's command domain this plugin depends on. Structural on purpose,
+ * the way `SkillDomain` is: the host's editor carries methods this plugin never calls.
+ */
+export interface CommandDomain {
+  readonly transform: (callback: (draft: CommandDraft) => void) => Effect.Effect<CommandRegistration, never, Scope.Scope>
+}
+
+/** What a command submits with: the session it ran in, the command text, and the caller's delivery. */
+export interface CommandSubmission {
+  readonly sessionID: string
+  readonly text: string
+  readonly delivery: unknown
+}
+
+/** The session prompt a command submits through. */
+export interface CommandSubmitter {
+  prompt(input: CommandSubmission): Effect.Effect<unknown, unknown>
+}
+
+/**
+ * Vibe's own slash commands, as the commands OpenCode lists (README "Vibe commands"):
+ * each is registered as `vibe-<name>` and submits `/<name> <args>` into the session it
+ * ran in. The delivery is the one OpenCode chose, unchanged: a steered command cancels
+ * the running turn and a queued one waits, because that is the user's own choice.
+ *
+ * Vibe runs a command only when the prompt starts with `/name`
+ * (`.upstream/mistral-vibe/vibe/acp/commands/controller.py:123-126`), so `followUp` sends a
+ * lone command as the bare command line instead of the `<user>` block every other message
+ * renders to. Two cases still do not arrive as commands: a command as a session's first
+ * message, whose prompt carries the system seed in front of it, and one delivered together
+ * with another message, which is wrapped again with it. Both are answered as chat.
+ */
+export function registerCommands(
+  domain: CommandDomain,
+  session: CommandSubmitter,
+): Effect.Effect<void, never, Scope.Scope> {
+  return domain
+    .transform((draft) => {
+      for (const command of VIBE_COMMANDS) {
+        draft.add({
+          name: `vibe-${command.name}`,
+          description: command.description,
+          execute: (input) =>
+            session
+              .prompt({
+                // The typed text becomes the command; whatever else the invocation carries stays.
+                ...input.prompt,
+                sessionID: input.sessionID,
+                text: commandText(command.name, input.prompt.text),
+                delivery: input.delivery,
+              })
+              .pipe(Effect.asVoid),
+        })
+      }
+    })
+    .pipe(Effect.asVoid)
 }
 
 /** The fields of the public `model.request` hook this plugin reads. */
@@ -483,7 +792,7 @@ export function modelInfo(model: CatalogModel, image = false): Model.Info {
     // merged over these settings.
     settings: {
       mode: DEFAULT_APPROVAL_MODE,
-      ...(effort === undefined ? {} : { thinking: effort }),
+      ...(effort === undefined ? undefined : { thinking: effort }),
     },
   } as unknown as Model.Info
 }
@@ -504,10 +813,59 @@ export function placeholders(failure: RuntimeFailure): CatalogModel[] {
   return [{ id, name, thinking: [] }]
 }
 
-async function readCache(ctx: Plugin.Context): Promise<CatalogCache | undefined> {
-  const value = (await Effect.runPromise(ctx.storage.get(STORAGE_CATALOG))) as CatalogCache | undefined
-  if (!value || !Array.isArray(value.models) || value.v !== CATALOG_VERSION) return undefined
-  return { models: value.models, fetched: typeof value.fetched === "number" ? value.fetched : 0, image: value.image === true }
+async function readCache(ctx: Plugin.Context, runtime: Runtime): Promise<CatalogCache | undefined> {
+  // SAFETY: storage answers the row this plugin wrote under STORAGE_CATALOG, and
+  // `catalogueFromCache` checks every field it reads before any of it is served.
+  const row = (await Effect.runPromise(ctx.storage.get(STORAGE_CATALOG))) as CatalogCache | undefined
+  return catalogueFromCache(row, runtime)
+}
+
+/**
+ * The two options a runtime resolution reads, as the host hands them over. Nothing about
+ * them is assumed: each is checked where it is used.
+ */
+export interface RuntimeOptions {
+  readonly binary?: unknown
+  readonly args?: unknown
+}
+
+/**
+ * A plugin option that cannot name a runtime, as the resolution failure it is
+ * (ARCHITECTURE §3.1, README "Options").
+ *
+ * `binary` is documented as the absolute path of the executable and `args` as a list of
+ * extra arguments. A value of another type used to fall through to `VIBE_ACP_PATH` and
+ * `PATH`, so the operator's own configuration was ignored and some other install ran, with
+ * no sign of it in the log. The report uses the existing soft failure (§2.4, D8): one
+ * placeholder model naming the fix, activation still succeeding, no child started.
+ *
+ * A value that is absent — or null, which a JSON configuration often uses for "no value" —
+ * is not a mistake, and a path that is simply not usable is `locate`'s own failure, which
+ * already names the install command.
+ */
+export function optionFailure(options: RuntimeOptions): RuntimeFailure | undefined {
+  const binary = options.binary
+  if (binary !== undefined && binary !== null && stringOption(binary) === undefined) {
+    return {
+      reason: "missing",
+      error:
+        "vibe-agent: the plugin option `binary` is not a path, so no runtime is used. Set it to the absolute path " +
+        "of the `vibe-acp` executable, or leave it unset so `VIBE_ACP_PATH` and `PATH` are searched, then restart " +
+        "OpenCode. This plugin never downloads a runtime.",
+    }
+  }
+  const args = options.args
+  // What `argsOption` keeps is compared with what the option holds: a list that loses an
+  // entry is a list this build cannot honour in full, so it is reported rather than narrowed.
+  if (args !== undefined && args !== null && !(Array.isArray(args) && (argsOption(args)?.length ?? 0) === args.length)) {
+    return {
+      reason: "missing",
+      error:
+        "vibe-agent: the plugin option `args` is not an array of strings, so no runtime is used. Set it to the extra " +
+        "arguments `vibe-acp` should start with, or leave it unset, then restart OpenCode.",
+    }
+  }
+  return undefined
 }
 
 function stringOption(value: unknown): string | undefined {

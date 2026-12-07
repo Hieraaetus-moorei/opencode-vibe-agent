@@ -8,11 +8,11 @@
 import { describe, expect, test } from "bun:test"
 
 import type { LanguageModelV3FunctionTool } from "@ai-sdk/provider"
-import type { CreateElicitationRequest } from "@agentclientprotocol/sdk"
+import type { CreateElicitationRequest, ElicitationSchema } from "@agentclientprotocol/sdk"
 
 import { answerOf, mapElicitation } from "../src/acp/elicitation.ts"
 import type { FormBridge, FormCreateInput, FormOutcome } from "../src/acp/forms.ts"
-import { PASSED_TOOLS, harness, userPrompt, waitFor } from "./lib/harness.ts"
+import { PASSED_TOOLS, conversation, harness, userPrompt, waitFor, type LogEntry } from "./lib/harness.ts"
 
 const QUESTION_TOOL: LanguageModelV3FunctionTool = {
   type: "function",
@@ -29,7 +29,20 @@ class MemoryForms implements FormBridge {
   private readonly settled = new Map<string, FormOutcome>()
   private next = 1
 
+  /** False once this surface has failed, as a bridge whose service went away is. */
+  private alive = true
+
+  usable(): boolean {
+    return this.alive
+  }
+
+  /** This surface stops answering, as a host service that went away. */
+  lose(): void {
+    this.alive = false
+  }
+
   async create(input: FormCreateInput): Promise<{ readonly id: string }> {
+    if (!this.alive) throw new Error("the form service is gone")
     const id = `form-${this.next++}`
     this.created.push({ id, input })
     return { id }
@@ -71,13 +84,21 @@ class MemoryForms implements FormBridge {
   }
 }
 
-function formRequest(schema: unknown, message = "User input required"): CreateElicitationRequest {
+function formRequest(schema: ElicitationSchema, message = "User input required"): CreateElicitationRequest {
+  // SAFETY: a form elicitation's request is exactly these fields; only `requestedSchema`
+  // is shaped by the case, and every caller builds a JSON object schema.
   return {
     sessionId: "session-1",
     mode: "form",
     message,
     requestedSchema: schema,
   } as CreateElicitationRequest
+}
+
+/** The tool names a session was offered, from the bridge's own `tools/list`. */
+function toolsOf(entry: LogEntry | undefined): string[] | undefined {
+  const tools = entry?.tools
+  return Array.isArray(tools) ? tools.map(String) : undefined
 }
 
 function formOf(mapped: ReturnType<typeof mapElicitation>) {
@@ -174,18 +195,20 @@ describe("mapElicitation", () => {
     expect(form.fields[0]).not.toHaveProperty("options")
   })
 
-  test("refuses a free-text secret", () => {
+  test("refuses a field that declares a password format", () => {
     const mapped = mapElicitation(
       formRequest({
         type: "object",
-        properties: { q0: { type: "string", title: "API key", description: "Paste the key", format: "password" } },
+        properties: { q0: { type: "string", title: "Deploy target", format: "password" } },
         required: ["q0"],
       }),
     )
-    expect(mapped.kind).toBe("refuse")
+    expect(mapped).toEqual({ kind: "refuse", reason: `the property "q0" declares a password format` })
   })
 
-  test("keeps a secret-like choice but removes its free-text escape", () => {
+  test("asks a question whose wording only sounds like a credential", () => {
+    // The heuristic that used to live here declined this one on the word "token", so
+    // the user never saw it and the model got a denial with no reason.
     const form = formOf(
       mapElicitation(
         formRequest({
@@ -193,11 +216,11 @@ describe("mapElicitation", () => {
           properties: {
             q0: {
               type: "string",
-              title: "Token",
-              description: "Which token?",
+              title: "Budget",
+              description: "What token budget should I stay under?",
               oneOf: [
-                { const: "a", title: "Token A" },
-                { const: "b", title: "Token B" },
+                { const: "1k", title: "1k" },
+                { const: "10k", title: "10k" },
               ],
             },
           },
@@ -205,7 +228,59 @@ describe("mapElicitation", () => {
         }),
       ),
     )
-    expect(form.fields[0]).toMatchObject({ type: "string", custom: false })
+    expect(form.fields[0]).toMatchObject({ key: "q0", custom: true })
+  })
+
+  test("labels a header-less question with the question text", () => {
+    // Vibe sends `title: header or None` and `description: question`
+    // (`vibe/acp/agent.py:299-326`), so the text is all a header-less question has. The
+    // field used to be labelled `q0`.
+    const form = formOf(
+      mapElicitation(
+        formRequest({
+          type: "object",
+          properties: {
+            q0: {
+              type: "string",
+              description: "Which release channel should this ship on?",
+              oneOf: [
+                { const: "stable", title: "stable" },
+                { const: "beta", title: "beta" },
+              ],
+            },
+          },
+          required: ["q0"],
+        }),
+      ),
+    )
+    expect(form.fields[0]?.title).toBe("Which release channel should this ship on?")
+    // The text is the label, so it is not repeated under it.
+    expect(form.fields).toEqual([
+      {
+        key: "q0",
+        type: "string",
+        title: "Which release channel should this ship on?",
+        required: true,
+        options: [
+          { value: "stable", label: "stable" },
+          { value: "beta", label: "beta" },
+        ],
+        custom: true,
+      },
+    ])
+  })
+
+  test("labels a question with neither header nor text by its key", () => {
+    const form = formOf(
+      mapElicitation(
+        formRequest({
+          type: "object",
+          properties: { q0: { type: "string", oneOf: [{ const: "A", title: "A" }] } },
+          required: ["q0"],
+        }),
+      ),
+    )
+    expect(form.fields[0]?.title).toBe("q0")
   })
 
   test("maps numbers and booleans to the generic dock", () => {
@@ -233,7 +308,7 @@ describe("mapElicitation", () => {
       message: "Open this",
       elicitationId: "e1",
       url: "https://example.invalid",
-    } as unknown as CreateElicitationRequest)
+    })
     expect(mapped.kind).toBe("refuse")
   })
 
@@ -265,7 +340,7 @@ describe("elicitation roundtrip", () => {
     await turn
 
     const init = h.entries("recv").find((entry) => entry.method === "initialize")
-    expect((init?.capabilities as { elicitation?: unknown } | undefined)?.elicitation).toEqual({ form: {} })
+    expect(init?.capabilities).toMatchObject({ elicitation: { form: {} } })
     expect(h.entries("elicitation-answer")[0]?.answer).toEqual({ action: "accept", content: { q0: "A" } })
     await h.dispose()
   })
@@ -274,7 +349,7 @@ describe("elicitation roundtrip", () => {
     const h = harness({ turns: [[{ text: "ok" }]] })
     await h.drive({ prompt: userPrompt("hello") })
     const init = h.entries("recv").find((entry) => entry.method === "initialize")
-    expect((init?.capabilities as { elicitation?: unknown } | undefined)?.elicitation).toBeUndefined()
+    expect(init?.capabilities).not.toHaveProperty("elicitation")
     await h.dispose()
   })
 
@@ -310,7 +385,7 @@ describe("elicitation roundtrip", () => {
     const h = harness({ turns: [[{ text: "ok" }]] }, { hostTools: [], forms })
     await h.ready()
     await h.drive({ prompt: userPrompt("hello"), tools: [QUESTION_TOOL, ...PASSED_TOOLS] })
-    const tools = await waitFor(() => h.entries("mcp-tools")[0]?.tools as string[] | undefined)
+    const tools = await waitFor(() => toolsOf(h.entries("mcp-tools")[0]))
     expect(tools).toContain("subagent")
     expect(tools).not.toContain("question")
     await h.dispose()
@@ -320,8 +395,69 @@ describe("elicitation roundtrip", () => {
     const h = harness({ turns: [[{ text: "ok" }]] }, { hostTools: [] })
     await h.ready()
     await h.drive({ prompt: userPrompt("hello"), tools: [QUESTION_TOOL, ...PASSED_TOOLS] })
-    const tools = await waitFor(() => h.entries("mcp-tools")[0]?.tools as string[] | undefined)
+    const tools = await waitFor(() => toolsOf(h.entries("mcp-tools")[0]))
     expect(tools).toContain("question")
+    await h.dispose()
+  })
+
+  test("a runtime that refuses the capability keeps the question tool bridged", async () => {
+    // `elicitation` is UNSTABLE in ACP, so a runtime that predates it can refuse the
+    // handshake instead of ignoring the field. The plugin retries once without it.
+    const forms = new MemoryForms()
+    const h = harness(
+      { rejectElicitation: true, turns: [[{ text: "ok" }]] },
+      { hostTools: [], forms },
+    )
+    await h.ready()
+    await h.drive({ prompt: userPrompt("hello"), tools: [QUESTION_TOOL, ...PASSED_TOOLS] })
+
+    const handshakes = h.entries("recv").filter((entry) => entry.method === "initialize")
+    expect(handshakes).toHaveLength(2)
+    expect(handshakes[0]?.capabilities).toMatchObject({ elicitation: { form: {} } })
+    expect(handshakes[1]?.capabilities).not.toHaveProperty("elicitation")
+    // The session went on to open, and `question` came back to the bridge for it.
+    const tools = await waitFor(() => toolsOf(h.entries("mcp-tools")[0]))
+    expect(tools).toContain("question")
+    await h.dispose()
+  })
+
+  test("an explicit hostTools list naming question keeps it bridged", async () => {
+    // An explicit list is the operator's decision (§4.7); only automatic mode drops it.
+    const forms = new MemoryForms()
+    const h = harness({ turns: [[{ text: "ok" }]] }, { hostTools: ["question"], forms })
+    await h.ready()
+    await h.drive({ prompt: userPrompt("hello"), tools: [QUESTION_TOOL, ...PASSED_TOOLS] })
+    const tools = await waitFor(() => toolsOf(h.entries("mcp-tools")[0]))
+    expect(tools).toEqual(["question"])
+    await h.dispose()
+  })
+
+  test("a surface that went away sends question back to the bridge", async () => {
+    // The host's service can go away between sessions. The next child asks the source
+    // again, finds nothing, and that session keeps `question` on the bridge instead of
+    // advertising a capability nothing can answer.
+    const forms = new MemoryForms()
+    const h = harness(
+      { turns: [[{ text: "a" }, { exit: 1 }], [{ text: "b" }]] },
+      { hostTools: [], forms },
+    )
+    await h.ready()
+    const first = await h.settle({ prompt: userPrompt("one"), tools: [QUESTION_TOOL, ...PASSED_TOOLS] })
+    expect(first.parts.length).toBeGreaterThan(0)
+    await waitFor(() => (h.events.some((event) => event.event === "child.exited") ? true : undefined))
+    forms.lose()
+
+    // The host resends the whole conversation, so this is the next request on the same
+    // OpenCode session — the one that finds the surface gone.
+    await h.drive({ prompt: conversation("one", "two"), tools: [QUESTION_TOOL, ...PASSED_TOOLS] })
+    const offered = await waitFor(() => {
+      const lists = h.events.filter((event) => event.event === "tools.advertised")
+      const tools = lists.length === 0 ? undefined : lists[lists.length - 1]?.data?.tools
+      return Array.isArray(tools) ? tools : undefined
+    })
+    expect(offered).toContain("question")
+    expect(h.events.some((event) => event.event === "elicitation.disabled")).toBe(true)
+    expect(h.entries("recv").filter((entry) => entry.method === "initialize")).toHaveLength(2)
     await h.dispose()
   })
 })

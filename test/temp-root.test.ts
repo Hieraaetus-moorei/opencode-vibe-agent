@@ -155,7 +155,7 @@ describe("a run that ends", () => {
     } finally {
       // The child's janitor may still be exiting when the assertions finish; a retry is
       // what the suite's own removal needs here too.
-      rmWithRetry(temp)
+      await rmWithRetry(temp)
     }
   })
 })

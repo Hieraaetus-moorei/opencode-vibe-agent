@@ -9,30 +9,47 @@
 import { describe, expect, test } from "bun:test"
 import type { LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { Model } from "@opencode/plugin/effect"
-import { Effect } from "effect"
+import { Effect, Fiber } from "effect"
 import {
   AGENT_HEADER,
   DEFAULT_APPROVAL_MODE,
+  INBOX_EVENTS,
   KIND_HEADER,
   PROVIDER_ID,
   ROUTE_HEADER,
   SESSION_HEADER,
+  VIBE_COMMANDS,
   VIBE_NOT_INSTALLED,
   VIBE_OUTDATED,
+  commandText,
 } from "../src/config.ts"
 import {
+  catalogEmptyLine,
+  catalogPublishLine,
+  catalogueFromCache,
+  catalogueRefresh,
   discoveryFailureLine,
+  discoveryFailureLog,
   modelInfo,
   modelRequest,
+  optionFailure,
   placeholders,
+  registerCommands,
   sessionDirectory,
   vetRetry,
+  warmAfterRefresh,
   wireBridge,
+  type CommandDomain,
+  type CommandEntry,
+  type CommandSubmission,
+  type CommandSubmitter,
   type ModelRequestEvent,
 } from "../src/plugin.ts"
+import type { CatalogModel } from "../src/catalog.ts"
+import type { Runtime } from "../src/runtime/locate.ts"
 import { VibeLanguageModel, providerOptions } from "../src/model/language-model.ts"
 import { register } from "../src/runtime/router.ts"
-import { parts, text, userPrompt, harness, type Harness } from "./lib/harness.ts"
+import { parts, text, userPrompt, harness, waitFor, type Harness } from "./lib/harness.ts"
 
 function event(overrides: Partial<ModelRequestEvent> = {}): ModelRequestEvent {
   return {
@@ -367,6 +384,303 @@ describe("a failed discovery reports itself", () => {
 
   test("a value that is not an error is still reported", () => {
     expect(discoveryFailureLine("the child refused", false)).toContain("the child refused")
+  })
+
+  test("an error shape the specific line cannot read still yields one line via the fallback", () => {
+    // A `cause` that throws while it is read is not a shape `discoveryFailureLine`
+    // names: without the fallback the error would reach the silent catch around the
+    // refresh and leave no trace at all.
+    const error = {
+      toString: () => "the child refused its scratch directory",
+      get cause(): never {
+        throw new Error("cause getter throws")
+      },
+    }
+    expect(discoveryFailureLog(error, false)).toBe(
+      "[vibe-agent] discovery.failed the child refused its scratch directory",
+    )
+  })
+
+  test("the fallback is bounded and sanitised, never the raw value", () => {
+    // `String()` cannot convert a null-prototype object, so the specific line throws
+    // and the fallback's own `sanitize` decides what is printable.
+    const line = discoveryFailureLog(Object.create(null), false)
+    expect(line).toBe("[vibe-agent] discovery.failed unprintable value")
+  })
+
+  test("the log line is the specific line when one is named", () => {
+    const error = Object.assign(new Error("vibe-agent: the discovery child could not be closed"), {
+      cause: new Error("EBUSY: resource busy or locked"),
+    })
+    expect(discoveryFailureLog(error, false)).toBe(discoveryFailureLine(error, false))
+  })
+
+  test("a stopped discovery logs nothing through the fallback either", () => {
+    expect(discoveryFailureLog(Object.create(null), true)).toBeUndefined()
+  })
+
+  test.each(["", "   ", "\t\n"])("a reason of %p is unreadable, so the line still says the failure", (message) => {
+    // `new Error("")` used to produce `discovery.failed ` with nothing after it: a line
+    // that names no reason is as invisible as no line at all.
+    expect(discoveryFailureLog(new Error(message), false)).toBe("[vibe-agent] discovery.failed no reason reported")
+  })
+})
+
+describe("a refresh reports what it published", () => {
+  test("a discovery that returns no model says so, in the one line that names the condition", () => {
+    // Activation cannot know this: at activation the only condition is "no cache yet",
+    // which is the ordinary first start. The refresh is where an empty catalogue is known.
+    expect(catalogEmptyLine()).toBe(
+      "[vibe-agent] catalog.empty discovery returned no models; the provider keeps the model list it had",
+    )
+  })
+
+  test("a catalogue that could not be published carries its reason", () => {
+    expect(catalogPublishLine(new Error("the storage rejected the write"))).toBe(
+      "[vibe-agent] catalog.failed the storage rejected the write",
+    )
+  })
+
+  test("the publish line is bounded and sanitised like every other note", () => {
+    const line = catalogPublishLine("the storage rejected the write ".repeat(40))
+    expect(line.length).toBe("[vibe-agent] catalog.failed ".length + 401)
+    expect(line.endsWith("…")).toBe(true)
+    expect(catalogPublishLine(Object.create(null))).toBe("[vibe-agent] catalog.failed unprintable value")
+  })
+})
+
+describe("a plugin option that cannot be a runtime", () => {
+  test("a `binary` that is not a string is reported, not skipped", () => {
+    // Falling through to VIBE_ACP_PATH and PATH here runs a runtime the user did not point
+    // at, and the activation looks like a working setup (README "Options").
+    const failure = optionFailure({ binary: 42 })
+    expect(failure?.reason).toBe("missing")
+    expect(failure?.error).toContain("`binary`")
+    expect(failure?.error).toContain("absolute path")
+  })
+
+  test("an `args` that is not a list of strings is reported the same way", () => {
+    for (const args of ["--verbose", ["ok", 7], { 0: "--verbose" }]) {
+      const failure = optionFailure({ args })
+      expect(failure?.reason).toBe("missing")
+      expect(failure?.error).toContain("`args`")
+    }
+  })
+
+  test("what is absent or well-typed decides nothing", () => {
+    for (const options of [
+      {},
+      { binary: undefined, args: undefined },
+      { binary: null, args: null },
+      { args: [] },
+      { binary: "C:/tools/vibe-acp.exe", args: ["--verbose"] },
+    ]) {
+      expect(optionFailure(options)).toBeUndefined()
+    }
+  })
+
+  test("an empty `binary` cannot name a runtime either", () => {
+    // The value is present and cannot be a path. Reported through the same failure, because
+    // falling through to PATH here runs an install the operator did not point at.
+    expect(optionFailure({ binary: "" })?.error).toContain("`binary`")
+  })
+
+  test("the failure registers the placeholder model, so activation still succeeds", () => {
+    // The existing soft-failure path (§2.4, D8): one placeholder model, whose answer is the
+    // command that fixes it and no child. A broken option is not a failed activation.
+    const failure = optionFailure({ binary: 42 })
+    if (failure === undefined) throw new Error("a wrong-typed binary must be a failure")
+    expect(placeholders(failure)[0]?.id).toBe(VIBE_NOT_INSTALLED)
+  })
+})
+
+describe("a catalogue refresh", () => {
+  const models: CatalogModel[] = [{ id: "test-model", name: "Test Model", thinking: ["low", "high"] }]
+  const NOW = 1_700_000_000_000
+  const RUNTIME: Runtime = { binary: "C:/tools/vibe-acp.exe", version: "3.2.0" }
+
+  test("an unchanged discovery renews the cache row and republishes nothing", () => {
+    // The row is what the next six hours are served from. A refresh that found the same
+    // catalogue still has to move `fetched`, or every activation past the TTL rediscovers
+    // the runtime it already knows (§3.7).
+    const next = catalogueRefresh({ discovered: { models, image: false }, catalog: models, image: false, now: NOW, runtime: RUNTIME })
+    expect(next?.changed).toBe(false)
+    expect(next?.row.fetched).toBe(NOW)
+    expect(next?.row.models).toEqual(models)
+    expect(next?.row.image).toBe(false)
+  })
+
+  test("a different discovery is a change, and its row replaces the served one", () => {
+    const discovered = { models: [{ ...models[0]!, thinking: ["low", "high", "max"] }], image: true }
+    const next = catalogueRefresh({ discovered, catalog: models, image: false, now: NOW, runtime: RUNTIME })
+    expect(next?.changed).toBe(true)
+    expect(next?.row.models).toEqual(discovered.models)
+    expect(next?.row.image).toBe(true)
+    expect(next?.row.fetched).toBe(NOW)
+  })
+
+  test("what a prompt may carry is part of what changed", () => {
+    const next = catalogueRefresh({ discovered: { models, image: true }, catalog: models, image: false, now: NOW, runtime: RUNTIME })
+    expect(next?.changed).toBe(true)
+  })
+
+  test("a runtime that advertised no model writes nothing at all", () => {
+    // A refresh that established no catalogue is a failed one: a row of zero models would
+    // be served for six hours, and the provider it republishes would have no model.
+    expect(catalogueRefresh({ discovered: { models: [], image: false }, catalog: models, image: false, now: NOW, runtime: RUNTIME })).toBeUndefined()
+  })
+})
+
+describe("the catalogue cache", () => {
+  const models: CatalogModel[] = [{ id: "test-model", name: "Test Model", thinking: ["low", "high"] }]
+  const RUNTIME: Runtime = { binary: "C:/tools/vibe-acp.exe", version: "3.2.0" }
+
+  /** The row this activation would write for `runtime`, built the way the refresh builds it. */
+  function rowFor(runtime: Runtime) {
+    const next = catalogueRefresh({
+      discovered: { models, image: false },
+      catalog: [],
+      image: false,
+      now: 1_700_000_000_000,
+      runtime,
+    })
+    if (next === undefined) throw new Error("the fixture must establish a catalogue")
+    return next.row
+  }
+
+  test("the row this runtime wrote is served", () => {
+    const served = catalogueFromCache(rowFor(RUNTIME), RUNTIME)
+    expect(served?.models).toEqual(models)
+    expect(served?.fetched).toBe(1_700_000_000_000)
+  })
+
+  test("a row from another binary is not served", () => {
+    // A user who points `binary` at a second install gets that install's catalogue, not the
+    // one an earlier runtime discovered: its models and effort levels are its own (§3.7).
+    const other = { ...rowFor(RUNTIME), binary: "C:/elsewhere/vibe-acp.exe" }
+    expect(catalogueFromCache(other, RUNTIME)).toBeUndefined()
+  })
+
+  test("a row from another version is not served", () => {
+    // An upgrade is a different catalogue, and it is not trusted on the strength of a path
+    // that did not change.
+    const older = { ...rowFor(RUNTIME), version: "3.1.0" }
+    expect(catalogueFromCache(older, RUNTIME)).toBeUndefined()
+    const newer = { ...rowFor(RUNTIME), version: "3.3.0" }
+    expect(catalogueFromCache(newer, RUNTIME)).toBeUndefined()
+  })
+
+  test("a runtime whose banner does not parse keeps its row", () => {
+    // §3.7 accepts an unparsed version. There is no upgrade to see, so the row is served —
+    // and a row that recorded a version stops being served once the banner stops parsing.
+    const unparsed: Runtime = { binary: RUNTIME.binary }
+    expect(catalogueFromCache(rowFor(unparsed), unparsed)).toBeDefined()
+    expect(catalogueFromCache(rowFor(RUNTIME), unparsed)).toBeUndefined()
+  })
+})
+
+describe("the spare waits for the refresh", () => {
+  test("a refresh that finished warms one child", async () => {
+    let warmed = 0
+    await Effect.runPromise(warmAfterRefresh(Effect.void, () => (warmed += 1)))
+    expect(warmed).toBe(1)
+  })
+
+  test("a refresh cut short by teardown warms nothing", async () => {
+    // The scope closes in reverse order, so the fork's interrupt runs while the discovery
+    // child is still being torn down. A finalizer would spawn a spare at that moment, beside
+    // the very child it must not overlap.
+    let started = 0
+    let warmed = 0
+    const refresh = Effect.sync(() => (started += 1)).pipe(Effect.andThen(Effect.never))
+    const fiber = Effect.runFork(warmAfterRefresh(refresh, () => (warmed += 1)))
+    // The interruption lands inside the refresh, not before it began.
+    await waitFor(() => (started > 0 ? true : undefined))
+    await Effect.runPromise(Fiber.interrupt(fiber))
+    expect(warmed).toBe(0)
+  })
+})
+
+/** A command domain that records the definitions the plugin adds, the way OpenCode's editor takes them. */
+function recordingCommands(): { readonly domain: CommandDomain; readonly added: CommandEntry[] } {
+  const added: CommandEntry[] = []
+  return {
+    added,
+    domain: {
+      transform: (callback) =>
+        Effect.sync(() => {
+          callback({ add: (entry) => added.push(entry) })
+          return { dispose: Effect.void }
+        }),
+    },
+  }
+}
+
+/** A session prompt that records what a command submitted. */
+function recordingPrompt(): { readonly submitter: CommandSubmitter; readonly submitted: CommandSubmission[] } {
+  const submitted: CommandSubmission[] = []
+  return {
+    submitted,
+    submitter: {
+      prompt: (input) =>
+        Effect.sync(() => {
+          submitted.push(input)
+        }),
+    },
+  }
+}
+
+describe("the Vibe commands", () => {
+  test.each([
+    ["compact", "", "/compact"],
+    ["compact", "  keep the API notes ", "/compact keep the API notes"],
+    ["help", "   ", "/help"],
+    ["log", "\t", "/log"],
+    ["mcp", "login flow", "/mcp login flow"],
+  ])("commandText(%p, %p) is %p", (name, args, text) => {
+    expect(commandText(name, args)).toBe(text)
+  })
+
+  test("the four commands OpenCode lacks, in Vibe's own order", () => {
+    expect(VIBE_COMMANDS.map((command) => command.name)).toEqual(["usage", "mcp", "reload", "log"])
+    // A description is what the command picker shows, so none may be blank.
+    expect(VIBE_COMMANDS.every((command) => command.description.length > 0)).toBe(true)
+  })
+
+  test("registerCommands adds one entry per command, as the picker lists them", async () => {
+    const { domain, added } = recordingCommands()
+    await Effect.runPromise(Effect.scoped(registerCommands(domain, { prompt: () => Effect.void })))
+    expect(added.map((entry) => entry.name)).toEqual(VIBE_COMMANDS.map((command) => `vibe-${command.name}`))
+    expect(added.map((entry) => entry.description)).toEqual(VIBE_COMMANDS.map((command) => command.description))
+  })
+
+  test("a command submits `/<name> <args>` into the invoking session, with the delivery unchanged", async () => {
+    // The user's own steer or queue choice is what reaches Vibe: a steered command cancels
+    // the running turn, a queued one waits its turn.
+    const { domain, added } = recordingCommands()
+    const { submitter, submitted } = recordingPrompt()
+    await Effect.runPromise(Effect.scoped(registerCommands(domain, submitter)))
+    const mcp = added.find((entry) => entry.name === "vibe-mcp")
+    if (mcp === undefined) throw new Error("vibe-mcp was not registered")
+    await Effect.runPromise(
+      mcp.execute({ sessionID: "session-1", prompt: { text: "  login flow " }, delivery: "steer" }),
+    )
+    expect(submitted).toEqual([{ sessionID: "session-1", text: "/mcp login flow", delivery: "steer" }])
+  })
+})
+
+describe("the inbox subscription", () => {
+  test("a cancellation is listened to beside the enqueue and the delivery change", () => {
+    // The three events are everything the host says about the inbox: an enqueue is a
+    // steer or a wake, a delivery change promotes a queued message into a steer, and a
+    // cancellation withdraws a steer the turn had recorded before Vibe started it, or a
+    // wake id no request carried yet (§3.5, §3.9). Nothing else reports a withdrawal, so
+    // a subscription without it leaves the turn to cancel for a message that is gone.
+    expect([...INBOX_EVENTS]).toEqual([
+      "session.inbox.enqueued",
+      "session.inbox.delivery.changed",
+      "session.inbox.cancelled",
+    ])
   })
 })
 
