@@ -105,7 +105,7 @@ describe("the sink", () => {
       title: NOTICE_TITLE,
       message: "discovery.failed stopped by the child",
     })
-    expect(typeof sunk[0]?.at).toBe("number")
+    expect(Number.isFinite(sunk[0]?.at)).toBe(true)
   })
 
   test("a repeat is not handed to the sink", () => {

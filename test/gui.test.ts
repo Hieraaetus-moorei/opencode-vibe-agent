@@ -29,41 +29,76 @@ function notice(overrides: Partial<Notice> = {}): Notice {
   }
 }
 
+/** What the bundle hands `ctx.client.rpc`: the plugin's definition, as the host reads it. */
+interface NoticesDefinition {
+  readonly id: string
+  readonly methods: { readonly pending: unknown }
+  readonly events: { readonly notice: unknown }
+}
+
+/** The toast the bundle asks a focused window to show. */
+interface ToastAsk {
+  readonly title: string
+  readonly description: string
+  readonly variant: "default" | "error"
+  readonly duration: number
+}
+
+/** The system notification it sends when no window of the app has focus. */
+interface NotificationAsk {
+  readonly id: string
+  readonly title: string
+  readonly message: string
+  readonly variant: "default" | "error"
+}
+
 /** What one window's context is made of, as the bundle touches it. */
 interface WindowContext {
   readonly signal: AbortSignal
   readonly client: {
-    rpc: (definition: unknown) => {
+    rpc: (definition: NoticesDefinition) => {
       pending: () => Promise<{ notices: readonly Notice[] }>
       events: { on: (name: string, handler: (event: { data?: unknown }) => void) => () => void }
     }
   }
-  readonly toast: { show: (toast: unknown) => unknown }
-  readonly attention: { notify: (payload: unknown) => Promise<unknown> }
+  readonly toast: { show: (ask: ToastAsk) => { dismiss(): void } }
+  readonly attention: { notify: (ask: NotificationAsk) => Promise<{ notification: boolean; sound: boolean }> }
 }
+
+/** What the app requires of a GUI bundle's module. */
+interface BundleModule {
+  exports: { setup?: (ctx: WindowContext) => (() => void) | undefined }
+}
+
+/** What a case hands the bus: a notice, or a payload that is deliberately not one. */
+type BundlePayload = { readonly [K in keyof Notice]?: Notice[K] | string } | readonly Notice[] | undefined
 
 /**
  * The bundle as the app sees it: evaluated as text with `require` unavailable, then its `setup`
  * handed a window. `pending` is whatever the case wants the server to answer.
  */
 function window(options: { pending?: () => Promise<{ notices: readonly Notice[] }>; focused?: boolean } = {}) {
-  const module = { exports: {} as Record<string, unknown> }
-  const evaluate = new Function("require", "module", "exports", SOURCE)
-  evaluate(
+  const module: BundleModule = { exports: {} }
+  // The app's contract with a bundle: the text is evaluated with these three names in scope, and
+  // `module.exports` is what it assigned. The `require` handed over throws, so a bundle that
+  // reached for a module fails the case instead of resolving one.
+  new Function("require", "module", "exports", SOURCE)(
     () => {
       throw new Error("a GUI bundle must not require anything")
     },
     module,
     module.exports,
   )
-  const toasts: unknown[] = []
-  const notifications: unknown[] = []
+  const toasts: ToastAsk[] = []
+  const notifications: NotificationAsk[] = []
   const subscriptions: string[] = []
-  const definitions: unknown[] = []
+  const definitions: NoticesDefinition[] = []
   const handlers = new Map<string, (event: { data?: unknown }) => void>()
   let unsubscribed = 0
   const controller = new AbortController()
-  const globals = globalThis as { document?: unknown }
+  // SAFETY: a test process has no DOM, and the bundle reads `document.hasFocus()` only; the stub
+  // is installed for the window's lifetime and put back by `close`.
+  const globals = globalThis as { document?: { hasFocus: () => boolean } }
   const previous = globals.document
   globals.document = { hasFocus: () => options.focused ?? true }
 
@@ -101,8 +136,8 @@ function window(options: { pending?: () => Promise<{ notices: readonly Notice[] 
   }
 
   const setup = module.exports.setup
-  if (typeof setup !== "function") throw new Error("the bundle exports no setup")
-  const cleanup = setup(ctx) as (() => void) | undefined
+  if (setup === undefined) throw new Error("the bundle exports no setup")
+  const cleanup = setup(ctx)
 
   return {
     exports: module.exports,
@@ -118,7 +153,7 @@ function window(options: { pending?: () => Promise<{ notices: readonly Notice[] 
       controller.abort()
     },
     /** What the bus delivers: an event as the host shapes it, with unvalidated data. */
-    deliver(data: unknown) {
+    deliver(data: BundlePayload) {
       for (const handler of handlers.values()) handler({ data })
     },
     /** The window goes away: the cleanup runs and the case's document stub leaves with it. */
@@ -134,20 +169,16 @@ describe("the GUI bundle", () => {
     // The `require` handed to the evaluator throws: a bundle that reached for a module would fail
     // here, which is the one packaging mistake the app itself reports nowhere.
     const rig = window()
-    expect(typeof rig.exports.setup).toBe("function")
+    expect(rig.exports.setup).toBeFunction()
     rig.close()
   })
 
   test("it asks for the plugin's own rpc, with the contract the server registered", () => {
     const rig = window()
-    const definition = rig.definitions[0] as {
-      id: string
-      methods: Record<string, unknown>
-      events: Record<string, unknown>
-    }
-    expect(definition.id).toBe("opencode-vibe-agent")
-    expect(Object.keys(definition.methods)).toEqual(["pending"])
-    expect(Object.keys(definition.events)).toEqual(["notice"])
+    const definition = rig.definitions[0]
+    expect(definition?.id).toBe("opencode-vibe-agent")
+    expect(Object.keys(definition?.methods ?? {})).toEqual(["pending"])
+    expect(Object.keys(definition?.events ?? {})).toEqual(["notice"])
     expect(rig.subscriptions).toEqual(["notice"])
     rig.close()
   })

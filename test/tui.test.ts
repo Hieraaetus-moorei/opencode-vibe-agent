@@ -184,7 +184,7 @@ describe("the notices the TUI shows", () => {
         return stopped
       },
       /** What the bus delivers: an event as the host shapes it, with unvalidated data. */
-      deliver(data: unknown) {
+      deliver(data: Partial<Notice> | readonly Notice[] | undefined) {
         for (const handler of handlers.values()) handler({ data })
       },
       start: () => startupSurface(host, {}, locate(options.version)),

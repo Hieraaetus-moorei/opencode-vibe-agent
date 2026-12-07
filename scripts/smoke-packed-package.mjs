@@ -52,7 +52,7 @@ const resolved = import.meta.resolve("opencode-vibe-agent");
 // entry that does not resolve, or one pointing at the TypeScript source, is a surface that never
 // runs. Nothing else in the release checks that.
 const gui = import.meta.resolve("opencode-vibe-agent/gui-experimental");
-if (!/gui-experimental\.cjs$/.test(gui)) throw new Error("the gui entry resolved to " + gui);
+if (!gui.endsWith("gui-experimental.cjs")) throw new Error("the gui entry resolved to " + gui);
 const module = await import("opencode-vibe-agent");
 const plugin = module.default;
 if (!plugin || typeof plugin !== "object") throw new Error("the package has no default export object");
