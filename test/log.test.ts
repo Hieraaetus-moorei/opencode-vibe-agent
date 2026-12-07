@@ -3,8 +3,9 @@
 // OpenCode does not record a plugin's stderr, so the `[vibe-agent]` line is only readable
 // in a file this plugin writes itself: `opencode-vibe-agent.log` in the host's log
 // directory, appended by every process, rotated at 1 MiB into one backup. The bounds are
-// the contract — at most the cap plus one line per file, at most 200 debug notes per
-// activation, 400 characters of any payload — and a write failure may never reach the plugin.
+// the contract — at most the cap plus one line per file, at most 2 MiB in the live file even
+// when the platform refuses the rotation, at most 200 debug notes per activation, 400
+// characters of any payload — and a write failure may never reach the plugin.
 //
 // Every case appends in a directory of its own under this run's temp root, so no case reads
 // or writes the log directory of the machine running the suite.
@@ -17,6 +18,8 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  renameSync,
+  rmSync,
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
@@ -25,6 +28,7 @@ import {
   DEBUG_LINES,
   DEBUG_TEXT,
   LOG_BACKUP,
+  LOG_CEILING,
   LOG_FILE,
   LOG_LIMIT,
   LogFile,
@@ -58,6 +62,46 @@ function rig(directory = own()) {
 /** Every line of a file, without the newline that ended each one. */
 function linesOf(path: string): string[] {
   return readFileSync(path, "utf8").split("\n").slice(0, -1)
+}
+
+/**
+ * A log whose rotation the platform refuses, the way Windows refuses one for a file another
+ * process holds open: `rename` answers `EPERM` until the handle is released.
+ *
+ * The refusal is injected rather than reproduced because it cannot be: libuv opens a file
+ * with every share mode on, so a child of ours holding it does not refuse our own rename.
+ * What refuses one in the field is somebody else's handle — an editor, a scanner — and the
+ * module already takes its clock and its writer this way.
+ */
+function refused() {
+  const directory = own()
+  const lines: string[] = []
+  let holding = true
+  const log = new LogFile({
+    directory,
+    write: (line) => lines.push(line),
+    now: () => NOW,
+    pid: PID,
+    rename: (from, to) => {
+      if (!holding) return renameSync(from, to)
+      const denied: NodeJS.ErrnoException = new Error(`EPERM: operation not permitted, rename '${from}' -> '${to}'`)
+      denied.code = "EPERM"
+      throw denied
+    },
+  })
+  return {
+    directory,
+    lines,
+    log,
+    /** The live file this case is bounded by. */
+    live: join(directory, LOG_FILE),
+    /** Releases the handle, so every rotation from here on succeeds. */
+    release: () => {
+      holding = false
+    },
+    /** The note a refused rotation past the ceiling owes, once per process. */
+    notes: () => lines.filter((line) => line.includes("log.rotation_blocked")),
+  }
 }
 
 describe("the log directory", () => {
@@ -114,6 +158,21 @@ describe("one line", () => {
     const log = new LogFile({ directory, write: () => {}, now: () => NOW, pid: PID })
     log.line("[vibe-agent] skill.registered opencode-vibe-agent")
     expect(linesOf(join(directory, LOG_FILE))).toEqual([`${STAMP} [${PID}] [vibe-agent] skill.registered opencode-vibe-agent`])
+  })
+
+  test("a directory the host removed under a running process is made again, and costs the line nothing", () => {
+    const { directory, lines, log } = rig()
+    log.line("[vibe-agent] skill.registered opencode-vibe-agent")
+    // The directory is made once per process rather than once per line, so a host that
+    // cleans its logs out from under a plugin is the one case that has to make it again.
+    rmSync(directory, { recursive: true, force: true })
+    log.line("[vibe-agent] catalog.empty discovery returned no model")
+    expect(linesOf(join(directory, LOG_FILE))).toEqual([
+      `${STAMP} [${PID}] [vibe-agent] catalog.empty discovery returned no model`,
+    ])
+    // A directory that had to be made again is not a write that cannot be made: no note, and
+    // the file keeps serving the lines after this one.
+    expect(lines.filter((line) => line.includes("log.disabled"))).toEqual([])
   })
 
   test("two processes appending at the same time lose no line", async () => {
@@ -185,6 +244,55 @@ describe("rotation", () => {
     expect(backup.length).toBeLessThanOrEqual(LOG_LIMIT + stamped.length)
     // The last line of the stream is in the live file: rotating must not eat a line.
     expect(live).toEndWith(stamped)
+  })
+})
+
+describe("a rotation the platform refuses", () => {
+  test("the live file stops at 2 MiB and the one line that crosses it", () => {
+    const { lines, log, live, notes } = refused()
+    // A line's worth below the ceiling: this one lands, and it is the last that can.
+    writeFileSync(live, "x".repeat(LOG_CEILING - 8))
+    const landing = "[vibe-agent] catalog.empty discovery returned no model"
+    const stamped = `${STAMP} [${PID}] ${landing}\n`
+    log.line(landing)
+    expect(readFileSync(live, "utf8")).toBe("x".repeat(LOG_CEILING - 8) + stamped)
+    // Nothing has been refused yet, because a file under the ceiling may still grow to it.
+    expect(notes()).toEqual([])
+
+    for (let index = 0; index < 5; index += 1) log.line(`[vibe-agent] turn.queued refused-${index}`)
+    // The file the rotation cannot free is not written to any more, at the exact byte it stopped.
+    expect(readFileSync(live, "utf8")).toBe("x".repeat(LOG_CEILING - 8) + stamped)
+    expect(notes()).toEqual([`[vibe-agent] log.rotation_blocked ${live} ${LOG_CEILING - 8 + stamped.length} bytes`])
+    // Five lines, five readings on stderr: the bound costs the file, never the notice.
+    expect(lines.filter((line) => line.includes("turn.queued refused-"))).toHaveLength(5)
+  })
+
+  test("appends resume when a rotation succeeds, and the note is not repeated", () => {
+    const { directory, log, live, notes, release } = refused()
+    writeFileSync(live, "x".repeat(LOG_CEILING))
+    log.line("[vibe-agent] catalog.failed the cache could not be written")
+    expect(readFileSync(live, "utf8")).toBe("x".repeat(LOG_CEILING))
+    expect(notes()).toHaveLength(1)
+
+    release()
+    log.line("[vibe-agent] catalog.empty discovery returned no model")
+    // The file that had grown is the backup, and the live file starts again from this line.
+    expect(readFileSync(join(directory, LOG_BACKUP), "utf8")).toBe("x".repeat(LOG_CEILING))
+    expect(linesOf(live)).toEqual([`${STAMP} [${PID}] [vibe-agent] catalog.empty discovery returned no model`])
+    expect(notes()).toHaveLength(1)
+  })
+
+  test("appends resume when another process rotated the file away while this one was refused", () => {
+    const { directory, log, live } = refused()
+    writeFileSync(live, "x".repeat(LOG_CEILING))
+    log.line("[vibe-agent] catalog.failed the cache could not be written")
+    expect(readFileSync(live, "utf8")).toBe("x".repeat(LOG_CEILING))
+
+    // A peer that could rotate took the oversized file: nothing here is past the cap any
+    // more, so this process's own refused rotation no longer costs the line.
+    renameSync(live, join(directory, LOG_BACKUP))
+    log.line("[vibe-agent] runtime.placeholder no runtime was found")
+    expect(linesOf(live)).toEqual([`${STAMP} [${PID}] [vibe-agent] runtime.placeholder no runtime was found`])
   })
 })
 

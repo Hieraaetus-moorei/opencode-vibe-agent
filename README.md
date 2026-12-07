@@ -862,11 +862,16 @@ Each line looks like `2026-12-07T08:24:47.123Z [4242] [vibe-agent] runtime.resol
 every OpenCode process appends to the same file.
 
 The file is bounded and nothing has to be cleaned up by hand. Past 1 MiB it is renamed to `opencode-vibe-agent.log.1`
-and a fresh file is started, so neither file holds more than 1 MiB plus the line that made it exceed, and there is only
-ever one backup: the one a rotation replaces is the only copy that goes. A rotation that another process's open handle
-refuses on Windows costs size, not lines — the live file keeps growing until a rotation succeeds. A write that fails — a
-directory with no room, a permission problem — disables the file for that process after one `log.disabled` line on
-stderr: the plugin keeps serving turns and keeps writing its stderr lines.
+and a fresh file is started, so a rotation that works leaves neither file holding more than 1 MiB plus the line that
+made it exceed, and there is only ever one backup: the one a rotation replaces is the only copy that goes. A refused
+rotation does not lift that bound either, which is what another process's open handle on Windows causes for as long as it
+holds the file: once the live file reaches 2 MiB, a line whose rotation was refused stays on stderr instead of entering
+it. The live file therefore never holds more than 2 MiB plus one line, and the backup no more than the live file a
+rotation renamed, so the pair is bounded at 4 MiB in the worst case and at 2 MiB while rotations keep up. One
+`log.rotation_blocked` line on stderr says which file stopped and at what size, and the file takes lines again by itself
+once a rotation succeeds or another process has rotated the oversized file away. A write that fails — a directory with no
+room, a permission problem — disables the file for that process after one `log.disabled` line on stderr: the plugin keeps
+serving turns and keeps writing its stderr lines.
 
 ## What is written where, and rollback
 
@@ -875,7 +880,7 @@ stderr: the plugin keeps serving turns and keeps writing its stderr lines.
 | `vibe-agent.json` in OpenCode's global config directory | Your own settings for this plugin ([The configuration file](#the-configuration-file)). Read at activation and by the TUI entrypoint; never written. | you |
 | OpenCode plugin storage | `opencodeSessionId → {vibeSessionId, seen, messages, foreign, inflight}`, where `seen` is a count and a hash over the delivered messages' lineage keys — their rendered text plus a fingerprint per attached image, never the text or the payload itself, `foreign` is the ids of the assistant messages another provider produced that this Vibe session already received, and `inflight` marks a request that was admitted but whose outcome was never recorded. No message text. | this plugin |
 | The OS temp directory, `opencode-vibe-agent/` | one `discovery-*` directory per catalogue refresh, removed when that refresh ends; `discovery-*` entries older than 30 minutes are swept at the next activation, and so are 0.1.1's own `vibe-agent-discovery-*` directories beside it, within one budget of 200 removals per activation. A parent that is a link, a file or another user's directory is neither entered nor swept, and discovery falls back to `vibe-agent-discovery-*` beside it. On Linux and macOS, a bridge socket a crashed host left in the temp directory is swept at the next activation once nothing answers on it, and is never removed while it does. | this plugin |
-| OpenCode's log directory, `log/` | `opencode-vibe-agent.log`, one line per warning, error and debug note, each stamped with the instant and the process id; past 1 MiB it becomes `opencode-vibe-agent.log.1` and a fresh file starts, so each file stays under 1 MiB plus the line that made it exceed ([Troubleshooting](#troubleshooting-where-the-logs-are)). | this plugin |
+| OpenCode's log directory, `log/` | `opencode-vibe-agent.log`, one line per warning, error and debug note, each stamped with the instant and the process id; past 1 MiB it becomes `opencode-vibe-agent.log.1` and a fresh file starts, so a rotation that works leaves each file under 1 MiB plus the line that made it exceed, and a rotation that is refused stops the live file at 2 MiB plus one line instead of letting it grow ([Troubleshooting](#troubleshooting-where-the-logs-are)). | this plugin |
 | Your Vibe home (`~/.vibe`, or your `VIBE_HOME`) | Vibe's own `config.toml` defaults (model and thinking, when a session selects them), migration notes, session logs, caches | Vibe |
 | OS keyring | the Vibe credential | Vibe's setup flow |
 
