@@ -545,15 +545,25 @@ server part as it raises a notice, and the TUI entrypoint for what only it can r
 while no server answered), while what the server already reported reaches the TUI as `show`, which writes nothing.
 
 The file is bounded, and there is one of them rather than one per process: past 1 MiB it is renamed over
-`opencode-vibe-agent.log.1` and started again, so neither file holds more than the cap and the line that made it exceed,
-and the backup the rotation replaces is the one copy it discards. A rotation a peer's open handle refuses on Windows
-costs size and not the line — the live file keeps growing until a rotation succeeds — because a plugin that threw over a
-log would cost the turn.
+`opencode-vibe-agent.log.1` and started again, so a rotation that works leaves neither file holding more than the cap and
+the line that made it exceed, and the backup the rotation replaces is the one copy it discards. The bound does not
+depend on the rotation working, which is what a peer holding the file open on Windows takes away for as long as it holds
+it: a line that finds the live file at 2 MiB with its rotation refused is not written to the file. The live file
+therefore never holds more than 2 MiB and the one line that carried it over, the backup can be no larger than the live
+file a rotation renamed — the same ceiling, because only a live file becomes a backup — so the pair is bounded at 4 MiB
+and two lines in the worst case, and at 2 MiB and two lines while rotations keep up. One `log.rotation_blocked` line on
+stderr, per process, says which file stopped and at what size.
 
 Rotation is checked before each append and tolerates the two races concurrent appends produce: a peer that rotated first
-(`ENOENT`), and a peer that holds the file open on Windows (`EBUSY`, `EPERM`). A write that cannot be made disables the
-file for the rest of the process, after one `log.disabled` line on stderr — never a throw into the plugin (§2.4). stderr
-is written first, so the file is an addition: losing it costs the copy a report is read from, not the notice.
+(`ENOENT`, which leaves nothing to free), and a peer that holds the file open on Windows (`EBUSY`, `EPERM`). A refused
+rotation past the ceiling is the one case in which a line does not reach the file, and nothing is remembered about that
+decision: the next line measures the file again, so the appends return as soon as a rotation works or a peer's rotation
+has taken the oversized file away, with no state to clear and no second note. A write that cannot be made for any other
+reason disables the file for the rest of the process, after one `log.disabled` line on stderr — never a throw into the
+plugin (§2.4). The log directory is made once per process rather than once per line, and made again only by a write that
+finds it gone, which is also the one write that is retried: a host that cleans its logs out from under a running plugin
+costs neither a line nor a note. stderr is written first, so the file is an addition: losing it costs the copy a report
+is read from, not the notice.
 
 `VIBE_AGENT_DEBUG=1` adds one line per lifecycle event (ids, reasons and outcomes, never prompt, file or credential
 content) through the same writer, with two bounds. Each payload is `sanitize(JSON.stringify(data), 400)`, so a note that

@@ -15,8 +15,10 @@
 // The line is written after the stderr one and may never throw into the caller: a directory
 // that cannot be written disables the file for the rest of the process, after one stderr
 // note, and the plugin keeps serving (§2.4). Two OpenCode processes appending is the normal
-// case and needs no lock; a rotation they race on is tolerated, never repaired, and costs
-// size rather than a line.
+// case and needs no lock; a rotation they race on is tolerated, never repaired. Even then the
+// bound is a bound: a file at twice the cap that a refused rotation cannot free takes no more
+// lines, one `log.rotation_blocked` note says so once per process, and the appends come back
+// on their own when a rotation works again.
 
 import { appendFileSync, mkdirSync, renameSync, statSync } from "node:fs"
 import { homedir } from "node:os"
@@ -31,6 +33,17 @@ export const LOG_BACKUP = "opencode-vibe-agent.log.1"
 
 /** How large the live file may grow before it becomes the backup. */
 export const LOG_LIMIT = 1024 * 1024
+
+/**
+ * How large the live file may get, whatever the platform does with the rotation.
+ *
+ * Twice `LOG_LIMIT`. A peer that holds the file open on Windows refuses every rename this
+ * process makes for as long as it is held, so a cap a refused rotation is allowed to pass is
+ * not a cap: the file grows for as long as the peer lives. A line that finds the file here is
+ * stderr only, which leaves the file at this size plus the one line that carried it over, and
+ * the appends return when a rotation works (ARCHITECTURE §3.11).
+ */
+export const LOG_CEILING = 2 * LOG_LIMIT
 
 /** How many debug notes one activation writes before the rest are counted instead. */
 export const DEBUG_LINES = 200
@@ -75,6 +88,14 @@ export interface LogFileOptions {
   readonly now?: () => number
   /** The process a line is stamped with. */
   readonly pid?: number
+  /**
+   * The rename a rotation makes; the real one is `renameSync`.
+   *
+   * Injectable for the failure the platform raises and a test cannot reproduce: a file
+   * another process holds open on Windows refuses the rename, and nothing in this process
+   * can hold it the same way. `src/catalog.ts` takes its discard the same way.
+   */
+  readonly rename?: (from: string, to: string) => void
 }
 
 /**
@@ -92,6 +113,9 @@ export class LogFile {
   readonly #write: (line: string) => void
   readonly #now: () => number
   readonly #pid: number
+  readonly #rename: (from: string, to: string) => void
+  #directoryMade = false
+  #blockedNoted = false
   #disabled = false
   #debugLines = 0
   #suppressed = 0
@@ -102,6 +126,7 @@ export class LogFile {
     this.#write = options.write ?? ((line) => console.error(line))
     this.#now = options.now ?? (() => Date.now())
     this.#pid = options.pid ?? process.pid
+    this.#rename = options.rename ?? renameSync
   }
 
   /**
@@ -165,28 +190,99 @@ export class LogFile {
 
   #append(text: string): void {
     if (this.#disabled) return
-    try {
-      const path = join(this.#directory, LOG_FILE)
-      // The host's directory, which it creates for its own logs: a host that has written
-      // none yet has no directory, and losing the first line of the first activation to
-      // that is the whole point of this file.
-      mkdirSync(this.#directory, { recursive: true })
-      // Rotated before this line, so the live file holds the cap plus the line that made it
-      // exceed, and the backup the same: the pair never reaches two mebibytes by more than
-      // one line.
-      if (size(path) > LOG_LIMIT) rotate(path)
-      appendFileSync(path, `${new Date(this.#now()).toISOString()} [${this.#pid}] ${text}\n`, "utf8")
-    } catch (error) {
-      // Gives up the file for this process, and says so once. The note goes to stderr and
-      // nowhere else, which is the only place left: whatever made this fail is not something
-      // to write into the file that failed. Every line after this one is still stderr, so the
-      // plugin loses only the copy a report would have been read from.
-      this.#disabled = true
+    const path = join(this.#directory, LOG_FILE)
+    const record = `${new Date(this.#now()).toISOString()} [${this.#pid}] ${text}\n`
+    // Two attempts, for one reason: a host that cleaned its log directory out from under this
+    // process. Every other failure is a write that cannot be made, and costs the file once.
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
       try {
-        this.#write(`[vibe-agent] log.disabled ${sanitize(error, 200)}`)
-      } catch {
-        // A cost paid once: there is nowhere left to say it.
+        this.#makeDirectory()
+        this.#writeLine(path, record)
+        return
+      } catch (error) {
+        // SAFETY: `mkdirSync` and `appendFileSync` report their own failures as errno
+        // exceptions, so `code` is there.
+        if (attempt === 2 || (error as NodeJS.ErrnoException).code !== "ENOENT") {
+          // Gives up the file for this process, and says so once. The note goes to stderr and
+          // nowhere else, which is the only place left: whatever made this fail is not
+          // something to write into the file that failed. Every line after this one is still
+          // stderr, so the plugin loses only the copy a report would have been read from.
+          this.#disabled = true
+          try {
+            this.#write(`[vibe-agent] log.disabled ${sanitize(error, 200)}`)
+          } catch {
+            // A cost paid once: there is nowhere left to say it.
+          }
+          return
+        }
+        // A directory that is not there is the one failure a second attempt can fix, and it
+        // fixes it by being made again from scratch.
+        this.#directoryMade = false
       }
+    }
+  }
+
+  /**
+   * One line into the file, rotated first when the file is past the cap.
+   *
+   * The rotation is the only step that can lose the line, and it loses it only where the file
+   * has already reached `LOG_CEILING`: below it the file may keep growing toward the ceiling,
+   * because the lines a report is read from are worth the difference, and at it a refused
+   * rotation means this line would be exactly the growth the bound exists to stop.
+   *
+   * Nothing is cached about that decision, only the note: the next line measures the file
+   * again, so the appends come back as soon as a rotation works — this process's or another
+   * one's — with no state to clear and no second line on stderr.
+   */
+  #writeLine(path: string, record: string): void {
+    const before = size(path)
+    if (before > LOG_LIMIT && !this.#rotate(path) && before >= LOG_CEILING) {
+      if (!this.#blockedNoted) {
+        this.#blockedNoted = true
+        try {
+          this.#write(`[vibe-agent] log.rotation_blocked ${path} ${before} bytes`)
+        } catch {
+          // A cost paid once: there is nowhere left to say it.
+        }
+      }
+      return
+    }
+    appendFileSync(path, record, "utf8")
+  }
+
+  /**
+   * The host's log directory, made once per process.
+   *
+   * A `mkdir` on every line was a syscall per line for a directory that is there after the
+   * first one, on the path every notice and every debug note takes. The flag is cleared by a
+   * write that finds the directory gone, which is the one case where making it again is what
+   * the line needs.
+   */
+  #makeDirectory(): void {
+    if (this.#directoryMade) return
+    mkdirSync(this.#directory, { recursive: true })
+    this.#directoryMade = true
+  }
+
+  /**
+   * Frees the live file by renaming it over the backup.
+   *
+   * Two races are the normal case, because every OpenCode process appends here: another
+   * process rotated between this process's `stat` and its rename (`ENOENT`), or a peer holds
+   * the file open on Windows (`EBUSY`, `EPERM`). The first leaves nothing to free, so it
+   * answers true; the second answers false and leaves the caller to decide what the line
+   * costs, because a rotation that was lost must never cost the turn.
+   */
+  #rotate(path: string): boolean {
+    try {
+      this.#rename(path, join(dirname(path), LOG_BACKUP))
+      return true
+    } catch (error) {
+      // SAFETY: `renameSync` reports its own failures as errno exceptions, so `code` is there.
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === "ENOENT") return true
+      if (code === "EBUSY" || code === "EPERM") return false
+      throw error
     }
   }
 }
@@ -197,25 +293,5 @@ function size(path: string): number {
     return statSync(path).size
   } catch {
     return 0
-  }
-}
-
-/**
- * Frees the live file by renaming it over the backup.
- *
- * Two races are the normal case, because every OpenCode process appends here: another
- * process rotated between this process's `stat` and its rename (`ENOENT`), or a peer holds
- * the file open on Windows (`EBUSY`, `EPERM`). Both are tolerated — the append that follows
- * still writes a line, and the next line tries again — because a rotation that was lost
- * costs one file's worth of size and a plugin that threw would cost the turn.
- */
-function rotate(path: string): void {
-  try {
-    renameSync(path, join(dirname(path), LOG_BACKUP))
-  } catch (error) {
-    // SAFETY: `renameSync` reports its own failures as errno exceptions, so `code` is there.
-    const code = (error as NodeJS.ErrnoException).code
-    if (code === "ENOENT" || code === "EBUSY" || code === "EPERM") return
-    throw error
   }
 }
