@@ -27,7 +27,6 @@ import type { FormBridge, FormSource } from "../../src/acp/forms.ts"
 import { toolSpecs } from "../../src/model/language-model.ts"
 import { make as converter, type TurnEvent } from "../../src/model/convert.ts"
 import type { SessionKind } from "../../src/config.ts"
-import type { NoticeLevel } from "../../src/notices.ts"
 import type { SpawnSeam } from "../../src/runtime/process.ts"
 
 export const AGENT = join(import.meta.dir, "..", "fake", "agent.ts")
@@ -205,13 +204,6 @@ export interface HarnessOptions {
   readonly elicitationTimeoutMs?: number
   /** What this part reports through `notify`, as the plugin's one sender would receive it. */
   readonly notify?: NotifySink
-  /** Where this part's own records go: the cost a turn added (§3.6), as `Notifier.line` writes it. */
-  readonly record?: (line: string) => void
-  /**
-   * `costNoticeStep` from `vibe-agent.json` (§3.6): the USD step a session's spend is announced
-   * at, absent for the plugin's own default of 1, 0 for no announcement.
-   */
-  readonly costNoticeStep?: number
   /**
    * `allowPayg` from `vibe-agent.json` (ARCHITECTURE §5): `false` refuses a turn while the
    * account's allowance is spent. Absent follows the account, as an operator who never wrote
@@ -222,17 +214,13 @@ export interface HarnessOptions {
 
 /** One refusal a session reported: the level, the sentence, and any line override. */
 export interface Notified {
-  readonly level: NoticeLevel
+  readonly level: "warning" | "error"
   readonly message: string
-  readonly options?: { readonly line?: string; readonly moment?: true }
+  readonly options?: { readonly line?: string }
 }
 
 /** The `notify` a session is handed: the plugin wires the notifier here (§3.11). */
-export type NotifySink = (
-  level: NoticeLevel,
-  message: string,
-  options?: { readonly line?: string; readonly moment?: true },
-) => void
+export type NotifySink = (level: "warning" | "error", message: string, options?: { readonly line?: string }) => void
 
 export interface Harness {
   readonly dir: string
@@ -339,14 +327,12 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
     ...(options.forms === undefined ? undefined : { forms: formSourceOf(options.forms) }),
     ...(options.elicitationTimeoutMs === undefined ? undefined : { elicitationTimeoutMs: options.elicitationTimeoutMs }),
     ...(options.allowPayg === undefined ? undefined : { allowPayg: options.allowPayg }),
-    ...(options.costNoticeStep === undefined ? undefined : { costNoticeStep: options.costNoticeStep }),
     notify: (level, message, overrides) => {
       // One entry per refusal: the level and sentence a surface shows, and the line when it
       // differs. Built in one statement, because the record is read-only by design.
       notified.push(overrides === undefined ? { level, message } : { level, message, options: overrides })
       options.notify?.(level, message, overrides)
     },
-    ...(options.record === undefined ? undefined : { record: options.record }),
     note: (event, data) => events.push(data === undefined ? { event } : { event, data }),
   })
 

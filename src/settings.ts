@@ -29,15 +29,6 @@ export const SETTINGS_FILE = "vibe-agent.json"
 /** `containment`'s two values (ARCHITECTURE §3.5). */
 export type ContainmentMode = "job" | "taskkill"
 
-/**
- * The step `costNoticeStep` is read as: a number of USD, 0 or more, where 0 is the off switch
- * (§3.6). A negative step would name a crossing that never comes, so it is no setting at all.
- */
-const STEP = Schema.Finite.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0)))
-
-/** How a value that is not a step is described, in the file's warning and the option's. */
-const STEP_DEMAND = "a number of USD, 0 or more"
-
 /** The keys this build reads, and the whole list: anything else is an unknown key. */
 const SETTINGS_KEYS: ReadonlySet<string> = new Set([
   "binary",
@@ -47,7 +38,6 @@ const SETTINGS_KEYS: ReadonlySet<string> = new Set([
   "hostTools",
   "bridgeBinary",
   "allowPayg",
-  "costNoticeStep",
 ])
 
 /**
@@ -63,7 +53,6 @@ interface Draft {
   hostTools?: readonly string[] | null
   bridgeBinary?: string
   allowPayg?: boolean
-  costNoticeStep?: number
 }
 
 export type PluginSettings = Readonly<Draft>
@@ -208,15 +197,6 @@ export function parseSettings(text: string): ParsedSettings {
         draft.allowPayg = value
         break
       }
-      case "costNoticeStep": {
-        const value = Option.getOrUndefined(Schema.decodeUnknownOption(STEP)(raw))
-        if (value === undefined) {
-          warnings.push(`"costNoticeStep" must be ${STEP_DEMAND}, so it is ignored`)
-          break
-        }
-        draft.costNoticeStep = value
-        break
-      }
     }
   }
   return { settings: draft, warnings }
@@ -303,14 +283,6 @@ export function resolveOptions(input: ResolveInput): ResolvedOptions {
   if (draft.prestart === undefined && options.prestart !== undefined) draft.prestart = options.prestart
   if (draft.hostTools === undefined && options.hostTools !== undefined) draft.hostTools = options.hostTools
   if (draft.bridgeBinary === undefined && options.bridgeBinary !== undefined) draft.bridgeBinary = options.bridgeBinary
-  // The spend-notice step works from either place (§3.6). A value that fits nobody is ignored the
-  // way the file's own bad entry is, with one warning that names the option it came from.
-  const step = options.costNoticeStep
-  if (draft.costNoticeStep === undefined && step !== undefined && step !== null) {
-    const read = Option.getOrUndefined(Schema.decodeUnknownOption(STEP)(step))
-    if (read === undefined) warnings.push(refusedStep("costNoticeStep"))
-    else draft.costNoticeStep = read
-  }
   // Not `?? null`: a null option is the operator's "no value", not a setting to refuse.
   for (const key of FILE_ONLY) {
     const value = options[key]
@@ -326,9 +298,4 @@ const FILE_ONLY = ["containment", "allowPayg"] as const
 /** The one sentence a file-only option in `opencode.json` earns. */
 function ignoredOption(key: string, path: string): string {
   return `vibe-agent: the plugin option ${JSON.stringify(key)} is ignored: it is read only from ${path}`
-}
-
-/** The one sentence a value that is not a spend-notice step earns, in the plugin options. */
-function refusedStep(key: string): string {
-  return `vibe-agent: the plugin option ${JSON.stringify(key)} is ignored: it must be ${STEP_DEMAND}`
 }

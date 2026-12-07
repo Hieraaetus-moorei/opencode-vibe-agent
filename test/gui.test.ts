@@ -316,39 +316,6 @@ describe("what the window shows", () => {
     rig.close()
   })
 
-  test("an info notice about a moment is shown, and stays up for less than a warning", () => {
-    // The step a session's spend has just crossed (§3.6) is the one `info` notice a user asked to
-    // see; the flag is what says so, and the level keeps its own short duration.
-    const rig = window({ focused: true })
-    rig.deliver(
-      notice({
-        id: "info-2",
-        level: "info",
-        message: "This session has used $1.50 of Vibe credit (Vibe's own count).",
-        moment: true,
-      }),
-    )
-    expect(rig.toasts).toEqual([
-      {
-        title: "Vibe Agent",
-        description: "This session has used $1.50 of Vibe credit (Vibe's own count).",
-        variant: "default",
-        duration: 5_000,
-      },
-    ])
-    rig.close()
-  })
-
-  test("a moment that is not `true` is not a notice at all", () => {
-    // The flag is `true` when present: another value is a payload the server never writes, and
-    // reading it as one would show an `info` notice nobody asked for.
-    const rig = window()
-    rig.deliver({ ...notice({ level: "info" }), moment: "yes" })
-    rig.deliver({ ...notice({ level: "info" }), moment: "false" })
-    expect(rig.toasts).toEqual([])
-    rig.close()
-  })
-
   test("a payload that is not a notice is dropped, not shown as undefined", () => {
     const rig = window()
     rig.deliver({ level: "error" })

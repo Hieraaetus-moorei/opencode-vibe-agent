@@ -76,11 +76,11 @@ export const EMPTY_USAGE: LanguageModelV3Usage = {
 }
 
 /**
- * An ACP session update as it arrives on the wire: the counters below, the `cost` this plugin
- * also reads (`./cost.ts`), and everything else the runtime sends. Named once, so the readers of
- * one wire shape state the same type and an update is never re-described at each call site.
+ * An ACP session update as it arrives on the wire: the counters below, and everything else the
+ * runtime sends. Named once, so the readers of one wire shape state the same type and an update
+ * is never re-described at each call site.
  */
-export type Update = Record<string, unknown>
+type Update = Record<string, unknown>
 
 /** The counters Vibe reports, cumulative per session when unmodified. */
 export interface Counts {
