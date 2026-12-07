@@ -135,6 +135,11 @@ export interface SessionOptions {
   readonly directory: DirectorySource
   /** Decision trace: used by tests and by the packaged gates, never for secrets. */
   readonly note?: (event: string, data?: Record<string, unknown>) => void
+  /**
+   * What a refusal a user has to act on is reported through as well as thrown: the one
+   * sender that keeps the log line and the toast together (ARCHITECTURE §3.11).
+   */
+  readonly notify?: (level: "warning" | "error", message: string) => void
   /** Bounded wait for `session/cancel` to settle its prompt (§3.5). */
   readonly cancelSettleMs?: number
   /**
@@ -2151,8 +2156,18 @@ export class Sessions {
       decideAllowance(await account)
     } catch (error) {
       if (live.fenced.value) throw cancelled()
-      if (error instanceof Refused) throw error
-      throw new Refused(`vibe-agent: the credential check failed, so the request is refused (${sanitize(error, 400)})`)
+      // Every refusal here is §5's fail-closed gate, so each one is an error a user has to
+      // act on: reported through `notify` before it travels, because the stream error is the
+      // only other reading and a toast is the one that reaches a session they are not in.
+      if (error instanceof Refused) {
+        this.options.notify?.("error", error.message)
+        throw error
+      }
+      const refusal = new Refused(
+        `vibe-agent: the credential check failed, so the request is refused (${sanitize(error, 400)})`,
+      )
+      this.options.notify?.("error", refusal.message)
+      throw refusal
     }
     entry.checkedModel = key
   }

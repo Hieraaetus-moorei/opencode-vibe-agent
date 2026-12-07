@@ -63,6 +63,8 @@ import {
   type RuntimeResolution,
 } from "./runtime/locate.ts"
 import { register, retire } from "./runtime/router.ts"
+import { Notifier } from "./notify.ts"
+import { readSettings, resolveOptions, settingsPath, settingsWarning } from "./settings.ts"
 
 const PROVIDER = Provider.ID.make(PROVIDER_ID)
 
@@ -97,32 +99,49 @@ export default Plugin.define({
   effect: (ctx) =>
     Effect.gen(function* () {
       const options = ctx.options as Record<string, unknown>
+      const env = process.env
+      // The plugin's own file (§3.12), read before any option is judged: it outranks the
+      // options for everything it sets, and `containment`/`allowPayg` come from nowhere
+      // else, because a cloned project's `opencode.json` can carry plugin options.
+      const settingsFile = settingsPath(env)
+      const file = readSettings(settingsFile)
+      // Every warning this part raises goes through one notifier: one log line each, a
+      // repeat dropped, and a toast when this process has a surface for one. The server
+      // part has none (§3.10), which is why the TUI entrypoint exists.
+      const notifier = new Notifier()
+      const ignored = settingsWarning(settingsFile, file.warnings)
+      if (ignored !== undefined) notifier.notify("warning", ignored)
+      const merged = resolveOptions({ pluginOptions: options, file, path: settingsFile })
+      for (const warning of merged.warnings) notifier.notify("warning", warning)
       // An option that cannot name a runtime is reported before anything is looked up: a
       // fallback to `VIBE_ACP_PATH` or `PATH` would run an install the operator did not
       // point at, and look like a working setup (§3.1, README "Options").
-      const refused = optionFailure(options)
+      const refused = optionFailure(merged.settings)
       // The `--version` probe runs inside Effect.promise: awaited, never blocking the
       // host's event loop while the runtime answers.
       const resolved: RuntimeResolution =
         refused === undefined
-          ? yield* Effect.promise(() => resolveRuntime({ binary: stringOption(options.binary) }))
+          ? yield* Effect.promise(() => resolveRuntime({ binary: stringOption(merged.settings.binary) }))
           : refused
       // One line per activation, before anything else can fail: which runtime this
       // process runs on, or why there is none. A support report starts with this line.
-      console.error(
-        resolved.runtime === undefined
-          ? `[vibe-agent] runtime.placeholder ${resolved.error}`
-          : `[vibe-agent] runtime.resolved ${resolved.runtime.binary}` +
-              (resolved.runtime.version === undefined ? " (version unparsed)" : ` v${resolved.runtime.version}`),
-      )
+      // The resolved line is a note; the placeholder is the one a user has to act on.
+      if (resolved.runtime === undefined) {
+        notifier.notify("error", `runtime.placeholder ${resolved.error}`)
+      } else {
+        notifier.notify(
+          "info",
+          `runtime.resolved ${resolved.runtime.binary}` +
+            (resolved.runtime.version === undefined ? " (version unparsed)" : ` v${resolved.runtime.version}`),
+        )
+      }
       // Soft on purpose (D8): a missing or too-old runtime is a model that explains the
       // fix, never a failed activation. Only a broken option fails activation.
       const binary = resolved.runtime?.binary
-      const args = argsOption(options.args)
-      const env = process.env
+      const args = argsOption(merged.settings.args)
       // The spare is on unless the option says otherwise; a value that is neither absent
       // nor a boolean fails activation here, before any child is started on its strength.
-      const raw = options.prestart
+      const raw = merged.settings.prestart
       if (!isPrestart(raw)) throw new Error(PRESTART_REFUSAL)
       const prestart = raw ?? true
       // Windows containment (ARCHITECTURE §3.5): absent is the Job Object, and a child
@@ -130,12 +149,16 @@ export default Plugin.define({
       // to a job-less spawn, read and validated before any child is started on it. What
       // it gives up is a Windows guarantee, so only a Windows host is told about it;
       // POSIX ignores the option and keeps its process group.
-      const rawContainment = options.containment
-      if (!isContainment(rawContainment)) throw new Error(CONTAINMENT_REFUSAL)
+      const rawContainment = merged.settings.containment
+      if (!isContainment(rawContainment)) {
+        notifier.notify("error", CONTAINMENT_REFUSAL)
+        throw new Error(CONTAINMENT_REFUSAL)
+      }
       const containment = rawContainment ?? "job"
       if (containment === "taskkill" && process.platform === "win32") {
-        console.error(
-          "[vibe-agent] containment.taskkill the Windows Job Object is skipped, so kill-on-close is not available " +
+        notifier.notify(
+          "warning",
+          "containment.taskkill the Windows Job Object is skipped, so kill-on-close is not available " +
             "and a child orphaned by a host crash is not cleaned up",
         )
       }
@@ -159,19 +182,24 @@ export default Plugin.define({
       // The host-tool bridge (ARCHITECTURE §4.6): on by default, off for `null` and `[]`.
       // An explicit array is an allowlist; absent is automatic, and automatic means the
       // empty array — the session advertises what each request actually carried.
-      const decision = decideHostTools(options.hostTools)
+      const decision = decideHostTools(merged.settings.hostTools)
       const wiring = wireBridge(
         decision,
-        decision.mode === "off" ? undefined : bridgeBinaryOption(options.bridgeBinary, env),
+        decision.mode === "off" ? undefined : bridgeBinaryOption(merged.settings.bridgeBinary, env),
         fileURLToPath(new URL("./bridge.mjs", import.meta.url)),
       )
-      if (wiring.disabled !== undefined) console.error(wiring.disabled)
+      if (wiring.disabled !== undefined) notifier.notify("warning", wiring.disabled)
       const bridge = wiring.bridge
       const hostTools =
         bridge === undefined ? undefined : decision.mode === "allow" ? [...decision.tools] : []
       const sessions = new Sessions({
         launcher: { binary, args, env, containment },
         store,
+        // Every refusal this part raises that a user has to act on is a notice, not only a
+        // stream error: the toast it earns is decided in one place (§3.11).
+        notify: (level, message) => {
+          notifier.notify(level, message)
+        },
         // Opt-in diagnostics: lifecycle notes (ids, reasons, outcomes; never content)
         // on stderr, which OpenCode's server log captures.
         ...(env.VIBE_AGENT_DEBUG
@@ -210,7 +238,7 @@ export default Plugin.define({
       if (bridge !== undefined) {
         const failure = yield* Effect.promise(() => sessions.ready())
         if (failure !== undefined) {
-          console.error(`[vibe-agent] hostTools.disabled ${failure}`)
+          notifier.notify("warning", `hostTools.disabled ${failure}`)
           hostBridge = false
         }
       }
@@ -220,17 +248,17 @@ export default Plugin.define({
       // that lost the file, is one logged line and nothing else (§2.4).
       const bundled = bundledSkill()
       if ("failure" in bundled) {
-        console.error(`[vibe-agent] skill.disabled ${bundled.failure}`)
+        notifier.notify("warning", `skill.disabled ${bundled.failure}`)
       } else {
         const registration = yield* registerSkill(ctx.skill, bundled.skill)
         if (registration === undefined) {
-          console.error("[vibe-agent] skill.disabled the host's skill registry publishes no `transform`")
+          notifier.notify("warning", "skill.disabled the host's skill registry publishes no `transform`")
         } else {
           yield* Effect.addFinalizer(() => registration.dispose)
           // The seed's bridge note names this skill, so the sessions know it is servable
           // before the first turn renders one (§4.6).
           sessions.skillRegistered(bundled.skill.id)
-          console.error(`[vibe-agent] skill.registered ${bundled.skill.id}`)
+          notifier.notify("info", `skill.registered ${bundled.skill.id}`)
         }
       }
       register(generation, sessions)
@@ -414,12 +442,12 @@ export default Plugin.define({
             // failure leaves (ARCHITECTURE §3.7). It is produced for every error, never
             // only for the shapes `discoveryFailureLine` names.
             .then((found) => {
-              if (found.warning) console.error(`[vibe-agent] discovery.cleanup ${sanitize(found.warning)}`)
+              if (found.warning) notifier.notify("warning", `discovery.cleanup ${sanitize(found.warning)}`)
               return found
             })
             .catch((error: unknown) => {
               const line = discoveryFailureLog(error, discovery.signal.aborted)
-              if (line) console.error(line)
+              if (line !== undefined) notifier.notify("error", line)
               throw error
             }),
         )
@@ -428,7 +456,7 @@ export default Plugin.define({
         // a discovery that ran and named none. Activation cannot report it, because there
         // the same condition is "no cache yet", which is the ordinary first start.
         if (next === undefined) {
-          console.error(catalogEmptyLine())
+          notifier.notify("error", catalogEmptyLine())
           return
         }
         catalog = [...next.row.models]
@@ -447,7 +475,7 @@ export default Plugin.define({
           }),
         )
         if (Exit.isFailure(published) && (Cause.hasFails(published.cause) || Cause.hasDies(published.cause))) {
-          console.error(catalogPublishLine(Cause.squash(published.cause)))
+          notifier.notify("error", catalogPublishLine(Cause.squash(published.cause)))
         }
       }).pipe(Effect.catchCause(() => Effect.void))
       // Only a missing or stale cache is refreshed; a fresh one is served as is. The spare
@@ -462,8 +490,12 @@ export default Plugin.define({
     }).pipe(Effect.orDie),
 })
 
-/** The marker every failed discovery carries, and what the empty-reason check measures against. */
-const FAILED = "[vibe-agent] discovery.failed "
+/**
+ * The event every failed discovery reports, and what the empty-reason check measures
+ * against. Bare, without the `[vibe-agent]` marker: `Notifier` composes that, so there is
+ * exactly one place a line can lose it (§3.11).
+ */
+const FAILED = "discovery.failed "
 
 /**
  * What a refresh reports when discovery fails (ARCHITECTURE §3.7). A refresh aborted
@@ -519,7 +551,7 @@ function failureText(cause: unknown): string {
  * which every fresh start has for a second before the models arrive.
  */
 export function catalogEmptyLine(): string {
-  return "[vibe-agent] catalog.empty discovery returned no models; the provider keeps the model list it had"
+  return "catalog.empty discovery returned no models; the provider keeps the model list it had"
 }
 
 /**
@@ -529,7 +561,7 @@ export function catalogEmptyLine(): string {
  * cache on the previous list with nothing in the host's log to say why.
  */
 export function catalogPublishLine(cause: unknown): string {
-  return `[vibe-agent] catalog.failed ${sanitize(cause, 400)}`
+  return `catalog.failed ${sanitize(cause, 400)}`
 }
 
 /**
@@ -884,7 +916,7 @@ export function wireBridge(
   if (binary === undefined) {
     return {
       disabled:
-        "[vibe-agent] hostTools.disabled no JavaScript runtime for the private host bridge; " +
+        "hostTools.disabled no JavaScript runtime for the private host bridge; " +
         "set the plugin option `bridgeBinary` to node, or put `node` on PATH",
     }
   }
