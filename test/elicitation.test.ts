@@ -585,10 +585,17 @@ describe("elicitation roundtrip", () => {
     // The host resends the whole conversation, so this is the next request on the same
     // OpenCode session — the one that finds the surface gone.
     await h.drive({ prompt: conversation("one", "two"), tools: [QUESTION_TOOL, ...PASSED_TOOLS] })
+    // The bridge says hello on its own schedule, and its list is computed from the session as it
+    // stands when the hello is answered. The list this case is about is the one answered after
+    // this session found no surface, so the condition is that ordering in the recorded events —
+    // never a clock: a read that ran before the hello landed saw the first child's answer and
+    // called it the second's.
     const offered = await waitFor(() => {
-      const lists = h.events.filter((event) => event.event === "tools.advertised")
-      const tools = lists.length === 0 ? undefined : lists[lists.length - 1]?.data?.tools
-      return Array.isArray(tools) ? tools : undefined
+      const disabled = h.events.findIndex((event) => event.event === "elicitation.disabled")
+      if (disabled < 0) return undefined
+      const hello = h.events.slice(disabled).find((event) => event.event === "tools.advertised")
+      const tools = hello?.data?.tools
+      return Array.isArray(tools) ? (tools as string[]) : undefined
     })
     expect(offered).toContain("question")
     expect(h.events.some((event) => event.event === "elicitation.disabled")).toBe(true)
