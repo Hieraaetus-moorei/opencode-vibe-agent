@@ -853,10 +853,11 @@ Each line looks like `2026-12-07T08:24:47.123Z [4242] [vibe-agent] runtime.resol
 every OpenCode process appends to the same file.
 
 The file is bounded and nothing has to be cleaned up by hand. Past 1 MiB it is renamed to `opencode-vibe-agent.log.1`
-and a fresh file is started, so the two together never hold more than 2 MiB and the one line that crossed the cap, and
-there is only ever one backup. A write that fails — a directory with no room, a permission problem — disables the file
-for that process after one `log.disabled` line on stderr: the plugin keeps serving turns and keeps writing its stderr
-lines.
+and a fresh file is started, so neither file holds more than 1 MiB plus the line that made it exceed, and there is only
+ever one backup: the one a rotation replaces is the only copy that goes. A rotation that another process's open handle
+refuses on Windows costs size, not lines — the live file keeps growing until a rotation succeeds. A write that fails — a
+directory with no room, a permission problem — disables the file for that process after one `log.disabled` line on
+stderr: the plugin keeps serving turns and keeps writing its stderr lines.
 
 ## What is written where, and rollback
 

@@ -33,9 +33,10 @@ All notable changes to this project are documented here. The format follows
   `allowPayg` are read from this file alone, because a cloned project's `opencode.json` can carry plugin options; the
   same key there is ignored with a warning naming the file. Every other option works from either place, and the file
   wins. `allowPayg` parses and changes no behaviour in this release.
-- One sender for every warning and error the plugin raises: one `[vibe-agent] <message>` line in OpenCode's log and one
-  toast on whichever surface the process has, with a repeat at the same level dropped so a failure that recurs leaves one
-  line per reason. The TUI entrypoint is the surface that exists today; an `error` stays up 20 s and a `warning` 8 s.
+- One sender for every warning and error the plugin raises: one `[vibe-agent] <message>` line, on stderr and in the
+  plugin's own log file, and one toast on whichever surface the process has, with a repeat at the same level dropped so a
+  failure that recurs leaves one line per reason. The TUI entrypoint is the surface that exists today; an `error` stays up
+  20 s and a `warning` 8 s.
 - The `containment` setting, `"job"` by default, read from `vibe-agent.json`. On Windows a Job Object still owns the
   child and a child that cannot be contained is never started; `containment: "taskkill"` is the explicit job-less opt-in
   for a host without `bun:ffi`, where teardown runs `taskkill /PID <pid> /T /F` and reports the child gone only when its
@@ -49,12 +50,15 @@ All notable changes to this project are documented here. The format follows
   appends to `opencode-vibe-agent.log` in OpenCode's log directory — `<XDG_DATA_HOME|~/.local/share>/opencode/log`, the
   same XDG rule on every platform, so `%USERPROFILE%\.local\share\opencode\log` on Windows — with the instant and the
   process id, which is what tells two OpenCode processes' lines apart in one file. Past 1 MiB the file is renamed to
-  `opencode-vibe-agent.log.1` and a fresh one is started, so the pair never holds more than two mebibytes and the line
-  that crossed the cap, and nothing is deleted. Rotation tolerates the two races concurrent appends produce (a peer that
-  rotated first, a peer holding the file open on Windows), and an append that cannot be made disables the file for that
-  process after one `log.disabled` line on stderr rather than throwing into a turn. A debug note's payload is
-  `sanitize(JSON.stringify(data), 400)` and one activation writes at most 200 of them, then one `debug.suppressed <n>`
-  line at dispose. `README` has the paths under "Troubleshooting: where the logs are" and `ARCHITECTURE` §3.11 the
+  `opencode-vibe-agent.log.1` and a fresh one is started, so neither file holds more than 1 MiB plus the line that made
+  it exceed, and the backup a rotation replaces is the only copy that goes. Rotation tolerates the two races concurrent
+  appends produce (a peer that rotated first, a peer holding the file open on Windows); while a rotation is refused the
+  live file keeps growing, because a plugin that threw over a log would cost the turn. An append that cannot be made
+  disables the file for that process after one `log.disabled` line on stderr rather than throwing into a turn. A debug
+  note's payload is `sanitize(JSON.stringify(data), 400)` and one activation writes at most 200 of them, then one
+  `debug.suppressed <n>` line at dispose. Both entrypoints write the file, so a line only the TUI could raise — a runtime
+  it could not resolve while no server answered — is in it too, and a notice carrying a child's multi-line stderr tail is
+  one line there. `README` has the paths under "Troubleshooting: where the logs are" and `ARCHITECTURE` §3.11 the
   contract.
 
 ### Changed

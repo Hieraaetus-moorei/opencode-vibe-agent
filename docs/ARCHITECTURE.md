@@ -494,11 +494,18 @@ platform (`packages/util/src/global.ts`, `@opencode/util/dist/global-roots.js`),
 config directory, and `packages/util/src/observability/logging.ts` is where the files the host rotates are built. A
 Windows user therefore gets `%USERPROFILE%\.local\share\opencode\log`, and the plugin's file sits beside the host's own.
 Every file line carries the instant and the pid that wrote it — `<ISO instant> [<pid>] [vibe-agent] <line>` — because two
-OpenCode processes append to one file and a report has to say which process a line came from.
+OpenCode processes append to one file and a report has to say which process a line came from. One notice is one line
+there: a notice that carries a child's stderr tail keeps the newlines `sanitize` leaves in it on stderr, and they are
+escaped on the way into the file, because the file is what a report greps line by line. Both entrypoints write it — the
+server part as it raises a notice, and the TUI entrypoint for what only it can raise (a runtime it could not resolve
+while no server answered), while what the server already reported reaches the TUI as `show`, which writes nothing.
 
 The file is bounded, and there is one of them rather than one per process: past 1 MiB it is renamed over
-`opencode-vibe-agent.log.1` and started again, so the pair never holds more than two mebibytes and the one line that
-crossed the cap, and nothing is ever deleted — only a process that is still running could decide a deletion is safe.
+`opencode-vibe-agent.log.1` and started again, so neither file holds more than the cap and the line that made it exceed,
+and the backup the rotation replaces is the one copy it discards. A rotation a peer's open handle refuses on Windows
+costs size and not the line — the live file keeps growing until a rotation succeeds — because a plugin that threw over a
+log would cost the turn.
+
 Rotation is checked before each append and tolerates the two races concurrent appends produce: a peer that rotated first
 (`ENOENT`), and a peer that holds the file open on Windows (`EBUSY`, `EPERM`). A write that cannot be made disables the
 file for the rest of the process, after one `log.disabled` line on stderr — never a throw into the plugin (§2.4). stderr
