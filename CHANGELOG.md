@@ -50,16 +50,19 @@ All notable changes to this project are documented here. The format follows
   appends to `opencode-vibe-agent.log` in OpenCode's log directory — `<XDG_DATA_HOME|~/.local/share>/opencode/log`, the
   same XDG rule on every platform, so `%USERPROFILE%\.local\share\opencode\log` on Windows — with the instant and the
   process id, which is what tells two OpenCode processes' lines apart in one file. Past 1 MiB the file is renamed to
-  `opencode-vibe-agent.log.1` and a fresh one is started, so neither file holds more than 1 MiB plus the line that made
-  it exceed, and the backup a rotation replaces is the only copy that goes. Rotation tolerates the two races concurrent
-  appends produce (a peer that rotated first, a peer holding the file open on Windows); while a rotation is refused the
-  live file keeps growing, because a plugin that threw over a log would cost the turn. An append that cannot be made
-  disables the file for that process after one `log.disabled` line on stderr rather than throwing into a turn. A debug
-  note's payload is `sanitize(JSON.stringify(data), 400)` and one activation writes at most 200 of them, then one
-  `debug.suppressed <n>` line at dispose. Both entrypoints write the file, so a line only the TUI could raise — a runtime
-  it could not resolve while no server answered — is in it too, and a notice carrying a child's multi-line stderr tail is
-  one line there. `README` has the paths under "Troubleshooting: where the logs are" and `ARCHITECTURE` §3.11 the
-  contract.
+  `opencode-vibe-agent.log.1` and a fresh one is started, so a rotation that works leaves neither file holding more than
+  1 MiB plus the line that made it exceed, and the backup a rotation replaces is the only copy that goes. Rotation
+  tolerates the two races concurrent appends produce (a peer that rotated first, a peer holding the file open on
+  Windows), and the bound survives them: a live file at 2 MiB whose rotation is refused takes no more lines, and one
+  `log.rotation_blocked` line on stderr says so once per process, so the file stops at 2 MiB plus the one line that
+  carried it over. The appends return by themselves when a rotation works again or another process has rotated the
+  oversized file away. An append that cannot be made disables the file for that process after one `log.disabled` line on
+  stderr rather than throwing into a turn; the log directory is made once per process, and a line that finds it gone
+  makes it again and retries. A debug note's payload is `sanitize(JSON.stringify(data), 400)` and one activation writes
+  at most 200 of them, then one `debug.suppressed <n>` line at dispose. Both entrypoints write the file, so a line only
+  the TUI could raise — a runtime it could not resolve while no server answered — is in it too, and a notice carrying a
+  child's multi-line stderr tail is one line there. `README` has the paths under "Troubleshooting: where the logs are"
+  and `ARCHITECTURE` §3.11 the contract.
 
 ### Changed
 
