@@ -4,7 +4,34 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## 0.4.1 (unreleased)
+
+### Changed
+
+- **A pre-started `vibe-acp` is retired after `idleTimeout`, like the session children it stands in for.** `prestart`
+  keeps one spare per activated location so a first message does not wait for the runtime to boot, and nothing ended
+  it: the idle clock belonged to a session, and a spare belongs to none. An app with ten folders held ten idle
+  runtimes for as long as it ran. The spare now sits on the same `idleTimeout` — five minutes by default, `0` or
+  `false` never retires — from the moment it stands until a session adopts it or another directory displaces it, and
+  it is ended through the same contained teardown a session's child gets. Nothing is warmed behind it, so a quiet
+  location holds no process at all; the next message there starts a child and pays the cold start the spare existed
+  to avoid.
+
+### Fixed
+
+- **A plugin reload no longer cuts the cached models off from the generation that is serving them.** OpenCode keeps
+  one language model per location and serves it again after this plugin's hooks are replaced. The router that maps a
+  request to its runtime was a map on the module, so the reloaded module started with an empty one and a request the
+  live generation should have taken was refused as having no live generation behind it. The registry is one map per
+  process now, under a symbol key beside the child registry, so every module instance reads the map the last one
+  wrote. A request that genuinely has no live generation behind it is still refused, with the same message and
+  nothing sent.
+
+### Packaging
+
+- **The tarball is the same bytes on every platform.** Line endings are pinned to LF in `.gitattributes`, so a
+  checkout on Windows with `core.autocrlf=true` no longer packs CRLF into `npm pack`'s output, and the tarball packed
+  there matches the one CI packs from the same commit. The file list is unchanged.
 
 ## [0.4.0] — 2026-12-07
 
