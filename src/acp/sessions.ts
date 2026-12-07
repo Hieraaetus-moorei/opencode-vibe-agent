@@ -16,9 +16,11 @@ import { createHash, randomBytes } from "node:crypto"
 import { statSync } from "node:fs"
 import { isAbsolute, resolve } from "node:path"
 import type { LanguageModelV3Prompt, LanguageModelV3Usage } from "@ai-sdk/provider"
+import type { CreateElicitationRequest, CreateElicitationResponse } from "@agentclientprotocol/sdk"
 import { Effect, Fiber } from "effect"
 import {
   NATIVE_TOOL_NAMES,
+  PROVIDER_ID,
   STORAGE_SESSION,
   TOOL_STEERS,
   UTILITY_SETTING,
@@ -29,6 +31,7 @@ import {
   type SessionKind,
 } from "../config.ts"
 import { sanitize } from "../redact.ts"
+import type { NoticeOptions } from "../notify.ts"
 import { settles, stopAll, type SpawnSeam, type Teardown } from "../runtime/process.ts"
 import {
   AcpClient,
@@ -52,6 +55,8 @@ import {
   type BridgeTransport,
 } from "./bridge.ts"
 import { answer, decide, map, type AnnouncedCall, type Assert, type AssertRequest } from "./permission.ts"
+import { answerOf, mapElicitation } from "./elicitation.ts"
+import type { FormBridge, FormSource, FormSurface } from "./forms.ts"
 import { instructionSources } from "../model/instructions.ts"
 import {
   MAX_IMAGES_PER_PROMPT,
@@ -63,9 +68,13 @@ import {
   content,
   decodedBytes,
   followUp,
+  renderBranchHistory,
+  renderRequestUser,
   renderUser,
   seedEndsWith,
+  storedUser,
   transcript,
+  type BranchHistoryMessage,
   type ImageBlock,
 } from "../model/prompt.ts"
 import {
@@ -118,11 +127,30 @@ export interface SessionStore {
 export type DirectorySource = (sessionID: string) => Promise<string>
 
 /**
- * The slice of OpenCode's stored messages the branch operations read. It is a
- * structural type on purpose: the plugin's context hook owns the real one, and
- * the registry only needs the user messages' ids and rendered content.
+ * The fields of one OpenCode session message this registry reads from
+ * `ctx.session.context` (§3.4). An assistant message carries the model that produced it,
+ * and one from another provider is history Vibe never saw even when the user messages
+ * still extend what it delivered.
  */
-export interface ContextMessageInput {
+export interface HistoryMessage extends BranchHistoryMessage {
+  readonly id: string
+  readonly model?: { readonly providerID: string }
+}
+
+/** A request message the host may have stamped with the id of the message it stored. */
+interface IdentifiedMessage {
+  readonly id?: string
+}
+
+/** The visible history of an OpenCode session, as the host reports it. */
+export type HistorySource = (sessionID: string) => Promise<ReadonlyArray<HistoryMessage>>
+
+/**
+ * The slice of a request message the branch map reads: the context hook reports the
+ * request's own messages, whose ids and rendered content are the only place an OpenCode
+ * boundary can be named (§3.4).
+ */
+export interface RequestMessageInput {
   readonly id?: unknown
   readonly role?: unknown
   readonly content?: unknown
@@ -132,6 +160,17 @@ export interface ContextMessageInput {
 export interface ForkBoundary {
   readonly type: "before" | "through"
   readonly messageID: string
+}
+
+/**
+ * One Vibe journal entry as storage keeps it (§3.4): the id the last `session/load`
+ * replay named it by, and how many OpenCode user messages it carries. Ids and counts
+ * only; a seed packs several messages into one entry, which is why the count is what
+ * is kept, and an entry added since the last replay carries its count alone.
+ */
+export interface JournalCover {
+  readonly id?: string
+  readonly covers: number
 }
 
 /** One OpenCode user message the branch map can anchor to. */
@@ -158,8 +197,19 @@ export interface SessionOptions {
   readonly assert: Assert
   /** `ctx.session.get`'s location, read once per session (ARCHITECTURE §3.1). */
   readonly directory: DirectorySource
+  /** The session's visible history, read once per turn for foreign assistant messages (§3.4). */
+  readonly history: HistorySource
   /** Decision trace: used by tests and by the packaged gates, never for secrets. */
   readonly note?: (event: string, data?: Record<string, unknown>) => void
+  /**
+   * What a refusal a user has to act on is reported through as well as thrown: the one
+   * sender that keeps the log line and the toast together (ARCHITECTURE §3.11).
+   *
+   * `line` overrides the log line alone: a `Refused` sentence opens with `vibe-agent:` for
+   * the stream error it becomes, and that marker is `Notifier`'s to compose, not a refusal's
+   * to repeat.
+   */
+  readonly notify?: (level: "warning" | "error", message: string, options?: NoticeOptions) => void
   /** Bounded wait for `session/cancel` to settle its prompt (§3.5). */
   readonly cancelSettleMs?: number
   /**
@@ -188,6 +238,18 @@ export interface SessionOptions {
    * needed to answer exactly that one.
    */
   readonly permissionWatch?: PermissionWatch
+  /**
+   * Where a session asks for OpenCode's form surface (ARCHITECTURE §4.7). The
+   * source answers with a bridge when this activation proved it is the same
+   * process as the local OpenCode service, so `elicitation.form` is advertised
+   * and the native `ask_user_question` is enabled; with no bridge, `question`
+   * stays on the host-tool bridge. It is asked per session, because a host whose
+   * service went away (or came back) must not keep a dead surface for the life of
+   * the activation.
+   */
+  readonly forms?: FormSource
+  /** How long a question may wait for the user; defaults to thirty minutes. */
+  readonly elicitationTimeoutMs?: number
 }
 
 /** The forwarded slice of the host's permission domain. */
@@ -203,6 +265,8 @@ const FORK_SETTLE_MS = 5_000
 
 /** How long a fork child's first turn waits for the durable `session.forked` event. */
 const FORK_NOTICE_GRACE_MS = 2_000
+/** A question is human-paced; thirty minutes is a bound, not a deadline. */
+const DEFAULT_ELICITATION_TIMEOUT_MS = 30 * 60_000
 
 /**
  * The waits before each resend of a prompt a stale turn refused (§3.1). Cancelling that
@@ -255,8 +319,18 @@ interface SessionRow {
   vibeSessionId: string
   seen?: Seen
   messages?: number
-  /** How many OpenCode user messages each journal entry carries, parallel to the journal. */
-  covers?: number[]
+  /**
+   * The assistant message ids from other providers already in this Vibe session's seed
+   * (§3.4). A new one means the visible history gained an answer or tool round Vibe
+   * never received, so the session must be seeded again.
+   */
+  foreign?: string[]
+  /**
+   * The Vibe journal this row describes, entry by entry (§3.4): the id the last replay
+   * named it by, and how many OpenCode user messages it carries. Ids and counts only,
+   * never message text.
+   */
+  journal?: JournalCover[]
   wakes?: string[]
   pending?: string[]
   /** The request in flight, until a replay proves its delivery and the row settles. */
@@ -375,6 +449,13 @@ interface Entry {
    */
   trust?: WorkspaceTrust
   child?: AcpClient
+  /**
+   * The form surface this entry's child asks through (§4.7). Set once the child
+   * handshake advertised `elicitation.form` and clear when the session has none,
+   * which is what keeps `question` on the host-tool bridge for exactly that
+   * session instead of overriding the operator's `hostTools` list everywhere.
+   */
+  forms?: FormBridge
   /** The retirement of the child this entry last owned, joined before a respawn. */
   closing?: Promise<void>
   /**
@@ -386,6 +467,11 @@ interface Entry {
   /** The persistent ACP session, reopened with `session/load` after a restart. */
   vibeSessionId?: string
   seen?: Seen
+  /**
+   * The foreign assistant message ids the current Vibe session was seeded with (§3.4).
+   * Present only when the history held at least one; an empty set is absent.
+   */
+  foreign?: string[]
   /** Cumulative counters as of `session/new` or `session/load` (ARCHITECTURE §3.6). */
   baseline?: Counts
   /** The model whose §5 gate passed on this ACP session. */
@@ -470,6 +556,8 @@ interface Spare {
   /** The handshake, awaited by the adopter instead of a second process being started. */
   readonly ready: Promise<void>
   target?: Entry
+  /** The form surface its handshake advertises, handed to the entry that adopts it. */
+  forms?: FormBridge
 }
 
 /**
@@ -508,7 +596,7 @@ const RESOURCE_FIELDS: Readonly<Record<string, { readonly field: string; readonl
 /** MCP's own tool-name rule: what Vibe can announce back to the model. */
 const MCP_TOOL_NAME = /^[A-Za-z0-9_-]{1,64}$/
 
-/** Whether a message carries media, whose lineage key includes a fingerprint. */
+/** Whether a request message carries media, whose lineage key includes a fingerprint. */
 function hasMedia(content: unknown): boolean {
   if (!Array.isArray(content)) return false
   return content.some((part) => {
@@ -535,6 +623,10 @@ interface Plan {
    * before the session is open.
    */
   readonly seed: () => string
+  /** The foreign turns this prompt renders before the new user input, when it catches up. */
+  readonly catchUp: CatchUp | undefined
+  /** The foreign assistant ids the seed carries, recorded once Vibe accepts it. */
+  readonly foreign: ReadonlyArray<string>
   /** Every user message of this request, which becomes the new `seen`. */
   readonly all: ReadonlyArray<string>
   /** The images those messages carry, parallel to `all`. */
@@ -621,9 +713,40 @@ function journalEntryAt(
   return undefined
 }
 
-/** Whether a stored value is a journal coverage list: one positive count per entry. */
-function isCovers(value: unknown): value is number[] {
-  return Array.isArray(value) && value.every((count) => typeof count === "number" && Number.isInteger(count) && count > 0)
+/** Whether a stored value is a journal list: one `{ id?, covers }` per Vibe entry (§3.4). */
+function isJournal(value: unknown): value is JournalCover[] {
+  return (
+    Array.isArray(value) &&
+    value.every(
+      (entry) =>
+        typeof entry === "object" &&
+        entry !== null &&
+        isCount((entry as { covers?: unknown }).covers) &&
+        (entry as { covers: number }).covers > 0 &&
+        (!("id" in entry) || typeof (entry as { id?: unknown }).id === "string"),
+    )
+  )
+}
+
+/** The counts a stored journal carries, or undefined for a row this build cannot read. */
+function coversOf(value: unknown): number[] | undefined {
+  return isJournal(value) ? value.map((entry) => entry.covers) : undefined
+}
+
+/**
+ * The journal as the row keeps it: the counts the positional anchor walks, paired
+ * with the ids the last replay named each entry by. A replay supplies those ids
+ * again on the next branch, and an entry accepted since the last one has its count
+ * alone until a replay names it (§3.4).
+ */
+function journalOf(covers: ReadonlyArray<number>, ids: ReadonlyArray<string | undefined> | undefined): JournalCover[] {
+  // A replay that does not describe this journal names nothing: its ids are parallel to
+  // the entries it carried, so only an equal-length list can label these counts.
+  const named = ids !== undefined && ids.length === covers.length ? ids : undefined
+  return covers.map((width, entry) => {
+    const id = named?.[entry]
+    return id === undefined ? { covers: width } : { id, covers: width }
+  })
 }
 
 /** Whether this prompt is a fork child's first request, which OpenCode marks with a notice. */
@@ -639,6 +762,153 @@ function hasForkNotice(prompt: LanguageModelV3Prompt): boolean {
   return false
 }
 
+/** Whether `message` is an answer another provider wrote, which this session never saw. */
+function isForeignAnswer(message: HistoryMessage): boolean {
+  return (
+    message.type === "assistant" &&
+    message.model?.providerID !== PROVIDER_ID &&
+    renderBranchHistory([message]).length > 0
+  )
+}
+
+/** Whether `message` is an answer this Vibe session wrote itself. */
+function isOwnAnswer(message: HistoryMessage): boolean {
+  return message.type === "assistant" && message.model?.providerID === PROVIDER_ID
+}
+
+/**
+ * The assistant message ids another provider produced (§3.4), in history order. An
+ * assistant message carries its producing model, so this is the only signal that tells a
+ * Vibe-written answer from one Vibe has never seen — the user-message lineage cannot: a
+ * provider switch that adds an answer and a tool round leaves that sequence unchanged.
+ *
+ * An answer with nothing to read — a reasoning part alone — is not history to deliver:
+ * counting it would re-seed a session on every turn over a turn Vibe could never take.
+ */
+function foreignOf(messages: Iterable<HistoryMessage>): string[] {
+  const ids: string[] = []
+  for (const message of messages) {
+    if (isForeignAnswer(message)) ids.push(message.id)
+  }
+  return ids
+}
+
+/** Whether every foreign assistant in `current` was part of what the Vibe session delivered. */
+function seededForeign(stored: ReadonlyArray<string> | undefined, current: ReadonlyArray<string>): boolean {
+  if (current.length === 0) return true
+  if (stored === undefined) return false
+  const known = new Set(stored)
+  return current.every((id) => known.has(id))
+}
+
+/** The turns another provider produced for this session, rendered for a catch-up prompt. */
+interface CatchUp {
+  readonly text: string
+  readonly foreign: string[]
+  /** How many of the request's user messages the catch-up carried, in history order. */
+  readonly users: number
+}
+
+/** The user messages of a history, rendered as the request prompt renders them. */
+function renderedUsersOf(history: ReadonlyArray<HistoryMessage>): Array<string | undefined> {
+  const users: Array<string | undefined> = []
+  for (const message of history) {
+    if (storedUser(message)) users.push(renderUser(message))
+  }
+  return users
+}
+
+/** The index of the `delivered`-th user message of a history, or `-1`. */
+function deliveredUserAt(history: ReadonlyArray<HistoryMessage>, delivered: number): number {
+  let users = 0
+  for (let index = 0; index < history.length; index += 1) {
+    if (!storedUser(history[index]!)) continue
+    users += 1
+    if (users === delivered) return index
+  }
+  return -1
+}
+
+/**
+ * The history this Vibe session did not receive: everything after the last user message
+ * it delivered, rendered for one catch-up prompt (§3.4). The request's own new message is
+ * left out — it is the prompt's tail — and the caller records only the ids this returns.
+ *
+ * The visible users are what the boundary is proven against: every user message of the
+ * history must render as the request renders it, in order. Anything else — an edit, a
+ * revert, a fork, a compaction that dropped messages, a history the context no longer
+ * reaches back to — answers undefined, and the caller falls back to the seed §3.4 already
+ * describes instead of inventing a boundary.
+ */
+function catchUpOf(
+  history: ReadonlyArray<HistoryMessage>,
+  delivered: number,
+  visibleUsers: ReadonlyArray<string>,
+): CatchUp | undefined {
+  if (delivered <= 0 || visibleUsers.length === 0) return undefined
+  const rendered = renderedUsersOf(history)
+  // The request may carry messages the host's context has not stored yet, never the
+  // other way round: a history that reaches further is one this prompt cannot carry.
+  if (rendered.length === 0 || rendered.length > visibleUsers.length) return undefined
+  for (let index = 0; index < rendered.length; index += 1) {
+    if (rendered[index] !== visibleUsers[index]) return undefined
+  }
+  const lastDelivered = deliveredUserAt(history, delivered)
+  if (lastDelivered < 0) return undefined
+  // A reply Vibe wrote itself is already in its session; the delta starts at the first
+  // turn it did not write.
+  let start = lastDelivered + 1
+  while (start < history.length && isOwnAnswer(history[start]!)) start += 1
+  // The request's new message is the prompt's tail: the delta ends before it. A history
+  // that has not stored it yet already ends before it.
+  const trailing =
+    rendered.length === visibleUsers.length && history[history.length - 1] !== undefined &&
+    storedUser(history[history.length - 1]!)
+      ? 1
+      : 0
+  const segment = history.slice(start, history.length - trailing)
+  const foreign = foreignOf(segment)
+  if (foreign.length === 0) return undefined
+  const text = renderBranchHistory(segment)
+  if (text.length === 0) return undefined
+  return { text, foreign, users: rendered.length - trailing }
+}
+
+/**
+ * The foreign assistant ids a seed carried (§3.4). A seed renders the whole request
+ * prompt, whose last message is the user's own: an answer stored after that message is
+ * not in it, so it stays undelivered and travels as the next turn's catch-up.
+ *
+ * When the host's request messages carry their stored ids, only the ids this plugin can
+ * see in both are recorded — a message the request no longer renders was never delivered,
+ * whatever the context still lists.
+ */
+function seedCarried(history: ReadonlyArray<HistoryMessage>, promptIds: ReadonlySet<string>): string[] {
+  const last = lastUserAt(history)
+  if (last < 0) return []
+  const carried = foreignOf(history.slice(0, last + 1))
+  return promptIds.size === 0 ? carried : carried.filter((id) => promptIds.has(id))
+}
+
+/**
+ * What one turn sends: the seed of a new session, the user messages Vibe has not received,
+ * or a catch-up prompt with those messages after it (§3.4).
+ */
+function promptText(plan: Plan, undelivered: ReadonlyArray<string>, tail: ReadonlyArray<string>): string {
+  if (plan.seedSession) return plan.seed()
+  if (plan.catchUp === undefined) return followUp(undelivered)
+  const caught = followUp(tail)
+  return caught.length === 0 ? plan.catchUp.text : `${plan.catchUp.text}\n\n${caught}`
+}
+
+/** The index of the last user message of a history, or `-1`. */
+function lastUserAt(history: ReadonlyArray<HistoryMessage>): number {
+  for (let index = history.length - 1; index >= 0; index -= 1) {
+    if (storedUser(history[index]!)) return index
+  }
+  return -1
+}
+
 /** Why a request was refused before it could act; every one is a fail-closed path. */
 export class Refused extends Error {
   constructor(message: string) {
@@ -650,6 +920,16 @@ export class Refused extends Error {
 /** The one refusal of a turn the fence already stopped. */
 function cancelled(): Refused {
   return new Refused("vibe-agent: the request was cancelled")
+}
+
+/**
+ * The log line a refusal earns: its own sentence without the `vibe-agent:` marker it opens
+ * with. That marker is in the sentence because the same text is the stream error, where the
+ * plugin has to name itself; a line is `Notifier`'s to compose, so passing the sentence
+ * through unchanged logs the marker twice (§3.11).
+ */
+function refusedLine(message: string): NoticeOptions {
+  return { line: message.replace(/^vibe-agent: /, "") }
 }
 
 const SUBSCRIPTION_PLAN = "chat"
@@ -758,6 +1038,17 @@ export class Sessions {
   /** Parked bridged calls, keyed `sessionID|rpcId`. */
   private readonly parks = new Map<string, Park>()
   private parkSeq = 0
+  /**
+   * Forms this activation is waiting on, keyed `sessionID|formID` (§4.7). They
+   * are cancelled when the session or the plugin goes away, so a closed turn
+   * never leaves a dead question in the OpenCode dock. Each one names the bridge
+   * it was created on, because the surface a session asks through is settled per
+   * child rather than for the whole activation.
+   */
+  private readonly elicitations = new Map<
+    string,
+    { readonly sessionID: string; readonly formID: string; readonly forms: FormBridge }
+  >()
   /**
    * Plans published so far, so no two `todowrite` ids repeat within one plugin
    * instance (§3.6). It lives on `Sessions`, not on the turn, for the same reason
@@ -927,19 +1218,20 @@ export class Sessions {
   }
 
   /**
-   * Records the user messages OpenCode itself holds, from the `context` hook.
-   * A message without an id, or one carrying media, makes the whole snapshot
-   * unusable for native branching: a text-only block would not match the
-   * lineage key that carries an image fingerprint, and a guessed anchor is worse
-   * than the lineage restart it would replace. The provider request's own
-   * `transcript` remains the source of truth for what is sent.
+   * Records the user messages OpenCode itself holds, from the `context` hook — the
+   * same rows `ctx.session.context` reports, so the ids and the render are the ones
+   * the boundary is proven against. A message carrying media makes the whole snapshot
+   * unusable for native branching: a text-only block would not match the lineage key
+   * that carries an image fingerprint, and a guessed anchor is worse than the lineage
+   * restart it would replace. The provider request's own `transcript` remains the
+   * source of truth for what is sent.
    */
-  observeContext(sessionID: string, messages: ReadonlyArray<ContextMessageInput>): void {
+  observeContext(sessionID: string, messages: ReadonlyArray<RequestMessageInput>): void {
     const users: ContextMessage[] = []
     for (const message of messages) {
       if (message.role !== "user") continue
       const id = typeof message.id === "string" ? message.id : undefined
-      const block = renderUser(message.content)
+      const block = renderRequestUser(message.content)
       if (id === undefined || block === undefined || hasMedia(message.content)) {
         this.contexts.delete(sessionID)
         return
@@ -996,6 +1288,7 @@ export class Sessions {
   /** `session.deleted` and every other external stop. Idempotent. */
   async stop(sessionID: string, reason: string): Promise<void> {
     this.closed.add(sessionID)
+    await this.cancelElicitations(sessionID)
     this.abandonParks(sessionID, `session stopped: ${reason}`)
     this.pendingWakes.delete(sessionID)
     this.serving.delete(sessionID)
@@ -1223,7 +1516,9 @@ export class Sessions {
       entry.checkedModel = undefined
       entry.unverified = undefined
       entry.replayed = undefined
-      entry.replayedIds = undefined
+      // The entries before the removed one are still Vibe's, with the ids the replay
+      // just gave them, so the row keeps naming them (§3.4).
+      entry.replayedIds = ids.slice(0, at)
       const stored = await this.persist(entry, entry.seen, entry.messages)
       if (stored !== undefined) {
         this.note("session.rewind.persist-failed", { sessionID, reason: stored.message })
@@ -1265,6 +1560,7 @@ export class Sessions {
   async dispose(): Promise<void> {
     this.disposed = true
     this.abandonParks(undefined, "dispose")
+    await this.cancelElicitations()
     const entries = [...this.entries.values()]
     await Promise.all(entries.map((entry) => (entry.live ? this.fence(entry.live, "dispose") : undefined)))
     await Promise.all(entries.map((entry) => this.retire(entry, "graceful")))
@@ -1370,6 +1666,13 @@ export class Sessions {
       entry.stale = CANNOT_RESUME
     }
     if (entry.stale !== undefined) throw new Refused(entry.stale)
+    // The provider that wrote each assistant message is not in the prompt's lineage
+    // keys, so the host's own history is read here: a new foreign answer or tool round
+    // means the Vibe session is missing history even when the user sequence extends
+    // (§3.4). A history this plugin cannot read is logged and treated as unknown, so
+    // the turn still runs; only a credential or containment failure is fatal.
+    const history = await this.visibleHistory(entry)
+    const foreign = foreignOf(history)
     // A background notification already delivered to Vibe is never delivered
     // again: the ledger is keyed on the notification id alone, never on child
     // session, state or text, so a second round of the same child is a new id
@@ -1415,13 +1718,50 @@ export class Sessions {
     }
     const unverified = entry.unverified !== undefined
     const reverted = this.revertPending.has(sessionID)
+    const fresh = !seededForeign(entry.foreign, foreign)
+    if (fresh) this.note("lineage.foreign", { sessionID, assistants: foreign.length })
+    // What Vibe missed can often be caught up in the session it still has: the other
+    // provider's turns after the last user message Vibe received, rendered before the
+    // new input. A fresh session has nothing to catch up with, so it seeds instead.
+    const missed =
+      !unverified && entry.vibeSessionId !== undefined && fresh
+        ? catchUpOf(history, entry.seen?.count ?? 0, visible.users)
+        : undefined
+    // A command prompt must open with the command for Vibe to run it (§3.2), so a delta
+    // cannot carry one. That command is answered alone and the turns stay undelivered,
+    // which is what keeps a delta Vibe never read out of the record.
+    const held = missed !== undefined && commandPrompt(visible.users.slice(missed.users)) !== undefined
+    const catchUp = missed !== undefined && !held ? missed : undefined
+    // A held delta is neither a catch-up nor a reason to reseed: the command adds no
+    // message to Vibe's history, so the session is still the one to catch up in.
+    //
+    // A revert keeps its flag until a rewind has really shortened the journal: the
+    // history OpenCode now shows is shorter, and reading it as already delivered would
+    // drop the turns the user went back to.
     const restart =
-      !unverified && (reverted || (entry.vibeSessionId !== undefined && !extendsDelivered(entry.seen, visible.keys)))
+      !unverified &&
+      (reverted ||
+        (entry.vibeSessionId !== undefined &&
+          catchUp === undefined &&
+          ((fresh && !held) || !extendsDelivered(entry.seen, visible.keys))))
     const seedSession = !unverified && (entry.vibeSessionId === undefined || restart)
+    // Only the turns the prompt actually carries may be recorded as delivered: a seed
+    // renders what the request holds, a catch-up renders the segment it measured.
+    const promptIds = new Set<string>()
+    for (const message of input.prompt) {
+      // SAFETY: the provider prompt type carries no id, so this reads a field a host may
+      // stamp and a host that does not leaves absent — the read is optional, and the
+      // filter below falls back to the history's own boundary when nothing is stamped.
+      const id = (message as IdentifiedMessage).id
+      if (id !== undefined) promptIds.add(id)
+    }
+    const carried = seedSession ? seedCarried(history, promptIds) : (catchUp?.foreign ?? [])
     const plan: Plan = {
       seedSession,
       restart,
       seed: () => transcript(input.prompt, sources(entry.trust), this.seedNote()).seed,
+      catchUp,
+      foreign: carried,
       all: visible.users,
       images: visible.userImages,
       keys: visible.keys,
@@ -1477,6 +1817,22 @@ export class Sessions {
     return created
   }
 
+  /**
+   * The session's visible history (§3.4), read from the host on every turn. The read
+   * is what distinguishes an assistant this Vibe session produced from one another
+   * provider did; without it the user-message lineage cannot see the difference. A
+   * failed read is logged and treated as no foreign history: it is a soft failure, not
+   * one of the fail-closed cases, and the turn still runs.
+   */
+  private async visibleHistory(entry: Entry): Promise<ReadonlyArray<HistoryMessage>> {
+    try {
+      return await this.options.history(entry.sessionID)
+    } catch (error) {
+      this.note("history.read-failed", { sessionID: entry.sessionID, reason: sanitize(error, 300) })
+      return []
+    }
+  }
+
   /** Reads the persisted mapping once per entry (ARCHITECTURE §3.1). */
   private async restore(entry: Entry): Promise<void> {
     if (entry.vibeSessionId !== undefined) return
@@ -1505,6 +1861,10 @@ export class Sessions {
       }
       this.pendingWakes.set(entry.sessionID, set)
     }
+    // The foreign assistant ids this Vibe session already received (§3.4). A row
+    // written before they were kept has none, so the next turn seeds the history
+    // again instead of continuing on an answer the session never saw.
+    if (isStringArray(record.foreign) && record.foreign.length > 0) entry.foreign = [...record.foreign]
     if (isSeen(record.inflight)) {
       // The host died — or the write that closes the turn failed and so did its
       // invalidation — between Vibe accepting these messages and the count being
@@ -1521,20 +1881,22 @@ export class Sessions {
       entry.vibeSessionId = record.vibeSessionId
       entry.unverified = {
         inflight: record.inflight,
-        ...(isSeen(record.seen) ? { prior: record.seen } : {}),
-        ...(isCount(marker.messages) ? { messages: marker.messages } : {}),
-        ...(wakes.length > 0 ? { wakes } : {}),
+        ...(isSeen(record.seen) ? { prior: record.seen } : undefined),
+        ...(isCount(marker.messages) ? { messages: marker.messages } : undefined),
+        ...(wakes.length > 0 ? { wakes } : undefined),
       }
-      if (isCovers(record.covers) && (!isCount(marker.messages) || record.covers.length === marker.messages)) {
-        entry.covers = [...record.covers]
+      const journal = coversOf(record.journal)
+      if (journal !== undefined && (!isCount(marker.messages) || journal.length === marker.messages)) {
+        entry.covers = journal
       }
       return
     }
     entry.vibeSessionId = record.vibeSessionId
     if (isSeen(record.seen)) entry.seen = record.seen
     if (isCount(record.messages)) entry.messages = record.messages
-    if (isCovers(record.covers) && (!isCount(record.messages) || record.covers.length === record.messages)) {
-      entry.covers = [...record.covers]
+    const journal = coversOf(record.journal)
+    if (journal !== undefined && (!isCount(record.messages) || journal.length === record.messages)) {
+      entry.covers = journal
     }
   }
 
@@ -1579,7 +1941,8 @@ export class Sessions {
     const row: SessionRow = { vibeSessionId }
     if (seen !== undefined) row.seen = seen
     if (messages !== undefined) row.messages = messages
-    if (entry.covers !== undefined) row.covers = [...entry.covers]
+    if (entry.covers !== undefined) row.journal = journalOf(entry.covers, entry.replayedIds)
+    if (entry.foreign !== undefined) row.foreign = [...entry.foreign]
     if (entry.wakes !== undefined) row.wakes = [...entry.wakes]
     if (pending.length > 0) row.pending = [...pending]
     return row
@@ -1871,7 +2234,10 @@ export class Sessions {
       // the delivered count after that plan was made.
       const delivered = entry.seen?.count ?? 0
       const undelivered = plan.all.slice(delivered)
-      const text = plan.seedSession ? plan.seed() : followUp(undelivered)
+      // A catch-up prompt carries the turns Vibe missed and then the user messages it has
+      // not received; the delta already holds the ones before its own tail.
+      const tail = plan.catchUp === undefined ? undelivered : plan.all.slice(plan.catchUp.users)
+      const text = promptText(plan, undelivered, tail)
       // The images of exactly the messages this prompt delivers, and only when the
       // runtime advertised that it takes them (ARCHITECTURE §3.2). It is the same
       // slice as the text above: a new session carries the images of the messages that
@@ -1882,11 +2248,14 @@ export class Sessions {
       // A command prompt carries none: the text is the bare command line, so the label
       // that stood for the attachment is gone with the wrapper, and a command handler
       // reads no attachments. A seed keeps them — its text is never a command prompt.
-      const command = plan.seedSession ? undefined : commandPrompt(undelivered)
+      const command = plan.seedSession ? undefined : commandPrompt(tail)
       const images =
         !client.capabilities.image || command !== undefined
           ? []
-          : plan.images.slice(delivered).flat().slice(0, MAX_IMAGES_PER_PROMPT)
+          : plan.images
+              .slice(plan.catchUp === undefined ? delivered : plan.catchUp.users)
+              .flat()
+              .slice(0, MAX_IMAGES_PER_PROMPT)
       if (text.length === 0) {
         throw new Refused(
           "vibe-agent: this request adds no user message to the conversation, so nothing was sent to Vibe. If the " +
@@ -1924,11 +2293,11 @@ export class Sessions {
       live.marker = {
         inflight: {
           ...delivering,
-          ...(live.wakes === undefined || live.wakes.length === 0 ? {} : { wakes: [...live.wakes] }),
-          ...(entry.messages === undefined ? {} : { messages: entry.messages }),
+          ...(live.wakes === undefined || live.wakes.length === 0 ? undefined : { wakes: [...live.wakes] }),
+          ...(entry.messages === undefined ? undefined : { messages: entry.messages }),
         },
-        ...(entry.seen === undefined ? {} : { prior: entry.seen }),
-        ...(entry.messages === undefined ? {} : { messages: entry.messages }),
+        ...(entry.seen === undefined ? undefined : { prior: entry.seen }),
+        ...(entry.messages === undefined ? undefined : { messages: entry.messages }),
       }
       // Where the entry stands before this prompt. `marker` above is the row's shape and
       // only this one carries the ids the row had already committed, which a request Vibe
@@ -2012,6 +2381,12 @@ export class Sessions {
       const taken = live.accepted === true && !spent
       if (taken) this.commitWakes(entry, live)
       if (taken && live.covers !== undefined) entry.covers = [...live.covers]
+      // The foreign assistant ids this prompt actually carried are recorded only when
+      // the prompt was taken: an answer or tool round rendered into a refused request
+      // was never delivered to Vibe (§3.4).
+      if (taken && plan.foreign.length > 0) {
+        entry.foreign = [...new Set([...(entry.foreign ?? []), ...plan.foreign])]
+      }
       // What `mark` wrote and the acknowledgement recorded, reused instead of hashing the
       // same lineage keys a second time. `taken` implies it: only the prompt's own answer or
       // an update that follows the dispatch sets `accepted`, and both follow `live.seen`.
@@ -2213,17 +2588,25 @@ export class Sessions {
       onUpdate: (notification) => this.update(entry, notification.sessionId, notification.update),
       onRetrying: (notice) => this.retrying(entry, notice),
       onPermission: (request) => this.permission(entry, request),
+      onElicitation: (request, signal) => this.elicitation(entry, request, signal),
     })
     entry.child = client
     this.note("child.started", { sessionID: entry.sessionID })
     // The child's own exit goes through the same retirement as every other end.
     client.onExit(() => this.exited(entry, client))
+    // The form surface is asked for after the spawn, never before it: the runtime's
+    // cold start (seconds) and the surface's discovery (milliseconds, more when the
+    // host's service is slow) run beside each other, and the capability is only
+    // needed in the handshake below (§3.1, §4.7).
+    const forms = await this.formSurface(entry.sessionID)
+    client.advertiseElicitation(forms !== undefined)
     try {
       await client.initialize()
     } catch (error) {
       await this.retire(entry, "immediate")
       throw error
     }
+    entry.forms = this.settledForms(entry, client, forms)
     // The child is established, so this turn's directory is where this instance is serving: the
     // idle spare follows it (§3.1). Never before that point — a spare warmed beside a spawn that
     // then fails its handshake would be a second process next to a refusal — and never for an
@@ -2330,8 +2713,35 @@ export class Sessions {
           // time, including while the spare is still initializing.
           return target === undefined ? Promise.resolve<PermissionAnswer>("cancelled") : this.permission(target, request)
         },
+        onElicitation: (request, signal) => {
+          const target = spare?.target
+          // The same reading as the permission answer above, for the capability this
+          // child advertised in its own handshake: an ask before adoption has no entry
+          // to create a form for, so it is declined. After adoption it is the session's,
+          // and `entry.forms` travelled with the child that answered here.
+          return target === undefined
+            ? Promise.resolve<CreateElicitationResponse>({ action: "decline" })
+            : this.elicitation(target, request, signal)
+        },
       })
-      const ready = client.initialize().then(() => undefined)
+      // The spare's capability is settled while it boots, exactly as a session's is
+      // (§4.7): the surface is asked for after the spawn, so its discovery never delays
+      // the runtime's cold start, and the adopter reads what this child really advertised.
+      const ready = this
+        .formSurface(undefined)
+        .then(async (found) => {
+          client.advertiseElicitation(found !== undefined)
+          await client.initialize()
+          if (found !== undefined && !client.elicitationOn()) {
+            this.note("elicitation.refused", { cwd: place })
+            return undefined
+          }
+          return found
+        })
+        .then((advertised) => {
+          // A spare has no entry yet; what it advertised travels with it to the adopter.
+          if (spare !== undefined) spare.forms = advertised
+        })
       // An unadopted spare's failure is read by `adopt`, if a session ever asks for it.
       // Rejecting here with no adopter would be an unhandled rejection, not a diagnosis.
       void ready.catch(() => {})
@@ -2427,6 +2837,8 @@ export class Sessions {
       if (live.fenced.value) throw cancelled()
       return undefined
     }
+    // The spare settled this in its own handshake, before it had an entry to hand it to.
+    entry.forms = spare.forms
     this.note("child.adopted", { sessionID: entry.sessionID })
     // One behind it, so the next session's first turn is warm too.
     this.warm(entry.cwd)
@@ -2543,6 +2955,7 @@ export class Sessions {
     entry.seen = undefined
     entry.messages = undefined
     entry.covers = undefined
+    entry.foreign = undefined
     try {
       await this.options.store.remove(STORAGE_SESSION + entry.sessionID)
     } catch (error) {
@@ -2736,8 +3149,18 @@ export class Sessions {
       decideAllowance(await account)
     } catch (error) {
       if (live.fenced.value) throw cancelled()
-      if (error instanceof Refused) throw error
-      throw new Refused(`vibe-agent: the credential check failed, so the request is refused (${sanitize(error, 400)})`)
+      // Every refusal here is §5's fail-closed gate, so each one is an error a user has to
+      // act on: reported through `notify` before it travels, because the stream error is the
+      // only other reading and a toast is the one that reaches a session they are not in.
+      if (error instanceof Refused) {
+        this.options.notify?.("error", error.message, refusedLine(error.message))
+        throw error
+      }
+      const refusal = new Refused(
+        `vibe-agent: the credential check failed, so the request is refused (${sanitize(error, 400)})`,
+      )
+      this.options.notify?.("error", refusal.message, refusedLine(refusal.message))
+      throw refusal
     }
     entry.checkedModel = key
   }
@@ -2950,6 +3373,12 @@ export class Sessions {
    * excludes. Empty is a legitimate answer — a first turn that passed no tools
    * advertises none — and there is no fallback list: what the host does not pass,
    * Vibe cannot call.
+   *
+   * The host's `question` is the one exception, and only when this session really has
+   * the native tool: a child that advertised `elicitation.form` answers Vibe's own
+   * `ask_user_question` in OpenCode's question dock, so bridging `question` beside it
+   * would offer the model a second, 60 s-bound copy of the same user input (§4.7). An
+   * explicit `hostTools` list is the operator's decision and is left alone.
    */
   private advertised(sessionID: string): BridgeTool[] {
     const passed = this.tools.get(sessionID) ?? []
@@ -2958,6 +3387,12 @@ export class Sessions {
     const tools: BridgeTool[] = []
     for (const tool of passed) {
       if (tool.name.length === 0 || seen.has(tool.name) || NATIVE_TOOL_NAMES.has(tool.name)) continue
+      // Automatic mode drops `question` while this session's child can ask natively;
+      // an explicit list is left as the operator wrote it (§4.7).
+      if (allow.length === 0 && tool.name === "question" && this.entries.get(sessionID)?.forms !== undefined) {
+        this.skip(sessionID, tool.name, "the native question tool is served by form elicitation")
+        continue
+      }
       if (allow.length > 0 && !allow.includes(tool.name)) continue
       // One unusable descriptor would otherwise cost the whole list, so it is skipped on
       // its own — loudly, because the model simply never sees that tool.
@@ -2981,7 +3416,7 @@ export class Sessions {
             : `${steer} ${tool.description}`
       tools.push({
         name: tool.name,
-        ...(description === undefined ? {} : { description }),
+        ...(description === undefined ? undefined : { description }),
         // MCP requires an object schema, and a tool without one is still callable.
         inputSchema: tool.inputSchema ?? { type: "object", properties: {} },
       })
@@ -3117,6 +3552,156 @@ export class Sessions {
     }
     this.note("permission.answered", { sessionID: entry.sessionID, tool: mapping.tool, outcome })
     return answer(request.options, outcome)
+  }
+
+  // ------------------------------------------------------------- elicitation
+
+  /**
+   * One `elicitation/create` from Vibe (§4.7). The schema is mapped to an
+   * OpenCode form, the turn waits for the user's answer, and the answer travels
+   * back as ACP content. A refusal or a failed form is a decline, never an
+   * error: the model can continue without the answer. A dismissed form is a
+   * cancel, and the form is cancelled in OpenCode so the dock does not keep a
+   * question nobody is waiting for.
+   */
+  private async elicitation(
+    entry: Entry,
+    request: CreateElicitationRequest,
+    signal: AbortSignal,
+  ): Promise<CreateElicitationResponse> {
+    const forms = entry.forms
+    if (forms === undefined) return { action: "decline" }
+
+    let mapped: ReturnType<typeof mapElicitation>
+    try {
+      mapped = mapElicitation(request)
+    } catch (error) {
+      this.note("elicitation.refused", { sessionID: entry.sessionID, reason: sanitize(error, 300) })
+      return { action: "decline" }
+    }
+    if (mapped.kind === "refuse") {
+      this.note("elicitation.refused", { sessionID: entry.sessionID, reason: mapped.reason })
+      return { action: "decline" }
+    }
+
+    let form: { readonly id: string }
+    try {
+      form = await forms.create({ sessionID: entry.sessionID, ...mapped.form })
+    } catch (error) {
+      this.note("elicitation.create-failed", { sessionID: entry.sessionID, reason: sanitize(error, 300) })
+      return { action: "decline" }
+    }
+    const key = `${entry.sessionID}|${form.id}`
+    this.elicitations.set(key, { sessionID: entry.sessionID, formID: form.id, forms })
+    this.note("elicitation.created", { sessionID: entry.sessionID, formID: form.id })
+
+    const controller = new AbortController()
+    const forward = () => controller.abort()
+    signal.addEventListener("abort", forward, { once: true })
+    const timer = setTimeout(
+      () => controller.abort(),
+      this.options.elicitationTimeoutMs ?? DEFAULT_ELICITATION_TIMEOUT_MS,
+    )
+    timer.unref?.()
+    try {
+      const outcome = await forms.wait({
+        sessionID: entry.sessionID,
+        formID: form.id,
+        signal: controller.signal,
+      })
+      if (outcome.status === "answered") {
+        const content = answerOf(mapped.form.fields, outcome.answer)
+        if (content === undefined) {
+          this.note("elicitation.incomplete", { sessionID: entry.sessionID, formID: form.id })
+          return { action: "decline" }
+        }
+        this.note("elicitation.answered", { sessionID: entry.sessionID, formID: form.id })
+        return { action: "accept", content }
+      }
+      this.note("elicitation.ended", {
+        sessionID: entry.sessionID,
+        formID: form.id,
+        reason: outcome.status,
+      })
+      await forms
+        .cancel({
+          sessionID: entry.sessionID,
+          formID: form.id,
+          ...(outcome.status === "aborted" ? { message: "The question was cancelled." } : undefined),
+        })
+        .catch(() => undefined)
+      return { action: outcome.status === "failed" ? "decline" : "cancel" }
+    } catch (error) {
+      this.note("elicitation.wait-failed", { sessionID: entry.sessionID, reason: sanitize(error, 300) })
+      await forms
+        .cancel({
+          sessionID: entry.sessionID,
+          formID: form.id,
+          message: "The question could not be read.",
+        })
+        .catch(() => undefined)
+      return { action: "decline" }
+    } finally {
+      clearTimeout(timer)
+      signal.removeEventListener("abort", forward)
+      this.elicitations.delete(key)
+    }
+  }
+
+  /** Cancels every form this activation still waits on, optionally one session's. */
+  private async cancelElicitations(sessionID?: string): Promise<void> {
+    // Deleting the entry being visited is defined for a Map iterator, so one pass suffices.
+    for (const [key, pending] of this.elicitations) {
+      if (sessionID !== undefined && pending.sessionID !== sessionID) continue
+      this.elicitations.delete(key)
+      await pending.forms
+        .cancel({
+          sessionID: pending.sessionID,
+          formID: pending.formID,
+          message: "The Vibe session ended before this question was answered.",
+        })
+        .catch(() => undefined)
+    }
+  }
+
+  /**
+   * The form surface this session asks through (§4.7), or nothing when the plugin has
+   * no source or the source answers with a disable. The source keeps a working bridge
+   * and probes again after a failure, so a host whose service went away — or came
+   * back — changes only the next child's answer.
+   */
+  private async formSurface(sessionID: string | undefined): Promise<FormBridge | undefined> {
+    const source = this.options.forms
+    if (source === undefined) return undefined
+    const where = sessionID === undefined ? {} : { sessionID }
+    let surface: FormSurface
+    try {
+      surface = await source()
+    } catch (error) {
+      this.note("elicitation.disabled", { ...where, reason: sanitize(error, 300) })
+      return undefined
+    }
+    if (surface.forms === undefined) {
+      this.note("elicitation.disabled", { ...where, reason: surface.disabled ?? "no form surface was found" })
+      return undefined
+    }
+    return surface.forms
+  }
+
+  /**
+   * What the handshake settled (§4.7): the surface the child actually advertised, or
+   * none when this runtime refused the capability. Clearing it is what keeps
+   * `question` on the host-tool bridge for that session, exactly as it is without a
+   * surface at all.
+   */
+  private settledForms(entry: Entry, client: AcpClient, forms: FormBridge | undefined): FormBridge | undefined {
+    if (forms === undefined) return undefined
+    if (client.elicitationOn()) {
+      this.note("elicitation.ready", { sessionID: entry.sessionID })
+      return forms
+    }
+    this.note("elicitation.refused", { sessionID: entry.sessionID })
+    return undefined
   }
 
   // ----------------------------------------------------------- host-tool bridge
@@ -3565,6 +4150,11 @@ export class Sessions {
     // A fenced step abandons its parks: the parked call is failed closed and
     // any late native result is discarded.
     this.abandonParks(live.sessionID, `fenced: ${reason}`)
+    // And its questions: nobody is looking at a form this turn opened, so it is cancelled
+    // in the host — which settles the wait and answers Vibe `cancel` while its child is
+    // still there to hear it. Left to the settle bound below, the answer would be lost:
+    // the child is retired at that point, and a dead pipe delivers nothing (§4.7).
+    await this.cancelElicitations(live.sessionID)
     await this.joinFibers(live)
     const entry = this.entryOf(live)
     const client = entry?.child
@@ -3667,6 +4257,8 @@ export class Sessions {
     const client = entry.child
     if (!client) return entry.closing ?? Promise.resolve()
     entry.child = undefined
+    // The surface belonged to that child's handshake; the next one decides again (§4.7).
+    entry.forms = undefined
     entry.options = undefined
     entry.pinned = undefined
     entry.checkedModel = undefined

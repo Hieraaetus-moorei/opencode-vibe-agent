@@ -1,10 +1,11 @@
-﻿// Native branch support (ARCHITECTURE §3.4): when OpenCode forks or reverts a
+// Native branch support (ARCHITECTURE §3.4): when OpenCode forks or reverts a
 // message, the Vibe session follows with `session/fork` or `rewind/to` instead
 // of a text seed. Every case is driven through the same scripted child as the
 // rest of the suite; the fake keeps a real user-message journal for these.
 
 import { describe, expect, test } from "bun:test"
-import { conversation, harness, text, waitFor } from "./lib/harness.ts"
+import { running } from "../src/runtime/process.ts"
+import { conversation, harness, MemoryStorage, text, waitFor } from "./lib/harness.ts"
 
 type UserItem = string | { readonly id: string; readonly text: string }
 
@@ -111,13 +112,18 @@ describe("native branch", () => {
     // The child's own counts start at the fork: two parent entries plus its own
     // message, with its own coverage and no wake ledger inherited from the parent.
     const child = h.storage.values.get("session/session-2") as
-      | { seen?: { count?: number }; messages?: number; covers?: number[]; wakes?: string[] }
+      | { seen?: { count?: number }; messages?: number; journal?: unknown; wakes?: string[] }
       | undefined
     expect(child?.seen?.count).toBe(3)
     expect(child?.messages).toBe(3)
-    expect(child?.covers).toEqual([1, 1, 1])
+    // One entry per prompt: the two entries the fork copied and the child's own. The
+    // replay named the first two; the child's own message has no id until one names it.
+    expect(child?.journal).toEqual([{ covers: 1 }, { covers: 1 }, { covers: 1 }])
     expect(child?.wakes).toBeUndefined()
     await h.dispose()
+    // The forked session was opened on the parent's connection and then the child's;
+    // neither outlives the instance that owns them (§3.5).
+    expect(await waitFor(() => (running() === 0 ? true : undefined))).toBe(true)
   })
 
   test("fork before a boundary starts after the previous journal entry", async () => {
@@ -254,6 +260,16 @@ describe("native branch", () => {
     await h.dispose()
   })
 
+  test("a boundary the visible context does not hold falls back to the seed", async () => {
+    const h = await twoTurns(3)
+    await requestFork(h, { type: "through", messageID: "m9" })
+    expect(received(h, "session/fork")).toHaveLength(0)
+
+    await say(h, "session-2", "one", "two", "three")
+    expect(received(h, "session/new")).toHaveLength(2)
+    await h.dispose()
+  })
+
   test("repeated prompts fork at the boundary's position, not its text", async () => {
     const h = scripted(3)
     await say(h, "session-1", "go")
@@ -279,16 +295,138 @@ describe("native branch", () => {
     await h.dispose()
   })
 
-  test("the journal coverage is stored beside the mapping", async () => {
+  test("a fork inside a packed entry falls back to the seed", async () => {
+    const h = scripted(3)
+    // One prompt seeded three OpenCode messages into a single Vibe entry.
+    await say(h, "session-1", "one", "two", "three")
+
+    // A boundary inside that entry cannot be named by Vibe's cursor, so nothing is cut.
+    await requestFork(h, { type: "through", messageID: "m2" })
+    expect(received(h, "session/fork")).toHaveLength(0)
+
+    const parts = await say(h, "session-2", "one", "two", "three", "four")
+    expect(received(h, "session/new")).toHaveLength(2)
+    expect(h.prompts().at(-1)).toContain("one")
+    expect(h.prompts().at(-1)).toContain("three")
+    expect(text(parts)).toBe("b")
+    await h.dispose()
+  })
+
+  test("the journal coverage is stored beside the mapping, and no message text is", async () => {
     const h = scripted(2)
     // The first request can carry a whole resumed history: the seed is one entry.
     await say(h, "session-1", "one", "two")
-    const seeded = h.storage.values.get("session/session-1") as { covers?: number[] } | undefined
-    expect(seeded?.covers).toEqual([2])
+    const seeded = h.storage.values.get("session/session-1") as { journal?: unknown } | undefined
+    // A seed opens with `session/new`, so no replay has named its entry yet: the count
+    // is what is kept, and the id arrives with the next replay (§3.4).
+    expect(seeded?.journal).toEqual([{ covers: 2 }])
 
     await say(h, "session-1", "one", "two", "three")
-    const extended = h.storage.values.get("session/session-1") as { covers?: number[] } | undefined
-    expect(extended?.covers).toEqual([2, 1])
+    const extended = h.storage.values.get("session/session-1") as { journal?: unknown } | undefined
+    expect(extended?.journal).toEqual([{ covers: 2 }, { covers: 1 }])
+
+    // The row carries ids and counts. The messages themselves stay out of it, which is
+    // what the README promises for every row this plugin writes.
+    const row = JSON.stringify(extended)
+    for (const message of ["one", "two", "three"]) expect(row).not.toContain(message)
+    await h.dispose()
+  })
+
+  test("a runtime that does not advertise the fork capability falls back to the seed", async () => {
+    const h = await twoTurns(3, { fork: false })
+    await requestFork(h, { type: "through", messageID: "m1" })
+    expect(received(h, "session/fork")).toHaveLength(0)
+
+    await say(h, "session-2", "one", "two", "three")
+    expect(received(h, "session/new")).toHaveLength(2)
+    await h.dispose()
+  })
+
+  test("a rewind Vibe rejects leaves the lineage seed, whatever its error text", async () => {
+    const h = scripted(3, { rewindError: { code: -32602, message: "unrelated protocol failure" } })
+    await say(h, "session-1", "one")
+    await say(h, "session-1", "one", "two")
+
+    await h.sessions.reverted({ sessionID: "session-1", to: "m1" })
+    expect(received(h, "_rewind/to")).toHaveLength(1)
+    expect(h.events.filter((event) => event.event === "session.rewind.failed")).toHaveLength(1)
+
+    // Nothing was shortened, so the next request is the ordinary lineage fallback: a new
+    // Vibe session carrying the whole visible history.
+    const parts = await say(h, "session-1", "one", "two")
+    expect(received(h, "session/new")).toHaveLength(2)
+    expect(text(parts)).toContain("was restarted")
+    expect(h.prompts().at(-1)).toContain("one")
+    expect(h.prompts().at(-1)).toContain("two")
+    await h.dispose()
+  })
+
+  test("a rewind after a catch-up delta removes the entry that packed it", async () => {
+    const history: Array<{
+      readonly type: string
+      readonly id: string
+      readonly text?: string
+      readonly content?: unknown
+      readonly model?: { readonly providerID: string }
+    }> = []
+    const h = harness(
+      { loadLeak: true, turns: [[{ text: "a" }], [{ text: "b" }], [{ text: "c" }]] },
+      { history: async () => history },
+    )
+    await say(h, "session-1", "one")
+    history.push(
+      { type: "user", id: "u1", text: "one" },
+      { type: "assistant", id: "a1", model: { providerID: "vibe-agent" }, content: [{ type: "text", text: "a" }] },
+    )
+    // A turn another provider answered, then two user messages: the catch-up carries
+    // both in one prompt, so one Vibe entry covers two OpenCode messages.
+    history.push(
+      { type: "assistant", id: "a2", model: { providerID: "deepseek-v4.1-flash" }, content: [{ type: "text", text: "b" }] },
+      { type: "user", id: "u2", text: "two" },
+    )
+    await say(h, "session-1", "one", "two", "three")
+    const caught = h.storage.values.get("session/session-1") as { journal?: unknown } | undefined
+    expect(caught?.journal).toEqual([{ covers: 1 }, { covers: 2 }])
+
+    // The boundary starts that packed entry, so the rewind can still name it.
+    await h.sessions.reverted({ sessionID: "session-1", to: "m2" })
+    const rewind = await waitFor(() => received(h, "_rewind/to")[0])
+    expect(rewind.messageId).toBe("u2")
+    // The replay named the entry that stays; the one the rewind removed is gone.
+    expect((h.storage.values.get("session/session-1") as { journal?: unknown }).journal).toEqual([
+      { id: "u1", covers: 1 },
+    ])
+    await h.dispose()
+  })
+
+  test("a row written before the journal was kept cannot map a branch, so the seed runs", async () => {
+    // The row a previous build left: the mapping is there, the coverage is not. The
+    // second instance is the restart that reads it (§3.1).
+    const storage = new MemoryStorage()
+    const first = harness({ loadLeak: true, turns: [[{ text: "a" }]] }, { storage })
+    await say(first, "session-1", "one")
+    delete (storage.values.get("session/session-1") as Record<string, unknown>).journal
+    await first.dispose()
+
+    const h = harness({ loadLeak: true, turns: [[{ text: "b" }], [{ text: "c" }]] }, { storage })
+    await say(h, "session-1", "one", "two")
+    expect((storage.values.get("session/session-1") as { journal?: unknown }).journal).toBeUndefined()
+
+    // Neither a fork nor a rewind can name an entry of a journal this row does not
+    // describe; both fall back, and nothing is refused.
+    await requestFork(h, { type: "through", messageID: "m2" })
+    expect(received(h, "session/fork")).toHaveLength(0)
+    await h.sessions.reverted({ sessionID: "session-1", to: "m1" })
+    expect(received(h, "_rewind/to")).toHaveLength(0)
+
+    // The restarted host reopened the saved session with `session/load`, and this is
+    // the one fresh session the fallback starts.
+    const parts = await say(h, "session-1", "one", "two")
+    expect(received(h, "session/load")).toHaveLength(1)
+    expect(received(h, "session/new")).toHaveLength(1)
+    expect(text(parts)).toContain("was restarted")
+    expect(h.prompts().at(-1)).toContain("one")
+    expect(h.prompts().at(-1)).toContain("two")
     await h.dispose()
   })
 

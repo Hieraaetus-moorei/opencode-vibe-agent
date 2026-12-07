@@ -8,21 +8,72 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
-- The `containment` plugin option, `"job"` by default. On Windows a Job Object still owns the child and a child that
-  cannot be contained is never started; `containment: "taskkill"` is the explicit job-less opt-in for a host without
-  `bun:ffi`, where teardown runs `taskkill /PID <pid> /T /F` and reports the child gone only when its own exit was
-  observed. The choice reaches every session and discovery child, so a host without `bun:ffi` gets a
+- Native user questions: a session whose child can reach this host's own OpenCode form service advertises ACP
+  `elicitation.form`, which enables Vibe's `ask_user_question`. The question is mapped to OpenCode's own question dock
+  (`session.form.create`) and the answer travels back as ACP content — no bridged MCP call and no 60 s bound. The host's
+  `question` tool is dropped from the automatic `hostTools` set while that surface exists, so one answer has one path;
+  an explicit `hostTools` list naming `question` is left as written. A question's label is its header, else the question
+  text, so a question the model gave no header for reads as the question instead of `q0`, and only a field that declares
+  `format: "password"` is refused — nothing is inferred from wording. The wait follows the host's `form.replied` and
+  `form.cancelled` events and retries a failed read, bounded at thirty minutes, so a slow read no longer cancels a
+  question a person is still reading. With no surface — no service, another process's service, or a runtime that refuses
+  the unstable capability — `question` stays on the host-tool bridge, and the next session probes again.
+- A desktop-app entrypoint, `exports["./gui-experimental"]` (`src/gui-experimental.cjs`): a prebuilt CommonJS bundle the
+  app evaluates in every window. A focused window shows a toast and an unfocused one sends a system notification, once per
+  notice across the app's windows. Hand-written because the app takes no build output, and it inlines the contract rather
+  than importing it.
+- The plugin's own RPC, which is how the server part tells a surface anything: `rpc.opencode-vibe-agent.notice` carries
+  one notice per warning and error as it is accepted, and `pending` answers the bounded log of what was raised before a
+  surface started. A host without an `rpc` group, or one whose domain refuses the registration, costs the toasts,
+  not the activation.
+- The plugin's own configuration file, `vibe-agent.json`, in OpenCode's global config directory (`$OPENCODE_CONFIG_DIR`
+  when set, else `<XDG_CONFIG_HOME|~/.config>/opencode`). It is strictly validated: a key this build does not know, or a
+  value that does not fit its key, is ignored with one warning that names the file and lists every entry left out, and
+  the rest of the file still applies. A missing file is the defaults and says nothing. `containment` and the reserved
+  `allowPayg` are read from this file alone, because a cloned project's `opencode.json` can carry plugin options; the
+  same key there is ignored with a warning naming the file. Every other option works from either place, and the file
+  wins. `allowPayg` parses and changes no behaviour in this release.
+- One sender for every warning and error the plugin raises: one `[vibe-agent] <message>` line in OpenCode's log and one
+  toast on whichever surface the process has, with a repeat at the same level dropped so a failure that recurs leaves one
+  line per reason. The TUI entrypoint is the surface that exists today; an `error` stays up 20 s and a `warning` 8 s.
+- The `containment` setting, `"job"` by default, read from `vibe-agent.json`. On Windows a Job Object still owns the
+  child and a child that cannot be contained is never started; `containment: "taskkill"` is the explicit job-less opt-in
+  for a host without `bun:ffi`, where teardown runs `taskkill /PID <pid> /T /F` and reports the child gone only when its
+  own exit was observed. The choice reaches every session and discovery child, so a host without `bun:ffi` gets a
   model catalogue as well as sessions. The opt-in gives up kill-on-close, so a host crash can leave the child and its
   descendants running, and a Windows host logs one `containment.taskkill` line at activation saying so. POSIX is
   unchanged, and any value other than `"job"` or `"taskkill"` fails activation.
 - Native session branching: an OpenCode fork or revert at a Vibe prompt edge now uses `session/fork` or Vibe's
   `rewind/to` extension instead of re-seeding a fresh session as text. OpenCode message ids come from the `context`
-  hook, Vibe journal ids from a `session/load` replay, and the boundary is matched by position from a stored count per
-  journal entry, so repeated text names the right entry. The existing lineage seed remains the fallback for boundaries
-  Vibe cannot name, runtimes without the methods, and failed branch requests.
+  hook, Vibe journal ids from a `session/load` replay, and the boundary is matched by position — the `k`-th OpenCode
+  user message sits in the journal entry the stored counts put it in — so three identical "go" messages name three
+  entries. The session row keeps `journal: [{ id, covers }, …]`, one pair per Vibe entry: the id the last replay named
+  it by and the number of OpenCode user messages it carries. No message text and no per-message hash is written; a seed
+  or a catch-up packs several messages into one entry, which is why the count is the part a replay cannot tell back.
+  `session/fork` is unstable in ACP and `_rewind/to` is a Vibe extension with no capability flag, so either method may
+  be absent or rejected: a boundary inside a multi-message entry, a runtime without the capability, a `-32601`/`-32602`
+  or any other failed call, and a row written before `journal` existed all fall back to the lineage seed with no
+  refusal.
 
 ### Changed
 
+- The plugin declares the id `opencode-vibe-agent` instead of `opencode.vibe-agent`. `opencode` is the host's own id
+  namespace: the desktop app refuses an id equal to it, or one that nests under it, and a refused id means the GUI
+  entrypoint never runs — with no message, because a server-reported plugin is optional. The provider id `vibe-agent`
+  and every model id are unchanged, so no session's model selection moves. The id is also what the host namespaces this
+  plugin's storage with, so everything written under the old id is orphaned rather than migrated: the catalogue cache
+  (`models`), and one row per OpenCode session (`session/<id>`) holding the delivered count, the in-flight marker with
+  the wake ids it was carrying, and the pending message ids. Nothing reads or deletes the old namespace — the storage
+  domain prefixes its own onto every key it is handed — so the first activation rediscovers the models, and an existing
+  OpenCode session continues by replaying its own history (ARCHITECTURE §3.4), which is the same path a missing mapping
+  has always taken. What is not rebuilt is the wake bookkeeping: a notification a later request still carries is
+  published again instead of being dropped as a repeat (§3.9).
+- The TUI entrypoint reads `vibe-agent.json` instead of the plugin options, so it judges the runtime the server judged.
+  The warnings it can raise at startup — a settings file it had to ignore, an option it cannot honour, a runtime that is
+  missing or too old — are notices, so each one is a log line whether or not a toast is shown. It also shows what the
+  server raised, replayed from `pending` and then as it happens, so a discovery or catalogue failure, a bridge or skill
+  that could not be registered, the containment opt-in and a credential refusal reach a session instead of only the log.
+  The two readings share one dedupe, so a problem the server already reported is not toasted again in the TUI's words.
 - A catalogue refresh that found nothing new still renews the cache row, so an activation past the six-hour mark no
   longer runs full discovery — and the runtime cold start in front of it — when nothing changed.
 - A cached catalogue is tied to the runtime that discovered it: repointing `binary`, or upgrading the runtime behind the
@@ -34,6 +85,22 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A Vibe session that existed before another provider answered in the same OpenCode session now catches up with the
+  turns it missed instead of keeping only the user messages. The registry reads the visible history every turn, compares
+  the ids of assistant messages another provider produced with the ones this session already received, and renders the
+  turns after the last delivered message — text, tool calls, settled results and the user messages Vibe never got — as
+  one catch-up prompt in that session, the request's own message following it. Only what that prompt carried is
+  recorded, and only once Vibe took it, so a refused or crashed delivery is sent again rather than skipped; the record
+  is ids and counts, never message text. A seed remains for a session with no Vibe history to continue, or a history
+  that cannot be lined up with it.
+- The startup toast announced in 0.2.0 never appeared because the TUI entrypoint read `binary` from the plugin options,
+  and OpenCode hands a server-reported TUI plugin no options at all: the entry looked for a runtime of its own through
+  `VIBE_ACP_PATH` and `PATH`, and stayed silent whenever an unusable `binary` was the only thing wrong. The entry now
+  reads the same file the server reads, and the toast is a notice, so the same sentence reaches the log in either case.
+  A warning the server raises still reaches the log only: OpenCode 2.4.x gives a server plugin no UI surface and no way
+  to publish the host's own `tui.toast.show`, and the desktop GUI loads a plugin only as a prebuilt CommonJS bundle.
+- The log line's `[vibe-agent]` marker is composed in one place instead of by each helper that words a failure, so a line
+  cannot lose it; `hostTools.disabled`, `discovery.*` and `catalog.*` read the same as before.
 - A failed discovery no longer leaves a provider registered with an empty model list and no explanation. The refresh's
   catch printed `discovery.failed` only when the error's own message could be read, so a rejection with an unreadable
   shape — a null prototype, a throwing `cause` getter, an empty message — reached the silent catch around the refresh and
