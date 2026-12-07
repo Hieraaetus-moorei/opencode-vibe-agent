@@ -18,6 +18,7 @@ import {
   stopAll,
   type SpawnInput,
 } from "../src/runtime/process.ts"
+import { exitingChild } from "./lib/exiting.ts"
 
 const HANG = join(import.meta.dir, "fake", "hang.ts")
 const IDLE = join(import.meta.dir, "fake", "idle.ts")
@@ -182,40 +183,17 @@ describe.skipIf(!WINDOWS)("the Windows job object", () => {
 // floor. It does not prove that `posix` hands over its own `Budget`; that is the one call site, and
 // it passes the same object the stdin grace already spent.
 describe("the POSIX group wait", () => {
-  function victim() {
-    let exit: number | null = null
-    const signal: NodeJS.Signals | null = null
-    const listeners: Array<() => void> = []
-    return {
-      get exitCode() {
-        return exit
-      },
-      get signalCode() {
-        return signal
-      },
-      pid: 4242,
-      once(_event: "exit", listener: () => void) {
-        listeners.push(listener)
-      },
-      /** What the kernel does `delay` ms after the kill: record the code, then emit. */
-      end(code: number) {
-        exit = code
-        for (const listener of listeners) listener()
-      },
-    }
-  }
-
   // A fresh child per case, because an observed exit is terminal.
   const spend = (left: number, delayMs: number) => {
-    const child = victim()
+    const child = exitingChild()
     return observeGroupExit(child, { left }, 4242, () => {
       setTimeout(() => child.end(0), delayMs)
     })
   }
 
   test("an exit on its way is observed even from a spent budget", async () => {
-    // 120 ms is past the 250 ms floor's own delivery, so a bare `budget.left` of 0 gives up
-    // first and reports the group unconfirmed — which is what this case exists to prevent.
+    // 120 ms is past the floor's own delivery, so a bare `budget.left` of 0 gives up first and
+    // reports the group unconfirmed — which is what this case exists to prevent.
     expect(await spend(0, 120)).toEqual({ confirmed: true, note: "the process group was signalled" })
   })
 
@@ -234,7 +212,7 @@ describe("the POSIX group wait", () => {
     // `process.kill(-pid)` throws when the group is gone, so the seam answers nothing and
     // leaves the registry to `posix`: a plain object passed here can never disturb it.
     expect(
-      await observeGroupExit(victim(), { left: 1_000 }, 4242, () => {
+      await observeGroupExit(exitingChild(), { left: 1_000 }, 4242, () => {
         throw new Error("ESRCH")
       }),
     ).toBeUndefined()
@@ -243,7 +221,7 @@ describe("the POSIX group wait", () => {
   test("a child that already exited needs no wait at all", async () => {
     // The group is signalled even when the root is gone, and an exit already recorded is
     // observed immediately: nothing here waits on an event that will never be emitted again.
-    const child = victim()
+    const child = exitingChild()
     child.end(0)
     expect(await observeGroupExit(child, { left: 0 }, 4242, () => {})).toEqual({
       confirmed: true,
