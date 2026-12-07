@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Native session branching fired on reloaded sessions only. Every turn delivers each OpenCode message since the last
+  one, and a host that stores injected text before a user message — OpenCode 2.4.x writes a `synthetic` notice, such as
+  a memory or refresh block — makes that prompt carry two messages, so one Vibe journal entry covered both and the
+  boundary a fork or a revert named fell inside the entry instead of on its edge. The anchor now cuts at the nearest
+  entry edge at or below the boundary and the next request delivers the messages between that cut and the boundary
+  again, so a fork issues `session/fork` and a revert `_rewind/to` in place of the lineage seed; a boundary no entry
+  reaches, such as a fork before the first prompt, still falls back to the seed.
+
 ## [0.4.0] — 2026-12-07
 
 ### Upgrade notes

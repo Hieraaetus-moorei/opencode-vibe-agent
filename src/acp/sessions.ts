@@ -730,31 +730,38 @@ function extendsDelivered(seen: Seen | undefined, keys: ReadonlyArray<string>): 
 type BranchEdge = "before" | "through" | "rewind"
 
 /**
- * The journal entry a branch edge names, by position rather than by text.
+ * Whether an edge cuts at this journal entry, by position rather than by text.
  *
- * `covers[i]` is how many OpenCode user messages journal entry i carries: a seed
- * packs every message visible when it opened, and a follow-up packs the messages
- * not delivered yet. `through` copies up to and including `index`, `before`
- * stops before it, and `rewind` removes `index` and everything after it. A
- * boundary inside an entry that carried several messages cannot be named by
- * Vibe's cursor, so it answers undefined and the lineage seed stays the
- * fallback (§3.4).
+ * `covers[i]` is how many OpenCode user messages journal entry i carries: a seed packs
+ * every message visible when it opened, a follow-up packs the messages not delivered
+ * yet, and a host that stores a notice before each user message makes every prompt carry
+ * two. `through` keeps the entry the boundary falls in, `before` the last entry that
+ * ends before it, and `rewind` the entry that contains it, which is the one it removes.
+ * The last entry that answers true is the cut, so a boundary inside a packed entry cuts
+ * at that entry's own edge and the messages between the cut and the boundary are
+ * delivered again by the next prompt (§3.4).
  */
-const EDGE_MATCHES: Readonly<Record<BranchEdge, (start: number, end: number, index: number) => boolean>> = {
-  before: (_start, end, index) => end === index,
-  through: (_start, end, index) => end === index + 1,
-  rewind: (start, _end, index) => start === index,
+const EDGE_CUTS: Readonly<Record<BranchEdge, (start: number, end: number, index: number) => boolean>> = {
+  before: (_start, end, index) => end <= index,
+  through: (_start, end, index) => end <= index + 1,
+  rewind: (start, end, index) => start <= index && index < end,
 }
 
+/**
+ * The journal entry a branch edge cuts at. An edge that no entry reaches — a fork before
+ * the first prompt, or a rewind of a message no prompt has carried yet — answers
+ * undefined, and the lineage seed stays the fallback (§3.4).
+ */
 function journalEntryAt(covers: ReadonlyArray<number>, index: number, edge: BranchEdge): number | undefined {
-  const matches = EDGE_MATCHES[edge]
+  const cuts = EDGE_CUTS[edge]
   let start = 0
+  let at: number | undefined
   for (let entry = 0; entry < covers.length; entry += 1) {
     const end = start + covers[entry]!
-    if (matches(start, end, index)) return entry
+    if (cuts(start, end, index)) at = entry
     start = end
   }
-  return undefined
+  return at
 }
 
 /** A count that can only be one prompt's coverage: a whole number above zero. */
@@ -1609,9 +1616,11 @@ export class Sessions {
   /**
    * OpenCode reverted a session to `to`. Vibe's `rewind/to` removes that user
    * message and everything after it in place, which is the same cut, so the
-   * retained history keeps its native tool, approval and cache state. The
-   * mapping is only attempted when `to` starts a journal entry; a message inside
-   * a multi-message prompt cannot be named by Vibe's user-message cursor.
+   * retained history keeps its native tool, approval and cache state. A message
+   * that shares its prompt with another — the notice a host stores in front of
+   * every user message, a catch-up packing several turns — is removed with the
+   * entry that contains it, and the rest of that entry is delivered again by the
+   * next prompt (§3.4).
    */
   async reverted(input: { readonly sessionID: string; readonly to: string }): Promise<void> {
     // Recorded before any await: a prompt that arrives while the journal is
@@ -1664,11 +1673,14 @@ export class Sessions {
       const messageId = ids[at]
       if (messageId === undefined) return
       await reopened.rewindTo(entry.vibeSessionId, messageId, false)
-      // The entries before the removed one stay: their messages are exactly the
-      // OpenCode messages before `to`, which `branchAt` established starts that entry.
+      // The entries before the removed one stay: they are the OpenCode messages before the
+      // entry that contains `to`. A packed entry — the notice a host stores in front of each
+      // user message, a catch-up carrying several turns — goes as a whole, so its messages
+      // ahead of the boundary are no longer in Vibe and the next prompt sends them again;
+      // that is why the count only has to stay at or below the boundary.
       const kept = covers.slice(0, at)
       const count = kept.reduce((sum, width) => sum + width, 0)
-      if (count !== index) return
+      if (count > index) return
       entry.seen = seenOf(context.slice(0, count).map((message) => message.key))
       entry.covers = kept
       entry.messages = kept.length

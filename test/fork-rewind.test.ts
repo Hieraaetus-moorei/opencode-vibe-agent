@@ -126,6 +126,17 @@ function noFreshSession(h: ReturnType<typeof harness>) {
   expect(received(h, "session/new")).toHaveLength(1)
 }
 
+/**
+ * Three delivered turns whose prompts each carry a notice in front of the user's own
+ * message, the shape OpenCode 2.4.x sends: three Vibe entries covering two OpenCode
+ * messages apiece, so no user message starts or ends one of them (§3.4).
+ */
+async function noticed(h: ReturnType<typeof harness>) {
+  await say(h, "session-1", "recall A", "one")
+  await say(h, "session-1", "recall A", "one", "recall B", "two")
+  await say(h, "session-1", "recall A", "one", "recall B", "two", "recall C", "three")
+}
+
 /** What a branch that could not cut produces: a fresh seed carrying the visible history. */
 function seededInstead(h: ReturnType<typeof harness>, parts: Awaited<ReturnType<typeof say>>) {
   expect(text(parts)).toContain("was restarted")
@@ -359,6 +370,58 @@ describe("native branch", () => {
     expect(h.prompts().at(-1)).toContain("one")
     expect(h.prompts().at(-1)).toContain("three")
     expect(text(parts)).toBe("b")
+    await h.dispose()
+  })
+
+  test("a fork before a message its own notice shares an entry with cuts at the entry below it", async () => {
+    const h = scripted(4)
+    // OpenCode stores a host-injected notice before every user message, and both travel in
+    // the same prompt, so one Vibe entry covers a pair and the user's own message falls
+    // inside it rather than on an edge.
+    await noticed(h)
+
+    // The last entry that ends at or before the boundary is the only cut Vibe can make.
+    // The child keeps the two full pairs and re-sends the rest of the third itself.
+    await requestFork(h, { type: "before", messageID: "m6" })
+    expect(received(h, "session/fork")[0]?.messageId).toBe("u2")
+
+    const parts = await say(h, "session-2", "recall A", "one", "recall B", "two", "recall C", "four")
+    noFreshSession(h)
+    expect(h.prompts().at(-1)).toContain("recall C")
+    expect(h.prompts().at(-1)).toContain("four")
+    expect(h.prompts().at(-1)).not.toContain("three")
+    expect(h.prompts().at(-1)).not.toContain("recall B")
+    expect(text(parts)).toBe("d")
+    await h.dispose()
+  })
+
+  test("a rewind to a message its own notice shares an entry with removes that entry", async () => {
+    const h = scripted(4)
+    await noticed(h)
+
+    // The boundary starts no entry of its own, so the entry that contains it is the one
+    // Vibe can remove. The notice in front of the message goes with it, and the next
+    // prompt sends it again beside the replacement.
+    await h.sessions.reverted({ sessionID: "session-1", to: "m6" })
+    expect(received(h, "_rewind/to")[0]?.messageId).toBe("u3")
+    expect(received(h, "_rewind/to")[0]?.restoreFiles).toBe(false)
+    // SAFETY: the row this rewind persisted, read back by shape (§3.1).
+    const rewound = h.storage.values.get("session/session-1") as StoredRow
+    expect(rewound.seen?.count).toBe(4)
+    expect(rewound.journal).toEqual([
+      { id: "u1", covers: 2 },
+      { id: "u2", covers: 2 },
+    ])
+
+    const parts = await say(h, "session-1", "recall A", "one", "recall B", "two", "recall C", {
+      id: "m6b",
+      text: "a different ask",
+    })
+    noFreshSession(h)
+    expect(h.prompts().at(-1)).toContain("recall C")
+    expect(h.prompts().at(-1)).toContain("a different ask")
+    expect(h.prompts().at(-1)).not.toContain("three")
+    expect(text(parts)).toBe("d")
     await h.dispose()
   })
 
