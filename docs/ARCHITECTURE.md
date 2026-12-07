@@ -575,11 +575,15 @@ Vibe builds those properties as `title: header or None` and `description: questi
 question the model gave no header for carries its text in `description` only. That text is the field's label, and a
 property with neither is labelled by its key: the dock must never show the user `q0`.
 
-The form title is the ACP `message`; the schema's `description` becomes the dock's footer note. A schema that is all
-strings/multiselects is created with `metadata.kind = "question"`, which is the kind OpenCode's own question tool
-creates and the dock keys on; any other primitive shape uses `metadata.kind = "mcp-elicitation"`, the kind OpenCode's
-own MCP elicitation creates (`packages/core/src/mcp/index.ts`). URL elicitation is refused: the plugin never sends a
-user to a URL.
+The form title is the ACP `message`; the schema's `description` becomes the dock's footer note. The kind is not a
+label: in OpenCode 2.4.3 a pending form reaches a dock only when `metadata.kind` is `question`,
+`websearch.provider` or `mcp-elicitation` (`packages/app/src/session/requests/session-request-tree.ts:83-85`), and
+the app picks the dock by that value — its question dock for `question`, its elicitation dock for `mcp-elicitation`
+(`packages/app/src/session/requests/model.ts:127,134-140`). So a schema that is all strings/multiselects, the shape
+Vibe's `ask_user_question` produces, is created with `metadata.kind = "question"`, the kind OpenCode's own question
+tool creates (`packages/core/src/tool/plugin/question.ts:76-77`); any other primitive shape uses
+`metadata.kind = "mcp-elicitation"`, the kind OpenCode's own MCP elicitation creates
+(`packages/core/src/mcp/index.ts:735,761`). URL elicitation is refused: the plugin never sends a user to a URL.
 
 Only a field that says, structurally, that it collects a credential is refused: a `string` property with
 `format: "password"`. Nothing is inferred from the words in a key, title, description or option label. ACP reserves no

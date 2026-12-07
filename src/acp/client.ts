@@ -354,9 +354,12 @@ export class AcpClient {
           if (advertised) {
             this.elicitation = false
             // Only the runtime's own answer can be a refusal, and only a refusal is worth
-            // another child: a transport failure is a child that ended, which the owner
-            // retires and the next turn replaces (§3.1).
-            this.refused = typeof (error as { code?: unknown }).code === "number"
+            // another child: a transport failure is a child that ended, which its owner
+            // retires and the next turn replaces (§3.1, §4.7).
+            // SAFETY: the code the SDK copies onto a failure is its JSON-RPC number, and it is
+            // read as `unknown` here — nothing that is not a finite number counts as an answer.
+            const answer = error as { readonly code?: unknown }
+            this.refused = Number.isFinite(answer.code)
           }
           // A refusal that left the connection open is retried on the same child; one that
           // ended it is a different answer, because a connection never reopens (§3.1).
