@@ -487,8 +487,8 @@ export class AcpClient {
    * `_make_func`; vibe/acp/agent.py `ForkSessionParams`). Keep the top-level
    * field too for a runtime whose ACP schema starts carrying it.
    *
-   * The child is active when the request returns, so its first turn can prompt
-   * without another load.
+   * The fork is created and attached on this connection, so a caller that hands
+   * it to another child releases it here with `closeSession` first.
    */
   async forkSession(
     sessionId: string,
@@ -510,9 +510,10 @@ export class AcpClient {
    * Vibe's `rewind/to` extension: drop `messageId` and everything after it in
    * place, returning the removed user message. The wire name carries ACP's
    * extension prefix; Vibe's router strips it before matching `rewind/to`
-   * (vibe/acp/agent.py:1259,1694). `restoreFiles` is false because OpenCode owns
-   * the workspace snapshot and restores it itself; doing both would apply two
-   * different checkpoints to one tree.
+   * (acp/router.py:174-178; vibe/acp/agent.py:1399-1400,1692-1718).
+   * `restoreFiles` is false because OpenCode owns the workspace snapshot and
+   * restores it itself; doing both would apply two different checkpoints to one
+   * tree (vibe/acp/agent.py:1709 reads it, and restores nothing when it is false).
    */
   async rewindTo(sessionId: string, messageId: string, restoreFiles = false): Promise<RewindResponse> {
     return this.request("_rewind/to", { sessionId, messageId, restoreFiles })

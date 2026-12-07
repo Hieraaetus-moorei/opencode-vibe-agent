@@ -87,6 +87,20 @@ async function fork(h: ReturnType<typeof harness>, boundary: { readonly type: "b
 }
 
 /**
+ * The `_rewind/to` a committed revert sends, with the two fields every rewind must carry:
+ * the entry Vibe's journal names, and no file restore of its own.
+ */
+async function rewoundTo(h: ReturnType<typeof harness>, to: string, messageId: string) {
+  await h.sessions.reverted({ sessionID: "session-1", to })
+  const rewind = await waitFor(() => received(h, "_rewind/to")[0])
+  expect(rewind.messageId).toBe(messageId)
+  // OpenCode restores the workspace when it stages the revert, so the rewind must not
+  // apply Vibe's own snapshot to the same tree (§3.4).
+  expect(rewind.restoreFiles).toBe(false)
+  return rewind
+}
+
+/**
  * A boundary the plugin cannot cut natively, driven through the child it leaves
  * behind: no `session/fork` is sent and that child opens a fresh seeded session.
  */
@@ -210,9 +224,7 @@ describe("native branch", () => {
     await say(h, "session-1", "one")
     await say(h, "session-1", "one", "two")
 
-    await h.sessions.reverted({ sessionID: "session-1", to: "m2" })
-    const rewind = await waitFor(() => received(h, "_rewind/to")[0])
-    expect(rewind.messageId).toBe("u2")
+    await rewoundTo(h, "m2", "u2")
 
     const parts = await say(h, "session-1", "one", { id: "m2b", text: "two edited" })
 
@@ -424,9 +436,7 @@ describe("native branch", () => {
     expect(caught?.journal).toEqual([{ covers: 1 }, { covers: 2 }])
 
     // The boundary starts that packed entry, so the rewind can still name it.
-    await h.sessions.reverted({ sessionID: "session-1", to: "m2" })
-    const rewind = await waitFor(() => received(h, "_rewind/to")[0])
-    expect(rewind.messageId).toBe("u2")
+    await rewoundTo(h, "m2", "u2")
     // The replay named the entry that stays; the one the rewind removed is gone.
     // SAFETY: the row the rewind persisted, read back by shape (§3.1).
     expect((h.storage.values.get("session/session-1") as StoredRow).journal).toEqual([

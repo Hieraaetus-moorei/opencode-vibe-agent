@@ -241,6 +241,12 @@ that serves neither method answers the request with an error (`-32601` or `-3260
 payload answers one the plugin treats as a failure: either way the boundary is not native, nothing is sent twice, and
 the fallback below runs.
 
+The workspace belongs to OpenCode on both paths: it restores the tree when a revert is staged and again when that
+revert is cleared, so `_rewind/to` is asked for with `restoreFiles: false`, and Vibe's snapshots for the entries a
+rewind removed are dropped rather than applied — two checkpoints never meet on one tree. A fork copies history and
+touches no file. Edits Vibe made through its own tools are outside OpenCode's snapshots, so a branch neither brings
+them back nor takes them away.
+
 When the native branch cannot name the boundary, the plugin starts a new Vibe session seeded with the OpenCode messages
 rendered as plain text (the existing `model/prompt.ts` render), and the stream begins with a short visible notice that
 the Vibe session was restarted. The first request after that is not cache-warm. No other recovery exists.

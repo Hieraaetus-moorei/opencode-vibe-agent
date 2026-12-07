@@ -714,7 +714,8 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
   the `session/load` replay supplies the entry ids, and the `k`-th OpenCode user message is placed in the entry those
   counts put it in — so three identical "go" messages name three different entries. A boundary inside a multi-message
   prompt, a runtime without those methods, or a failed branch operation falls back to a new Vibe session seeded with the
-  rendered OpenCode history, with a short visible notice; that first request is not cache-warm.
+  rendered OpenCode history, with a short visible notice; that first request is not cache-warm. The workspace stays
+  OpenCode's: it restores the files a revert touches, and the plugin asks Vibe not to.
 - **A host plugin reload ends running Vibe turns**, and the next turn respawns. OpenCode also keeps the language model
   it built before the reload, so each activation routes its cached models by a per-request generation header and they
   keep working instead of failing with "the plugin is shutting down"; a request that arrives while no generation is
