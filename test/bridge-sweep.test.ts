@@ -13,6 +13,7 @@
 // the list a sweep looks at, and the entry's owner keeps another account's out of it.
 
 import { describe, expect, test } from "bun:test"
+import { spawn } from "node:child_process"
 import { lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs"
 import { createServer } from "node:net"
 import { tmpdir } from "node:os"
@@ -28,6 +29,15 @@ const PLAIN = "0000000000000003"
 const OTHER = "fedcba9876543210"
 const FRESH = "0123456789abcdef"
 
+/**
+ * The fixture's listener, run as a child: bind the path it was given, say so, and wait to be
+ * killed. Its own cleanup never runs, which is what leaves the file behind.
+ */
+const LISTENER =
+  'const server = require("node:net").createServer(); ' +
+  'server.listen(process.argv.at(-1), () => process.stdout.write("ok")); ' +
+  'setInterval(() => {}, 1_000)'
+
 /** A directory of this test's own, for fixtures no sweep is meant to reach. */
 function own(): string {
   return mkdtempSync(join(tmpdir(), "vibe-endpoint-"))
@@ -39,14 +49,21 @@ function entries(directory: string): string[] {
 }
 
 /**
- * What a socket nobody listens on looks like: bound, then closed, and the file is still
- * there. The assertion is the fixture's own: a platform that unlinked on close would leave
- * nothing to sweep, and every case below would pass without proving anything.
+ * What a socket nobody listens on looks like, the way a crash leaves one: a child binds it
+ * and is killed before it can clean up. Closing a listener in this process leaves nothing to
+ * sweep, because Bun unlinks a unix socket's file when the server closes — which is exactly
+ * the difference between a clean stop and the crash these cases are about — and a fixture
+ * that quietly created no file would let every case below pass without proving anything.
  */
 async function deadSocket(path: string): Promise<void> {
-  const server = createServer()
-  await new Promise<void>((resolve) => server.listen(path, () => resolve()))
-  await new Promise<void>((resolve) => server.close(() => resolve()))
+  const child = spawn(process.execPath, ["-e", LISTENER, path], { stdio: ["ignore", "pipe", "ignore"] })
+  await new Promise<void>((resolve, reject) => {
+    child.stdout?.setEncoding("utf8")
+    child.stdout?.once("data", () => resolve())
+    child.once("exit", () => reject(new Error("the fixture's listener exited before it bound")))
+  })
+  child.kill("SIGKILL")
+  await new Promise<void>((resolve) => child.once("exit", () => resolve()))
   expect(lstatSync(path).isSocket()).toBe(true)
 }
 
