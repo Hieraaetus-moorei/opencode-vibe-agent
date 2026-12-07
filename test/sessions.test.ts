@@ -35,6 +35,7 @@ import {
   userPrompt,
   waitFor,
   type Harness,
+  type LogEntry,
 } from "./lib/harness.ts"
 import type { LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 
@@ -2760,7 +2761,9 @@ describe("session control", () => {
       ],
     })
     await driveTurn(h.sessions, { prompt: userPrompt("one") })
-    expect(h.entries("recv").filter((entry) => entry.method === "_account/read")).toHaveLength(1)
+    // The gate's read and the one after the turn (§5): the allowance a turn spent is only
+    // visible once the turn is over, so a turn reads the account twice.
+    expect(h.entries("recv").filter((entry) => entry.method === "_account/read")).toHaveLength(2)
 
     await driveTurn(h.sessions, { prompt: conversation("one", "two") })
     // The snapshot, not the old cache, decided what had to be written again, and a
@@ -2768,8 +2771,9 @@ describe("session control", () => {
     // written although it now matches, and `ask` is re-applied.
     expect(writes(h, "model")).toEqual(["test-model", "test-model"])
     expect(writes(h, "mode")).toEqual(["ask", "ask"])
-    // The effective model may have changed under the attestation, so it is re-read.
-    expect(h.entries("recv").filter((entry) => entry.method === "_account/read")).toHaveLength(2)
+    // The effective model may have changed under the attestation, so the gate re-reads it, and
+    // that turn's own follow read follows: four account reads, and the identity still twice.
+    expect(h.entries("recv").filter((entry) => entry.method === "_account/read")).toHaveLength(4)
     expect(h.entries("recv").filter((entry) => entry.method === "_identity/read")).toHaveLength(2)
     await h.dispose()
   })
@@ -2796,8 +2800,18 @@ describe("session control", () => {
     })
     await driveTurn(h.sessions, { prompt: userPrompt("one") })
     await driveTurn(h.sessions, { prompt: conversation("one", "two"), model: "other" })
-    expect(h.entries("recv").filter((entry) => entry.method === "_account/read")).toHaveLength(2)
-    expect(h.entries("recv").filter((entry) => entry.method === "_identity/read")).toHaveLength(2)
+    // The order, not only the count: a gate asks both questions together before each prompt it
+    // has not checked yet, and the turn's own follow read asks the account alone (§5).
+    const gateRead = (entry: LogEntry): boolean =>
+      entry.method === "_identity/read" || entry.method === "_account/read"
+    expect(h.entries("recv").filter(gateRead).map((entry) => entry.method)).toEqual([
+      "_identity/read",
+      "_account/read",
+      "_account/read",
+      "_identity/read",
+      "_account/read",
+      "_account/read",
+    ])
     await h.dispose()
   })
 })

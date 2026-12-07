@@ -193,12 +193,8 @@ export function parseSettings(text: string): ParsedSettings {
           warnings.push('"allowPayg" must be true or false, so it is ignored')
           break
         }
-        // Reserved (§5): kept so a later release reads it, and refused a meaning here.
+        // The billing switch (§5), read here so a repository cannot set it (§3.12).
         draft.allowPayg = value
-        warnings.push(
-          '"allowPayg" is reserved: it takes effect in a later release, and this build changes no billing ' +
-            "behaviour for it",
-        )
         break
       }
     }

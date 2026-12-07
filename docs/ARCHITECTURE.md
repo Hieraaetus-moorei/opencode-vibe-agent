@@ -495,17 +495,17 @@ case. A file that is there and cannot be read is one warning that says so — "c
 ignored", because not one entry was judged — since a permission problem must not read as "no settings".
 
 Two settings are read from this file alone: `containment` (§3.5), which relaxes how a Windows child is owned, and
-`allowPayg` (§5), reserved for the billing gate. A cloned project's `opencode.json` can carry plugin options, so a value
-that gives up kill-on-close must not be reachable from a repository. The same key in OpenCode's plugin options is
-ignored, with one warning naming the file to use. Every other option still works from either place, and the file wins —
-it is also what the TUI entrypoint reads, which is what keeps the two parts judging one runtime (§3.10).
+`allowPayg` (§5), the billing switch. A cloned project's `opencode.json` can carry plugin options, so a value that gives
+up kill-on-close, or one that spends money, must not be reachable from a repository. The same key in OpenCode's plugin
+options is ignored, with one warning naming the file to use. Every other option still works from either place, and the
+file wins — it is also what the TUI entrypoint reads, which is what keeps the two parts judging one runtime (§3.10).
 
 The schema is closed and the values are decoded, not probed: `binary` and `bridgeBinary` are non-empty strings, `args` an
 array of non-empty strings, `prestart` a boolean, `containment` `"job"` or `"taskkill"`, `hostTools` `null` or an array
 of host tool names (the same `decideHostTools` activation runs decides it, so a tool Vibe already has is refused here
-too). A key this build does not know, or a value that does not fit its key, is *ignored* and reported in one warning that
-names the file and lists every entry it left out; the rest of the file still applies, and nothing throws. `allowPayg`
-parses and reserves: it changes no behaviour in this release, and setting it earns a warning that says so.
+too), and `allowPayg` a boolean. A key this build does not know, or a value that does not fit its key, is *ignored* and
+reported in one warning that names the file and lists every entry it left out; the rest of the file still applies, and
+nothing throws.
 
 ## 4. Permissions
 
@@ -736,10 +736,34 @@ written. Nothing here runs a tool, reads a file or opens a terminal.
 
 - Authentication stays inside the official runtime; the plugin never reads, stores or forwards a credential.
 - Before the first prompt of each Vibe session and after any effective model change, the plugin reads `identity/read`
-  and `account/read` and requires: status `ready`; plan kind `chat`; an API-key view absent or of scope `vibe`; an
-  identity id, and not the organisation-managed chat plan `Team` (personal accounts also report their own workspace
-  and organisation); a budget view with `paygEnabled === false` exactly. Anything missing, malformed or unknown fails
-  closed before any prompt. Pay-as-you-go must be disabled in the account settings.
+  and `account/read` and requires: an identity id; status `ready`; plan kind `chat`; an API-key view absent or of scope
+  `vibe`; not the organisation-managed chat plan `Team` (personal accounts also report their own workspace and
+  organisation); and a budget view whose `paygEnabled` is a literal boolean. Anything missing, malformed or unknown fails
+  closed before any prompt.
+- Billing follows the account. `budget.paygEnabled` is read and never refused: a top-up its owner switched on is the
+  allowance the account runs on, and Mistral bills whatever passes 100% of the subscription allowance to it. A budget
+  view that is absent or malformed still fails closed, and so does a `paygEnabled` that is not a literal boolean, with
+  its value named — neither answer says which allowance a turn draws on, and following the account means being able to
+  read it.
+- The allowance is read again after every turn that answered its prompt, from the child that prompt went to:
+  `budget.usagePercentage` is the share of the subscription allowance spent and `budget.resetAt` the day that period
+  resets. A turn spends only inside itself, so this reading is the first that can see an allowance run out. The first
+  reading at or past 100% with the top-up on raises one notice per allowance period — a `[vibe-agent]` log line and a
+  toast (§3.11) — that turns are now paid from the top-up credit; the period is `resetAt`, and an account that names none
+  is noticed once per plugin generation, because nothing else tells one period from the next. A reading under 100%, or
+  with the top-up off, says nothing: Mistral refuses that turn instead, and the translation below is the thing that
+  explains it.
+- `allowPayg: false` in `vibe-agent.json` (§3.12) refuses a turn before it is sent while that last reading is at or past
+  100%, naming the setting and the reset day. It refuses on a reading taken after the previous turn, so a turn admitted
+  just under 100% can still cross it: at most one turn per period runs while the allowance is spent, which is why the
+  setting is documented as an early refusal and not as a guarantee. An account that reports no reset day loses the date
+  clause rather than being given an invented one.
+- With the top-up off, Mistral enforces the allowance itself and answers an exhausted turn with its usage-limit error
+  (`-31001`, `You're out of Vibe allowance.`, `vibe/acp/exceptions.py:124-137`), which says what happened and not what
+  changes it. The plugin translates it into the dashboard switch and the reset day the account reports, and that
+  sentence is what the turn fails with and what the notifier raises; the raw error never becomes the only reading. The
+  code alone would not do: Vibe's plain rate limit shares `-31001` and has a sentence of its own, and the client keeps
+  the code while dropping the error's data.
 - Honest ACP client identity; no paid-API fallback; the host retry veto stays.
 
 ## 6. Documented limitations

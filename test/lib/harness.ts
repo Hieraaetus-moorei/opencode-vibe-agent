@@ -201,6 +201,12 @@ export interface HarnessOptions {
   readonly elicitationTimeoutMs?: number
   /** What this part reports through `notify`, as the plugin's one sender would receive it. */
   readonly notify?: NotifySink
+  /**
+   * `allowPayg` from `vibe-agent.json` (ARCHITECTURE §5): `false` refuses a turn while the
+   * account's allowance is spent. Absent follows the account, as an operator who never wrote
+   * the key does.
+   */
+  readonly allowPayg?: boolean
 }
 
 /** One refusal a session reported: the level, the sentence, and any line override. */
@@ -316,6 +322,7 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
     ...(options.permissionWatch === undefined ? undefined : { permissionWatch: options.permissionWatch }),
     ...(options.forms === undefined ? undefined : { forms: formSourceOf(options.forms) }),
     ...(options.elicitationTimeoutMs === undefined ? undefined : { elicitationTimeoutMs: options.elicitationTimeoutMs }),
+    ...(options.allowPayg === undefined ? undefined : { allowPayg: options.allowPayg }),
     notify: (level, message, overrides) => {
       // One entry per refusal: the level and sentence a surface shows, and the line when it
       // differs. Built in one statement, because the record is read-only by design.

@@ -229,6 +229,9 @@ export default Plugin.define({
         notify: (level, message, options) => {
           notifier.notify(level, message, options)
         },
+        // The billing switch (§5), from the file alone: `false` refuses a turn while the
+        // account's allowance is spent, and a missing key follows the account.
+        allowPayg: merged.settings.allowPayg ?? true,
         // Opt-in diagnostics: lifecycle notes (ids, reasons, outcomes; never content)
         // on stderr, which OpenCode's server log captures.
         ...(env.VIBE_AGENT_DEBUG
