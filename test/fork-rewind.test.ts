@@ -4,10 +4,16 @@
 // rest of the suite; the fake keeps a real user-message journal for these.
 
 import { describe, expect, test } from "bun:test"
+import { Schema } from "effect"
 import { running } from "../src/runtime/process.ts"
 import { conversation, harness, MemoryStorage, text, waitFor } from "./lib/harness.ts"
 
 type UserItem = string | { readonly id: string; readonly text: string }
+
+/** Whether a case spelled a user message out with its own id, or with its text alone. */
+const isMessage: (value: UserItem) => value is { readonly id: string; readonly text: string } = Schema.is(
+  Schema.Struct({ id: Schema.String, text: Schema.String }),
+)
 
 function context(...messages: ReadonlyArray<{ readonly id: string; readonly text: string }>) {
   return messages.map((message) => ({
@@ -20,12 +26,12 @@ function context(...messages: ReadonlyArray<{ readonly id: string; readonly text
 /** The ids an OpenCode context hook would carry, `m1`, `m2`, ... by position. */
 function ctx(...items: ReadonlyArray<UserItem>) {
   return context(
-    ...items.map((item, index) => (typeof item === "string" ? { id: `m${index + 1}`, text: item } : item)),
+    ...items.map((item, index) => (isMessage(item) ? item : { id: `m${index + 1}`, text: item })),
   )
 }
 
 function journal(...items: ReadonlyArray<UserItem>) {
-  return conversation(...items.map((item) => (typeof item === "string" ? item : item.text)))
+  return conversation(...items.map((item) => (isMessage(item) ? item.text : item)))
 }
 
 /** The fake's journal ids are allocated by its own counter: u1, u2, ... */
@@ -33,7 +39,23 @@ function received(h: ReturnType<typeof harness>, method: string) {
   return h.entries("recv").filter((entry) => entry.method === method)
 }
 
-function scripted(turns: number, extra: Record<string, unknown> = {}) {
+/** The script knobs these cases set; the fake accepts any of them and the rest of its shape. */
+interface ScriptExtra {
+  readonly fork?: boolean
+  readonly forkError?: { readonly code: number; readonly message: string }
+  readonly rewindError?: { readonly code: number; readonly message: string }
+  readonly load?: { readonly error: string; readonly errorOnce?: boolean }
+}
+
+/** A row this plugin wrote for a session, as the suite reads it back. */
+interface StoredRow {
+  readonly seen?: { readonly count?: number }
+  readonly messages?: number
+  readonly wakes?: readonly string[]
+  journal?: unknown
+}
+
+function scripted(turns: number, extra: ScriptExtra = {}) {
   return harness({
     loadLeak: true,
     turns: Array.from({ length: turns }, (_, index) => [{ text: String.fromCharCode(97 + index) }]),
@@ -79,7 +101,7 @@ async function seedAfterFork(
 }
 
 /** A parent with a seed and one follow-up: two journal entries, two messages. */
-async function twoTurns(turns: number, extra: Record<string, unknown> = {}) {
+async function twoTurns(turns: number, extra: ScriptExtra = {}) {
   const h = scripted(turns, extra)
   await say(h, "session-1", "one")
   await say(h, "session-1", "one", "two")
@@ -132,9 +154,8 @@ describe("native branch", () => {
     expect(text(parts)).toBe("c")
     // The child's own counts start at the fork: two parent entries plus its own
     // message, with its own coverage and no wake ledger inherited from the parent.
-    const child = h.storage.values.get("session/session-2") as
-      | { seen?: { count?: number }; messages?: number; journal?: unknown; wakes?: string[] }
-      | undefined
+    // SAFETY: this plugin wrote the row (§3.1); `MemoryStorage` holds it as unknown.
+    const child = h.storage.values.get("session/session-2") as StoredRow | undefined
     expect(child?.seen?.count).toBe(3)
     expect(child?.messages).toBe(3)
     // One entry per prompt: the two entries the fork copied and the child's own. The
@@ -333,13 +354,15 @@ describe("native branch", () => {
     const h = scripted(2)
     // The first request can carry a whole resumed history: the seed is one entry.
     await say(h, "session-1", "one", "two")
-    const seeded = h.storage.values.get("session/session-1") as { journal?: unknown } | undefined
+    // SAFETY: the row this turn wrote, read back by shape (§3.1).
+    const seeded = h.storage.values.get("session/session-1") as StoredRow
     // A seed opens with `session/new`, so no replay has named its entry yet: the count
     // is what is kept, and the id arrives with the next replay (§3.4).
     expect(seeded?.journal).toEqual([{ covers: 2 }])
 
     await say(h, "session-1", "one", "two", "three")
-    const extended = h.storage.values.get("session/session-1") as { journal?: unknown } | undefined
+    // SAFETY: the same row, one turn later.
+    const extended = h.storage.values.get("session/session-1") as StoredRow
     expect(extended?.journal).toEqual([{ covers: 2 }, { covers: 1 }])
 
     // The row carries ids and counts. The messages themselves stay out of it, which is
@@ -396,7 +419,8 @@ describe("native branch", () => {
       { type: "user", id: "u2", text: "two" },
     )
     await say(h, "session-1", "one", "two", "three")
-    const caught = h.storage.values.get("session/session-1") as { journal?: unknown } | undefined
+    // SAFETY: the row the catch-up wrote, read back by shape (§3.1).
+    const caught = h.storage.values.get("session/session-1") as StoredRow
     expect(caught?.journal).toEqual([{ covers: 1 }, { covers: 2 }])
 
     // The boundary starts that packed entry, so the rewind can still name it.
@@ -404,7 +428,8 @@ describe("native branch", () => {
     const rewind = await waitFor(() => received(h, "_rewind/to")[0])
     expect(rewind.messageId).toBe("u2")
     // The replay named the entry that stays; the one the rewind removed is gone.
-    expect((h.storage.values.get("session/session-1") as { journal?: unknown }).journal).toEqual([
+    // SAFETY: the row the rewind persisted, read back by shape (§3.1).
+    expect((h.storage.values.get("session/session-1") as StoredRow).journal).toEqual([
       { id: "u1", covers: 1 },
     ])
     await h.dispose()
@@ -416,12 +441,14 @@ describe("native branch", () => {
     const storage = new MemoryStorage()
     const first = harness({ loadLeak: true, turns: [[{ text: "a" }]] }, { storage })
     await say(first, "session-1", "one")
-    delete (storage.values.get("session/session-1") as Record<string, unknown>).journal
+    // SAFETY: the first instance wrote this row; the second reads it as a restart does.
+    delete (storage.values.get("session/session-1") as StoredRow).journal
     await first.dispose()
 
     const h = harness({ loadLeak: true, turns: [[{ text: "b" }], [{ text: "c" }]] }, { storage })
     await say(h, "session-1", "one", "two")
-    expect((storage.values.get("session/session-1") as { journal?: unknown }).journal).toBeUndefined()
+    // SAFETY: the row the second instance just wrote, read back by shape (§3.1).
+    expect((storage.values.get("session/session-1") as StoredRow).journal).toBeUndefined()
 
     // Neither a fork nor a rewind can name an entry of a journal this row does not
     // describe; both fall back, and nothing is refused.

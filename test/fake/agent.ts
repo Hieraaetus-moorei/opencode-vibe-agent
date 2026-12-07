@@ -1163,9 +1163,11 @@ async function handle(line: string): Promise<void> {
               audio: false,
               embeddedContext: false,
             },
-            // A session can be reopened, which is what §3.1 relies on.
-            loadSession: true,
-            ...(script.fork === false ? {} : { sessionCapabilities: { fork: {} } }),
+            // A session can be reopened, which is what §3.1 relies on; the fork
+            // capability is ACP's unstable one, and a case can withhold it.
+            ...(script.fork === false
+              ? { loadSession: true }
+              : { loadSession: true, sessionCapabilities: { fork: {} } }),
           },
           authMethods: [],
           agentInfo: { name: "fake-vibe", version: "0.0.0" },
@@ -1265,8 +1267,10 @@ async function handle(line: string): Promise<void> {
       // drops unknown top-level fields and forwards only `_meta` to the
       // handler's **kwargs. Read it there so the fixture fails when the plugin
       // only sends the top-level field, as Vibe would fork the whole session.
-      const meta = params._meta as { messageId?: unknown } | undefined
-      const messageId = typeof meta?.messageId === "string" ? meta.messageId : undefined
+      // SAFETY: the plugin writes this bag, and a case that sends another shape is
+      // testing that the plugin's own encoder is read as Vibe reads it.
+      const meta = params._meta as { messageId?: string } | undefined
+      const messageId = meta?.messageId
       const at = messageId === undefined ? entries.length - 1 : entries.findIndex((entry) => entry.messageId === messageId)
       if (at < 0) {
         send({ id, error: { code: -32602, message: `message not found: ${messageId}` } })
@@ -1535,6 +1539,7 @@ log({ ev: "start", pid: process.pid })
 let buffer = ""
 process.stdin.setEncoding("utf8")
 for await (const chunk of process.stdin) {
+  // SAFETY: stdin is decoded as utf8 above, so every chunk it yields is a string.
   buffer += chunk as string
   let index = buffer.indexOf("\n")
   while (index >= 0) {

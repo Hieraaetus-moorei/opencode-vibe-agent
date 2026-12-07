@@ -17,7 +17,7 @@ import { statSync } from "node:fs"
 import { isAbsolute, resolve } from "node:path"
 import type { LanguageModelV3Prompt, LanguageModelV3Usage } from "@ai-sdk/provider"
 import type { CreateElicitationRequest, CreateElicitationResponse } from "@agentclientprotocol/sdk"
-import { Effect, Fiber } from "effect"
+import { Effect, Fiber, Schema } from "effect"
 import {
   NATIVE_TOOL_NAMES,
   PROVIDER_ID,
@@ -76,6 +76,7 @@ import {
   transcript,
   type BranchHistoryMessage,
   type ImageBlock,
+  type RequestContent,
 } from "../model/prompt.ts"
 import {
   EMPTY_USAGE,
@@ -597,14 +598,14 @@ const RESOURCE_FIELDS: Readonly<Record<string, { readonly field: string; readonl
 const MCP_TOOL_NAME = /^[A-Za-z0-9_-]{1,64}$/
 
 /** Whether a request message carries media, whose lineage key includes a fingerprint. */
-function hasMedia(content: unknown): boolean {
+function hasMedia(content: RequestContent): boolean {
   if (!Array.isArray(content)) return false
-  return content.some((part) => {
-    if (typeof part !== "object" || part === null) return false
-    const type = (part as { type?: unknown }).type
-    return type === "file" || type === "media"
-  })
+  const parts: ReadonlyArray<{ readonly type?: string }> = content
+  return parts.some((part) => part.type === "file" || part.type === "media")
 }
+
+/** A string value, decoded rather than probed. */
+const isString: (value: unknown) => value is string = Schema.is(Schema.String)
 
 /** Whether a host-supplied schema is the object schema MCP can publish. */
 function objectSchema(schema: unknown): boolean {
@@ -698,40 +699,34 @@ type BranchEdge = "before" | "through" | "rewind"
  * Vibe's cursor, so it answers undefined and the lineage seed stays the
  * fallback (§3.4).
  */
-function journalEntryAt(
-  covers: ReadonlyArray<number>,
-  index: number,
-  edge: BranchEdge,
-): number | undefined {
+const EDGE_MATCHES: Readonly<Record<BranchEdge, (start: number, end: number, index: number) => boolean>> = {
+  before: (_start, end, index) => end === index,
+  through: (_start, end, index) => end === index + 1,
+  rewind: (start, _end, index) => start === index,
+}
+
+function journalEntryAt(covers: ReadonlyArray<number>, index: number, edge: BranchEdge): number | undefined {
+  const matches = EDGE_MATCHES[edge]
   let start = 0
   for (let entry = 0; entry < covers.length; entry += 1) {
     const end = start + covers[entry]!
-    const matches = edge === "rewind" ? start === index : edge === "before" ? end === index : end === index + 1
-    if (matches) return entry
+    if (matches(start, end, index)) return entry
     start = end
   }
   return undefined
 }
 
-/** Whether a stored value is a journal list: one `{ id?, covers }` per Vibe entry (§3.4). */
-function isJournal(value: unknown): value is JournalCover[] {
-  return (
-    Array.isArray(value) &&
-    value.every(
-      (entry) =>
-        typeof entry === "object" &&
-        entry !== null &&
-        isCount((entry as { covers?: unknown }).covers) &&
-        (entry as { covers: number }).covers > 0 &&
-        (!("id" in entry) || typeof (entry as { id?: unknown }).id === "string"),
-    )
-  )
-}
+/** A count that can only be one prompt's coverage: a whole number above zero. */
+const COVERED = Schema.Int.pipe(Schema.check(Schema.isGreaterThan(0)))
 
-/** The counts a stored journal carries, or undefined for a row this build cannot read. */
-function coversOf(value: unknown): number[] | undefined {
-  return isJournal(value) ? value.map((entry) => entry.covers) : undefined
-}
+/** One journal entry as storage holds it: an id a replay named, and what it covers. */
+const JOURNAL_ENTRY = Schema.Struct({ id: Schema.optional(Schema.String), covers: COVERED })
+
+/**
+ * Whether a stored value is a journal list: one `{ id?, covers }` per Vibe entry, each a
+ * whole positive count (§3.4).
+ */
+const isJournal: (value: unknown) => value is ReadonlyArray<JournalCover> = Schema.is(Schema.Array(JOURNAL_ENTRY))
 
 /**
  * The journal as the row keeps it: the counts the positional anchor walks, paired
@@ -753,10 +748,12 @@ function journalOf(covers: ReadonlyArray<number>, ids: ReadonlyArray<string | un
 function hasForkNotice(prompt: LanguageModelV3Prompt): boolean {
   for (const message of prompt) {
     const content = message.content
-    if (typeof content === "string" && content.includes("<fork-notice>")) return true
-    if (!Array.isArray(content)) continue
-    for (const part of content as ReadonlyArray<{ readonly type?: unknown; readonly text?: unknown }>) {
-      if (part.type === "text" && typeof part.text === "string" && part.text.includes("<fork-notice>")) return true
+    if (!Array.isArray(content)) {
+      if (content.includes("<fork-notice>")) return true
+      continue
+    }
+    for (const part of content) {
+      if (part.type === "text" && part.text?.includes("<fork-notice>")) return true
     }
   }
   return false
@@ -1230,9 +1227,10 @@ export class Sessions {
     const users: ContextMessage[] = []
     for (const message of messages) {
       if (message.role !== "user") continue
-      const id = typeof message.id === "string" ? message.id : undefined
-      const block = renderRequestUser(message.content)
-      if (id === undefined || block === undefined || hasMedia(message.content)) {
+      const { id, content } = message
+      const usable = isString(content) || Array.isArray(content)
+      const block = usable ? renderRequestUser(content) : undefined
+      if (!isString(id) || !usable || block === undefined || hasMedia(content)) {
         this.contexts.delete(sessionID)
         return
       }
@@ -1374,7 +1372,7 @@ export class Sessions {
           return
         }
         const messageId = ids[at]
-        if (typeof messageId !== "string") {
+        if (messageId === undefined) {
           this.note("session.fork.skipped", { sessionID: input.sessionID, reason: "no journal id" })
           return
         }
@@ -1499,7 +1497,7 @@ export class Sessions {
       const covers = entry.covers
       if (ids === undefined || covers === undefined || ids.length !== covers.length) return
       const messageId = ids[at]
-      if (typeof messageId !== "string") return
+      if (messageId === undefined) return
       await reopened.rewindTo(entry.vibeSessionId, messageId, false)
       // The entries before the removed one stay: their messages are exactly the
       // OpenCode messages before `to`, which `branchAt` established starts that entry.
@@ -1885,7 +1883,7 @@ export class Sessions {
         ...(isCount(marker.messages) ? { messages: marker.messages } : undefined),
         ...(wakes.length > 0 ? { wakes } : undefined),
       }
-      const journal = coversOf(record.journal)
+      const journal = isJournal(record.journal) ? record.journal.map((entry) => entry.covers) : undefined
       if (journal !== undefined && (!isCount(marker.messages) || journal.length === marker.messages)) {
         entry.covers = journal
       }
@@ -1894,7 +1892,7 @@ export class Sessions {
     entry.vibeSessionId = record.vibeSessionId
     if (isSeen(record.seen)) entry.seen = record.seen
     if (isCount(record.messages)) entry.messages = record.messages
-    const journal = coversOf(record.journal)
+    const journal = isJournal(record.journal) ? record.journal.map((entry) => entry.covers) : undefined
     if (journal !== undefined && (!isCount(record.messages) || journal.length === record.messages)) {
       entry.covers = journal
     }
@@ -3499,20 +3497,15 @@ export class Sessions {
   private async permission(entry: Entry, request: PermissionRequest): Promise<PermissionAnswer> {
     const live = entry.live
     if (!live || live.closing.value || live.fenced.value) return "cancelled"
-    const mapping = map({
-      request,
-      acpSessionId: entry.vibeSessionId ?? "",
-      calls: live.calls,
-      location: entry.cwd,
-      ...(this.bridge === undefined
-        ? {}
-        : {
-            bridge: {
-              prefix: this.bridge.prefix,
-              tools: new Set(this.advertised(entry.sessionID).map((tool) => tool.name)),
-            },
-          }),
-    })
+    const bare = { request, acpSessionId: entry.vibeSessionId ?? "", calls: live.calls, location: entry.cwd }
+    const bridge = this.bridge
+    const mapping =
+      bridge === undefined
+        ? map(bare)
+        : map({
+            ...bare,
+            bridge: { prefix: bridge.prefix, tools: new Set(this.advertised(entry.sessionID).map((tool) => tool.name)) },
+          })
     const id = request.toolCall.toolCallId
     const call = id === undefined ? undefined : live.calls.get(id)
     // A request consumes its announcement: a second ask for the same call can

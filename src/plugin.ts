@@ -18,7 +18,7 @@
 import { randomUUID } from "node:crypto"
 import { fileURLToPath } from "node:url"
 import { Model, Plugin, Provider } from "@opencode/plugin/effect"
-import { Cause, Effect, Exit, Stream, type Scope } from "effect"
+import { Cause, Effect, Exit, Schema, Stream, type Scope } from "effect"
 import {
   AGENT_HEADER,
   commandText,
@@ -778,7 +778,7 @@ export interface BranchSessions {
  * because the registry serialises them against the session; the two staged bookkeeping
  * calls are synchronous.
  */
-export async function applyBranchEvent(sessions: BranchSessions, event: unknown): Promise<void> {
+export async function applyBranchEvent(sessions: BranchSessions, event: HostEvent): Promise<void> {
   const action = branchEvent(event)
   if (action === undefined) return
   switch (action.kind) {
@@ -808,47 +808,56 @@ export type BranchAction =
   | { readonly kind: "revert-cleared"; readonly sessionID: string }
   | { readonly kind: "revert-committed"; readonly sessionID: string; readonly to: string }
 
+/** The envelope a host event arrives in: a type, and a payload nothing has parsed yet. */
+export interface HostEvent {
+  readonly type?: string
+  readonly data?: unknown
+}
+
+/** Where OpenCode cut a fork, as the event spells it. */
+const FORK_BOUNDARY_EVENT = Schema.Struct({
+  type: Schema.Literals(["before", "through"]),
+  messageID: Schema.String,
+})
+
+/**
+ * The payload the four branch events carry, decoded rather than probed. Each kind reads
+ * the fields it needs: a fork names its parent and boundary, a staged revert its
+ * `revert.messageID`, a committed one its `to`, and a cleared one nothing.
+ */
+const BRANCH_EVENT_DATA = Schema.Struct({
+  sessionID: Schema.String,
+  parentID: Schema.optional(Schema.String),
+  boundary: Schema.optional(FORK_BOUNDARY_EVENT),
+  to: Schema.optional(Schema.String),
+  revert: Schema.optional(Schema.Struct({ messageID: Schema.String })),
+})
+
 /**
  * Decodes one host branch event. OpenCode's payload is the only place the boundary
- * message id exists — the provider request carries text, not ids — so every field
- * this reads is checked here, and an event of another shape is ignored rather than
- * allowed to guess a boundary (§3.4).
+ * message id exists — the provider request carries text, not ids — so the payload is
+ * decoded here, and an event of another shape is ignored rather than allowed to guess a
+ * boundary (§3.4).
  */
-export function branchEvent(event: unknown): BranchAction | undefined {
-  const record = event as { type?: unknown; data?: unknown } | undefined
-  const type = record?.type
-  const data = record?.data as
-    | {
-        sessionID?: unknown
-        parentID?: unknown
-        boundary?: { type?: unknown; messageID?: unknown }
-        to?: unknown
-        revert?: { messageID?: unknown }
-      }
-    | undefined
-  if (typeof type !== "string" || typeof data?.sessionID !== "string") return undefined
-  switch (type) {
+export function branchEvent(event: HostEvent | undefined): BranchAction | undefined {
+  const candidate = event?.data
+  if (!Schema.is(BRANCH_EVENT_DATA)(candidate)) return undefined
+  const data: Schema.Schema.Type<typeof BRANCH_EVENT_DATA> = candidate
+  switch (event?.type) {
     case "session.forked": {
-      const boundary = data.boundary
-      if (typeof data.parentID !== "string") return undefined
-      if (boundary?.type !== "before" && boundary?.type !== "through") return undefined
-      if (typeof boundary.messageID !== "string") return undefined
-      return {
-        kind: "fork",
-        sessionID: data.sessionID,
-        parentID: data.parentID,
-        boundary: { type: boundary.type, messageID: boundary.messageID },
-      }
+      const { parentID, boundary } = data
+      if (parentID === undefined || boundary === undefined) return undefined
+      return { kind: "fork", sessionID: data.sessionID, parentID, boundary }
     }
     case "session.revert.staged": {
       const to = data.revert?.messageID
-      return typeof to === "string" ? { kind: "revert-staged", sessionID: data.sessionID, to } : undefined
+      return to === undefined ? undefined : { kind: "revert-staged", sessionID: data.sessionID, to }
     }
     case "session.revert.cleared":
       return { kind: "revert-cleared", sessionID: data.sessionID }
     case "session.revert.committed": {
       const to = data.to
-      return typeof to === "string" ? { kind: "revert-committed", sessionID: data.sessionID, to } : undefined
+      return to === undefined ? undefined : { kind: "revert-committed", sessionID: data.sessionID, to }
     }
     default:
       return undefined

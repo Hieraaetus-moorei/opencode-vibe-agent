@@ -386,10 +386,17 @@ describe("delivery accounting", () => {
    * The row a turn that recorded nothing leaves: exactly the one the turn before it
    * wrote, plus the id the recovery's replay named the single journal entry by.
    */
-  function settledRow(before: unknown) {
-    // SAFETY: the row is the one this registry wrote (§3.1), read back by the case that
-    // holds it; only its keys are copied, and the journal is stated here.
-    return { ...(before as Record<string, unknown>), journal: [{ id: "u1", covers: 1 }] }
+  function settledRow(before: StoredRow) {
+    return { ...before, journal: [{ id: "u1", covers: 1 }] }
+  }
+
+  /** The row this registry wrote, as a crash case reads it back (§3.1). */
+  interface StoredRow {
+    readonly vibeSessionId?: string
+    readonly seen?: { readonly count: number; readonly hash: string }
+    readonly messages?: number
+    readonly foreign?: readonly string[]
+    readonly journal?: readonly { readonly id?: string; readonly covers: number }[]
   }
 
   test("a stale turn's teardown is not this turn's evidence", async () => {
@@ -432,7 +439,8 @@ describe("delivery accounting", () => {
     // is the proof it never was, so the row is the one the turn before it wrote — no count
     // for a message Vibe never took, no marker, and only the id the recovery's replay named
     // the entry by.
-    expect(storage.values.get(STORAGE_SESSION + "session-1")).toEqual(settledRow(before))
+    // SAFETY: the row this registry wrote is what the case read into `before` (§3.1).
+    expect(storage.values.get(STORAGE_SESSION + "session-1")).toEqual(settledRow(before as StoredRow))
     await h.dispose()
 
     // And a fresh host on that storage rolls the row forward: the refused message is still
@@ -602,7 +610,8 @@ describe("delivery accounting", () => {
     // …and the row is the one before it, plus the id the replay named the entry by: a
     // fenced request of unknown outcome would otherwise be read against a count the
     // teardown wrote.
-    expect(storage.values.get(STORAGE_SESSION + "session-1")).toEqual(settledRow(before))
+    // SAFETY: the row this registry wrote is what the case read into `before` (§3.1).
+    expect(storage.values.get(STORAGE_SESSION + "session-1")).toEqual(settledRow(before as StoredRow))
     await h.dispose()
   })
 })

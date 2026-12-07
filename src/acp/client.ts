@@ -496,10 +496,12 @@ export class AcpClient {
     messageId?: string,
     mcpServers: readonly McpServerEntry[] = [],
   ): Promise<SessionResponse> {
+    if (messageId === undefined) return this.request("session/fork", { sessionId, cwd, mcpServers })
     return this.request("session/fork", {
       sessionId,
       cwd,
-      ...(messageId === undefined ? {} : { messageId, _meta: { messageId } }),
+      messageId,
+      _meta: { messageId },
       mcpServers,
     })
   }
