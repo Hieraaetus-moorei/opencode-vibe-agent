@@ -7,10 +7,11 @@
 // session-owned fiber, so a cancel interrupts a pending approval too.
 //
 // What this object starts it also ends, through one retirement: `session.deleted`,
-// dispose, a lineage restart, a fence that cannot keep the child, and a child that
-// exits on its own all terminate that child's tree, and the next turn joins the
-// retirement before it respawns. A process this plugin did not start is never
-// signalled.
+// dispose, a lineage restart, a fence that cannot keep the child, a child that exits on
+// its own, and one whose session has had nothing to do for `idleTimeout` all terminate
+// that child's tree, and the next turn joins the retirement before it respawns. The idle
+// retirement keeps the Vibe session id, so that turn reopens it with `session/load`. A
+// process this plugin did not start is never signalled.
 
 import { createHash, randomBytes } from "node:crypto"
 import { statSync } from "node:fs"
@@ -219,6 +220,13 @@ export interface SessionOptions {
   readonly allowPayg?: boolean
   /** Bounded wait for `session/cancel` to settle its prompt (§3.5). */
   readonly cancelSettleMs?: number
+  /**
+   * How long a session may have nothing to do before its child is retired (§3.1), in
+   * milliseconds as the setting resolved to; absent or `0` never retires. What counts as
+   * nothing to do is `idle`, and it is read again when the clock fires, so a session that
+   * picked up work in the meantime keeps its child.
+   */
+  readonly idleTimeoutMs?: number
   /**
    * The host tools to bridge into Vibe (ARCHITECTURE §4.6). Absent means off: no
    * bridge, no park, no hooks. An empty array means automatic — whatever the host
@@ -465,6 +473,13 @@ interface Entry {
   forms?: FormBridge
   /** The retirement of the child this entry last owned, joined before a respawn. */
   closing?: Promise<void>
+  /**
+   * The idle clock this session is on (§3.1): armed while it has nothing to do, cleared by
+   * anything that gives it work, and cleared again by the retirement it fires. A session
+   * that is never armed — no setting, or one that says never — keeps its child for as long
+   * as the plugin runs.
+   */
+  idle?: ReturnType<typeof setTimeout>
   /**
    * A retirement whose tree could not be confirmed gone (§3.5). Nothing new starts
    * beside it: the next turn retries the teardown and refuses while it still cannot
@@ -1727,7 +1742,11 @@ export class Sessions {
     const previous = this.queues.get(sessionID) ?? Promise.resolve()
     const next = previous.then(work, work)
     const tracked = next.finally(() => {
+      // The queue entry leaves before the clock is reconsidered: a session has nothing to
+      // do when no turn is running *and* none is waiting, and this is the moment the second
+      // half becomes true. A turn of the same session still queued keeps it unarmed (§3.1).
       if (this.queues.get(sessionID) === tracked) this.queues.delete(sessionID)
+      this.clockOn(sessionID)
     })
     this.queues.set(sessionID, tracked)
     this.pending.add(tracked)
@@ -1747,6 +1766,9 @@ export class Sessions {
       )
     }
     const entry = this.entry(sessionID, cwd)
+    // A request that reaches the session is the one thing its idle clock may not outlive:
+    // the child it would retire is the child this turn is about to use (§3.1).
+    this.stopIdle(entry)
     // The system prompt is rendered once the session is open, because whether Vibe reads
     // `<cwd>/AGENTS.md` itself is only known from that answer (§3.2). Everything else this
     // request decides — which user messages it carries, in which order, with which lineage
@@ -4314,6 +4336,10 @@ export class Sessions {
    */
   private withdraw(sessionID: string, inboxID: string): void {
     this.pendingWakes.get(sessionID)?.delete(inboxID)
+    // This is the one inbox event that can leave a session with nothing to do: the
+    // notification it was waiting for is gone, so its idle clock is reconsidered (§3.1).
+    // A session with a live turn still has work, and nothing is armed for it.
+    this.clockOn(sessionID)
     const live = this.entries.get(sessionID)?.live
     const recorded = live?.steer
     if (live === undefined || recorded === undefined || !recorded.delete(inboxID)) return
@@ -4467,6 +4493,75 @@ export class Sessions {
 
   // --------------------------------------------------------------- retirement
 
+  /**
+   * Reconsiders this session's idle clock (ARCHITECTURE §3.1): armed when it has nothing
+   * to do, cleared when it has. An armed clock is restarted rather than joined, because
+   * the question it asks is "has nothing happened since", and every activity is an answer.
+   */
+  private armIdle(entry: Entry): void {
+    this.stopIdle(entry)
+    const timeout = this.options.idleTimeoutMs
+    if (timeout === undefined || timeout <= 0 || !this.idle(entry)) return
+    const timer = setTimeout(() => {
+      entry.idle = undefined
+      this.retireIdle(entry)
+    }, timeout)
+    // A clock is never a reason for the host to stay up, exactly as the shutdown polls are not.
+    timer.unref?.()
+    entry.idle = timer
+  }
+
+  /** Clears this session's clock. Safe on an entry that has none, so every end may call it. */
+  private stopIdle(entry: Entry): void {
+    if (entry.idle === undefined) return
+    clearTimeout(entry.idle)
+    entry.idle = undefined
+  }
+
+  /** The entry for a session, if this instance still holds one, with its clock reconsidered. */
+  private clockOn(sessionID: string): void {
+    const entry = this.entries.get(sessionID)
+    if (entry !== undefined) this.armIdle(entry)
+  }
+
+  /**
+   * Whether this session has nothing to do, which is what a retirement may not precede:
+   * no turn running and none waiting in its queue, no retired child still being torn
+   * down, no parked host-tool call, no open question, and no background notification
+   * waiting for the next request. Every one of those is work the session will come back
+   * to, and a parked call in particular has no deadline anywhere in this plugin (§4.6),
+   * so a retirement beside it would end the child the call was waiting on.
+   */
+  private idle(entry: Entry): boolean {
+    if (entry.child === undefined) return false
+    if (entry.live !== undefined || entry.closing !== undefined) return false
+    if (this.queues.has(entry.sessionID)) return false
+    for (const park of this.parks.values()) {
+      if (park.sessionID === entry.sessionID) return false
+    }
+    for (const pending of this.elicitations.values()) {
+      if (pending.sessionID === entry.sessionID) return false
+    }
+    const wakes = this.pendingWakes.get(entry.sessionID)
+    return wakes === undefined || wakes.size === 0
+  }
+
+  /**
+   * Retires a child whose clock ran out, through the same contained teardown every other
+   * end uses (§3.5). The entry keeps its Vibe session id and its delivered counts, so the
+   * next turn spawns one and `session/load`s that session rather than seeding a new one:
+   * the idle retirement costs a cold start, and it costs nothing else (§3.1).
+   *
+   * Everything is read again here, because a clock fires on its own schedule: a session
+   * that picked up work in the meantime keeps its child, and one whose plugin is shutting
+   * down leaves the teardown to `dispose`.
+   */
+  private retireIdle(entry: Entry): void {
+    if (this.disposed || this.entries.get(entry.sessionID) !== entry || !this.idle(entry)) return
+    this.note("child.idle_retired", { sessionID: entry.sessionID })
+    void this.retire(entry, "graceful")
+  }
+
   /** A child that exited on its own is retired like any other: its tree is ended. */
   private exited(entry: Entry, client: AcpClient): void {
     // A stale exit belongs to a child that was already retired: it must never
@@ -4483,6 +4578,9 @@ export class Sessions {
    * and the next spawn awaits it before it starts.
    */
   private retire(entry: Entry, mode: Mode): Promise<void> {
+    // Whatever ends the child, no clock outlives it: a timer left behind would fire on a
+    // session whose child is already gone, and dispose must leave nothing scheduled.
+    this.stopIdle(entry)
     const client = entry.child
     if (!client) return entry.closing ?? Promise.resolve()
     entry.child = undefined

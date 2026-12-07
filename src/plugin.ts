@@ -69,7 +69,7 @@ import {
 import { register, retire } from "./runtime/router.ts"
 import { NOTICE_EVENT, NOTICES_RPC, NoticeChannel, runtimePlaceholder } from "./notices.ts"
 import { Notifier } from "./notify.ts"
-import { readSettings, resolveOptions, settingsPath, settingsWarning } from "./settings.ts"
+import { idleTimeoutMs, readSettings, resolveOptions, settingsPath, settingsWarning } from "./settings.ts"
 
 const PROVIDER = Provider.ID.make(PROVIDER_ID)
 
@@ -239,6 +239,9 @@ export default Plugin.define({
             : "[vibe-agent] elicitation.ready host form surface",
         )
       })
+      // The idle retirement's bound (ARCHITECTURE §3.1): the setting is minutes, the
+      // registry reads milliseconds, and `0`/`false`/absent never retire.
+      const idleMs = idleTimeoutMs(merged.settings.idleTimeout)
       const sessions = new Sessions({
         launcher: { binary, args, env, containment },
         store,
@@ -250,6 +253,9 @@ export default Plugin.define({
         // The billing switch (§5), from the file alone: `false` refuses a turn while the
         // account's allowance is spent, and a missing key follows the account.
         allowPayg: merged.settings.allowPayg ?? true,
+        // How long a session may have nothing to do before its child is retired (§3.1),
+        // read in milliseconds so the registry decides nothing about the setting's unit.
+        idleTimeoutMs: idleMs,
         // Opt-in diagnostics: lifecycle notes (ids, reasons, outcomes; never content) on
         // stderr and in this plugin's own log file (§3.11), each payload bounded and one
         // activation capped at 200 of them.
