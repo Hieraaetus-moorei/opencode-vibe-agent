@@ -74,6 +74,14 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A Vibe session that existed before another provider answered in the same OpenCode session now catches up with the
+  turns it missed instead of keeping only the user messages. The registry reads the visible history every turn, compares
+  the ids of assistant messages another provider produced with the ones this session already received, and renders the
+  turns after the last delivered message — text, tool calls, settled results and the user messages Vibe never got — as
+  one catch-up prompt in that session, the request's own message following it. Only what that prompt carried is
+  recorded, and only once Vibe took it, so a refused or crashed delivery is sent again rather than skipped; the record
+  is ids and counts, never message text. A seed remains for a session with no Vibe history to continue, or a history
+  that cannot be lined up with it.
 - The startup toast announced in 0.2.0 never appeared because the TUI entrypoint read `binary` from the plugin options,
   and OpenCode hands a server-reported TUI plugin no options at all: the entry looked for a runtime of its own through
   `VIBE_ACP_PATH` and `PATH`, and stayed silent whenever an unusable `binary` was the only thing wrong. The entry now
