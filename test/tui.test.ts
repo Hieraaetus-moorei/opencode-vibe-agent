@@ -2,12 +2,14 @@
 // about a missing or too-old runtime without selecting a model first, and the server
 // part has no surface that could say it.
 
-import { describe, expect, test } from "bun:test"
+import { afterAll, describe, expect, test } from "bun:test"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { PluginOptions } from "@opencode/plugin"
-import { startupNotices, startupToast } from "../src/tui.ts"
+import type { Notice } from "../src/notices.ts"
+import type { ToastOptions } from "../src/notify.ts"
+import { startupNotices, startupSurface, startupToast, type NoticeHost, type StartupOptions } from "../src/tui.ts"
 
 describe("the TUI startup toast", () => {
   test("a missing runtime says so, and carries the install command", async () => {
@@ -132,5 +134,151 @@ describe("what the TUI entry shows at startup", () => {
         ])
       },
     )
+  })
+})
+// The surface reads two things the server also reads — the event and the log — so the rig below
+// is a host that answers `pending` and a bus that delivers, and nothing else. One stub runtime and
+// one settings file serve every case: a case that wants a broken runtime says so with the version
+// its probe answers, which is the same switch the server judges.
+describe("the notices the TUI shows", () => {
+  const directory = mkdtempSync(join(tmpdir(), "vibe-tui-surface-"))
+  const exe = join(directory, "vibe-acp.exe")
+  const settings = join(directory, "vibe-agent.json")
+  writeFileSync(exe, "", "utf8")
+  writeFileSync(settings, JSON.stringify({ binary: exe }), "utf8")
+
+  /** What the entry is told about the machine: a stub runtime, and a probe that answers `version`. */
+  function locate(version = "3.2.0"): StartupOptions {
+    return { env: {}, home: tmpdir(), settings, run: async () => `vibe-acp ${version}\r\n` }
+  }
+
+  /**
+   * The host this entry talks to, and everything it showed. `pending` is a value the case
+   * chooses, so a case can be a server that answers, one that refuses, or one that never will.
+   */
+  function surface(options: {
+    pending?: () => Promise<{ notices: readonly Notice[] }>
+    version?: string
+  }) {
+    const shown: ToastOptions[] = []
+    const subscribed: string[] = []
+    const handlers = new Map<string, (event: { data?: unknown }) => void>()
+    let stopped = 0
+    const host: NoticeHost = {
+      ui: { toast: { show: (toast) => shown.push(toast) } },
+      client: { rpc: () => ({ pending: options.pending ?? (async () => ({ notices: [] })) }) },
+      data: {
+        on: (type, handler) => {
+          subscribed.push(type)
+          handlers.set(type, handler)
+          return () => {
+            stopped += 1
+          }
+        },
+      },
+    }
+    return {
+      shown,
+      subscribed,
+      get stopped() {
+        return stopped
+      },
+      /** What the bus delivers: an event as the host shapes it, with unvalidated data. */
+      deliver(data: unknown) {
+        for (const handler of handlers.values()) handler({ data })
+      },
+      start: () => startupSurface(host, {}, locate(options.version)),
+    }
+  }
+
+  afterAll(() => {
+    rmSync(directory, { recursive: true, force: true })
+  })
+
+  test("it subscribes to the plugin's own event, and shows one that arrives on it", async () => {
+    const rig = surface({})
+    await rig.start()
+    expect(rig.subscribed).toEqual(["rpc.opencode-vibe-agent.notice"])
+    rig.deliver({ id: "error-1", level: "error", title: "Vibe Agent", message: "discovery.failed stopped", at: 1 })
+    expect(rig.shown).toEqual([
+      { title: "Vibe Agent", message: "discovery.failed stopped", variant: "error", duration: 20_000 },
+    ])
+  })
+
+  test("the replay shows what the server raised before this process started", async () => {
+    // A TUI started after activation cannot have heard the event, so `pending` is the only way
+    // the settings warning and the runtime line reach it.
+    const rig = surface({
+      pending: async () => ({
+        notices: [
+          {
+            id: "warning-1",
+            level: "warning",
+            title: "Vibe Agent",
+            message: `vibe-agent: the plugin option "containment" is ignored: it is read only from ${settings}`,
+            at: 1,
+          },
+        ],
+      }),
+    })
+    await rig.start()
+    expect(rig.shown.map((toast) => toast.variant)).toEqual(["warning"])
+    expect(rig.shown[0]?.message).toContain(settings)
+  })
+
+  test("the same problem is not toasted twice, whatever raised it first", async () => {
+    // Both readings of one missing runtime: the server's, replayed from its log, and this
+    // process's own probe. One sentence, one toast — a second one would arrive in different
+    // words and read as two problems.
+    const [raised] = await startupNotices({}, locate("3.1.9"))
+    expect(raised?.level).toBe("error")
+    const rig = surface({
+      version: "3.1.9",
+      pending: async () => ({ notices: [{ id: "error-1", level: "error", title: "Vibe Agent", message: raised?.message ?? "", at: 1 }] }),
+    })
+    await rig.start()
+    expect(rig.shown).toHaveLength(1)
+    expect(rig.shown[0]?.message).toContain("uv tool upgrade mistral-vibe")
+  })
+
+  test("a server that cannot answer costs the replay, not this process's own reading", async () => {
+    const rig = surface({
+      version: "3.1.9",
+      pending: async () => {
+        throw new Error("the rpc was never registered")
+      },
+    })
+    await rig.start()
+    expect(rig.shown).toHaveLength(1)
+    expect(rig.shown[0]?.message).toContain("uv tool upgrade mistral-vibe")
+  })
+
+  test("an event that is not a notice is dropped, not shown as undefined", async () => {
+    const rig = surface({})
+    await rig.start()
+    rig.deliver({ level: "error" })
+    rig.deliver(undefined)
+    rig.deliver([])
+    expect(rig.shown).toEqual([])
+  })
+
+  test("an info notice is the server's log line, and not a toast here", async () => {
+    const rig = surface({
+      pending: async () => ({
+        notices: [
+          { id: "info-1", level: "info", title: "Vibe Agent", message: "runtime.resolved /x/vibe-acp v3.2.0", at: 1 },
+        ],
+      }),
+    })
+    await rig.start()
+    expect(rig.shown).toEqual([])
+  })
+
+  test("the cleanup this entry answers stops the subscription", async () => {
+    const rig = surface({})
+    const stop = await rig.start()
+    expect(rig.stopped).toBe(0)
+    stop()
+    expect(rig.stopped).toBe(1)
   })
 })
