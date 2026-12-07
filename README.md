@@ -664,8 +664,22 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
   same wall-clock measurement either way, so the duration is comparable; the rate answers how much of a step's wall
   time produced text, and a turn spends part of it running tools. Vibe counts reasoning tokens inside its output count
   and reports no split, so the figure includes them and OpenCode shows reasoning as zero.
-- **Output limit** is OpenCode's own default (32 000), carried so the field is not a zero. Vibe publishes no output cap:
-  it is not a Vibe capability, and requests should not be sized to it.
+- **Cost** is the model's published rates, in USD per million tokens, so OpenCode prices its turns the way it prices
+  every other provider's: the model menu shows the model's `$in/$out`, and the TUI's sidebar, prompt footer and session
+  totals accumulate a spend figure. The rates are Mistral's published ones
+  ([docs.mistral.ai/inference/pricing](https://docs.mistral.ai/inference/pricing), read 2026-12-07), which are what Vibe
+  bills at: a Vibe plan is a money allowance, and each turn draws from it at the model's own per-token rate, so the
+  figure is a slice of that allowance rather than a second bill. It is an estimate, not Vibe's meter: OpenCode computes
+  it from the tokens this provider reports, which are the turn's accumulated output and the final internal call's
+  prompt, while a Vibe turn is many calls. `/vibe-usage` is the number Vibe itself holds. Vibe also reports what a
+  session has actually spent (`usage_update.cost`, in USD), and this provider cannot pass that on: OpenCode takes a
+  reported charge only from its own protocol mappers, never from a provider plugin. A model no published price list
+  names — Vibe's free-plan `zai-glm-5-3-flash-vibe-free` among them — stays unpriced rather than priced at zero, which
+  every picker and spend view reads as "free".
+- **Output limit** is the model's published output cap, from the `mistral` row of [models.dev](https://models.dev):
+  Mistral's model pages publish a context window and a price, never an output limit, and Vibe publishes none. It is
+  metadata for the host — this provider sends no output cap to Vibe — and a model with no published cap keeps OpenCode's
+  default rather than a zero.
 - **Two compactions exist, and this provider only supplies one of them.** Vibe compacts its own session, always on, when
   the context reaches the model's threshold (`auto_compact_threshold`). OpenCode's own automatic compaction is separate
   and fires from the measured prompt; it runs on `agents.compaction.model`, which is why that agent must not be a Vibe

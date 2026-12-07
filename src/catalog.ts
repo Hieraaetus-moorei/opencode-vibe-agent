@@ -15,6 +15,7 @@
 
 import { AcpClient, levelId, type ConfigOption } from "./acp/client.ts"
 import type { Limits } from "./model/limits.ts"
+import { pricing, type Price } from "./model/pricing.ts"
 import type { SpawnSeam, Teardown } from "./runtime/process.ts"
 import { createScratch, message, rmWithRetry } from "./temp.ts"
 
@@ -36,12 +37,24 @@ export interface CatalogModel {
    * never "assume it does not" (ARCHITECTURE §3.2).
    */
   readonly vision?: boolean
+  /**
+   * The rates Mistral publishes for this model, in USD per million tokens, when a price
+   * list names it (`./model/pricing.ts`). An absent value means "not published", never
+   * "free", and it is what the host prices a turn at (ARCHITECTURE §3.7).
+   */
+  readonly cost?: Price
+  /**
+   * The model's own output cap in tokens, when a published figure states one. Absent
+   * leaves OpenCode's default in place, because Vibe imposes no cap of its own and a zero
+   * would read as "no output at all".
+   */
+  readonly output?: number
 }
 
 /**
  * A catalogue entry while it is being built. Its readers get `CatalogModel`, where every
- * field is readonly; here the two optional answers are added after the fact, so an
- * absent one stays absent instead of being written as `undefined`.
+ * field is readonly; here the optional answers are added after the fact, so an absent one
+ * stays absent instead of being written as `undefined`.
  */
 interface CatalogEntry {
   readonly id: string
@@ -49,6 +62,8 @@ interface CatalogEntry {
   readonly thinking: string[]
   context?: number
   vision?: boolean
+  cost?: Price
+  output?: number
 }
 
 /** What one discovery child established: the models, and what a prompt may carry. */
@@ -214,8 +229,12 @@ async function session(input: DiscoverInput, cwd: string): Promise<Discovery> {
       const name = optionValueName(current, "model", id) ?? id
       const context = input.limits?.context(id)
       const vision = input.limits?.vision(id)
-      // An absent window or image answer stays absent, so `context` is only there when
-      // the catalogue established it.
+      // What Mistral publishes for the model, never what the runtime would charge for one
+      // turn: ACP carries no price, and this is the figure the host prices a turn with
+      // (`./model/pricing.ts`, ARCHITECTURE §3.7).
+      const published = pricing(id)
+      // An absent window, image answer, rate or cap stays absent, so `context` is only
+      // there when the catalogue established it.
       const entry: CatalogEntry = {
         id,
         name,
@@ -223,6 +242,8 @@ async function session(input: DiscoverInput, cwd: string): Promise<Discovery> {
       }
       if (context !== undefined) entry.context = context
       if (vision !== undefined) entry.vision = vision
+      if (published.cost !== undefined) entry.cost = published.cost
+      if (published.output !== undefined) entry.output = published.output
       catalog.push(entry)
     }
     // The catalogue leaves only through the close below: a `throw` in the `finally`

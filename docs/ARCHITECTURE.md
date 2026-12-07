@@ -345,14 +345,34 @@ cache consumption cannot travel beside occupancy through this interface, because
 both. The reported occupancy is close to, not identical with, the meter's sum while a turn's accumulated output is part
 of that sum.
 
+A turn's **cost** does not travel through this interface either, although Vibe reports one. `usage_update.cost` is the
+session's cumulative charge in USD, computed from the active model's own rates
+(`vibe/utils/pricing.py:session_token_cost`, `vibe/acp/agent.py:1916-1921`,
+`vibe/app_server/_runtime.py:3411-3413`), and an AI SDK provider's finish usage is mapped to tokens alone
+(`packages/core/src/aisdk.ts:879-895`). OpenCode takes a reported charge only from its own protocol mappers:
+`SessionUsage.record` uses `usage.cost` when it is set and otherwise prices the turn from `Model.Info.cost`
+(`packages/core/src/session/usage.ts:21-49`). The rates published on each model are therefore the only figure a plugin
+provider can contribute, and the host's spend views — the TUI's sidebar line and prompt footer, the model menu's
+`$in/$out`, the session totals — are computed from them and from the tokens reported above (§3.7). That makes the figure
+an estimate of the turn, not Vibe's own meter: the input it prices is the final call's prompt rather than every call's,
+so a long turn reads low, and `/vibe-usage` remains the figure the runtime holds.
+
 ### 3.7 Models and efforts
 Discovered from the installed runtime through a throwaway session with a short TTL cache; never hard-coded; no prompt.
 Each model's context window is read from Vibe's own catalogue, `<vibe home>/model_catalog_cache.json`
 (`max_context_length`), because ACP publishes none and `usage_update.size` is the compaction budget (§3.6). An exact id
 wins; a unique alias is accepted; an id claimed by several entries with different windows counts as unknown. Every
 failure — no file, unreadable, malformed, unusable size — leaves OpenCode's own default rather than a guess, and nothing
-is inferred. Output metadata is OpenCode's default 32 000 because Vibe publishes no cap; no officially verified Vibe output limit
-exists, so the figure is metadata for the host, never a capability claim. Advertised thinking levels are exactly the
+is inferred. Each model's **rates and output cap** travel on its catalogue entry, from a dated table in
+`src/model/pricing.ts`: the rates are Mistral's published ones (`https://docs.mistral.ai/inference/pricing`, read
+2026-12-07), which are what Vibe bills at and what the two defaults the runtime ships agree with, and the cap is
+models.dev's `mistral` row because Mistral's model pages publish a context window and a price and never an output limit.
+ACP carries no price at all — `build_model_config` names a model's thinking levels and nothing else
+(`vibe/acp/utils.py:191-212`) — and the runtime's own table is not readable as a contract: it ships two defaults and lets
+the remote catalogue and a GrowthBook filter replace the rest (`vibe/core/config/_catalog_filter.py:31-46`), so nothing
+resolved reaches the plugin. A model no published list names carries neither figure, so OpenCode's empty cost list and
+its own output default stand: an all-zero rate reads as "free", and the cap is metadata for the host, never a capability
+claim, because no request is sized to it. Advertised thinking levels are exactly the
 ones Vibe reports, with `Default` meaning no variant. A model's levels are read from its own catalogue entry: in Vibe
 3.2.0 the `model` option's values each carry `_meta.thinking_levels`, so a client can show a model's levels before
 switching to it (`vibe/acp/utils.py:190-208`). A discovery therefore writes the model option once, to load the remote

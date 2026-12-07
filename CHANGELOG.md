@@ -69,6 +69,14 @@ All notable changes to this project are documented here. The format follows
   the TUI could raise — a runtime it could not resolve while no server answered — is in it too, and a notice carrying a
   child's multi-line stderr tail is one line there. `README` has the paths under "Troubleshooting: where the logs are"
   and `ARCHITECTURE` §3.11 the contract.
+- Every discovered model now publishes its `cost` and its `limit.output`, so OpenCode prices a turn and shows session
+  spend the way it does for its other providers: the model menu shows the model's `$in/$out`, and the sidebar, prompt
+  footer and session totals accumulate a figure. The rates are Mistral's published per-model prices — what a Vibe plan's
+  money allowance is drawn at — and the output cap is models.dev's `mistral` row, because neither Mistral's model pages
+  nor Vibe publish one. The figure is an estimate: OpenCode prices the tokens this provider reports, and `/vibe-usage`
+  stays the number the runtime holds. A model no price list names stays unpriced rather than priced at zero, which every
+  picker reads as free. The cached catalogue's shape changes, so `CATALOG_VERSION` goes to 6 and a row written by 0.3.1
+  is re-discovered instead of served.
 
 ### Changed
 

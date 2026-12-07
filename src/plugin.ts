@@ -95,8 +95,11 @@ const CATALOG_TTL_MS = 6 * 60 * 60 * 1000
  *
  * 5: the row names the runtime that discovered it, so another install's catalogue is
  * never served for this one.
+ *
+ * 6: the row carries the model's published rates and output cap, which the host prices a
+ * turn with, so a row written without them publishes an unpriced model (§3.7).
  */
-const CATALOG_VERSION = 5
+const CATALOG_VERSION = 6
 
 export default Plugin.define({
   id: PLUGIN_ID,
@@ -905,12 +908,29 @@ export function modelInfo(model: CatalogModel, image = false): Model.Info {
       input: image && model.vision !== false ? ["text", "image"] : ["text"],
       output: ["text"],
     },
+    // What the host prices each turn with. Vibe reports what a session has actually spent
+    // in `usage_update.cost`, and OpenCode takes a reported charge only from its own
+    // protocol mappers, so a plugin's models are priced from these rates — the ones Mistral
+    // publishes, which is what Vibe bills at (§3.6, §3.7). A model no price list names
+    // keeps the host's empty list rather than a zero rate that would read as "free", and
+    // the write rate is a stated zero because Vibe publishes no cache-write counter and
+    // bills a write as input.
+    cost:
+      model.cost === undefined
+        ? defaults.cost
+        : [
+            {
+              input: model.cost.input,
+              output: model.cost.output,
+              cache: { read: model.cost.cacheRead, write: 0 },
+            },
+          ],
     // ACP publishes no window, so this is either the catalogue's
     // `max_context_length` or OpenCode's own default when it establishes none.
     // `usage_update.size` is Vibe's compaction budget, never used here (§3.6).
-    // Vibe publishes no output cap either: generation is its own, and the default
-    // stands rather than a zero that would read as "no output at all".
-    limit: { context: model.context ?? defaults.limit.context, output: defaults.limit.output },
+    // The output cap is the one a published figure states, absent where none does: Vibe
+    // imposes no cap of its own, and a zero would read as "no output at all".
+    limit: { context: model.context ?? defaults.limit.context, output: model.output ?? defaults.limit.output },
     variants: model.thinking.map((level) => ({
       id: Model.VariantID.make(level),
       settings: { thinking: level },
