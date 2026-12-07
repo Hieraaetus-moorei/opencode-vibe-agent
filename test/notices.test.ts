@@ -11,6 +11,7 @@ import { PLUGIN_ID } from "../src/config.ts"
 import {
   NOTICE_EVENT_TYPE,
   NOTICE_LOG_LIMIT,
+  NOTICE_SEEN_LIMIT,
   NOTICE_TITLE,
   NOTICES_RPC,
   NoticeChannel,
@@ -100,6 +101,18 @@ describe("the log a surface replays", () => {
     // The dropped notice's key is still known: a notice that came back would only push out
     // one of the newest entries to repeat something the surface has already shown.
     expect(log.append(at("warning", "notice 0", 0))).toBe(false)
+  })
+
+  test("the keys it remembers are bounded too, so a forgotten notice is news again", () => {
+    const log = new NoticeLog()
+    for (let index = 0; index < NOTICE_LOG_LIMIT; index += 1) log.append(at("warning", `notice ${index}`, index))
+    expect(log.append(at("warning", "notice 0", 0))).toBe(false)
+    // 256 further notices are what forget that key, and only then is it news again: an
+    // activation that lives for hours cannot keep every sentence it ever raised.
+    for (let index = 0; index < NOTICE_SEEN_LIMIT; index += 1) log.append(at("warning", `empty ${index}`, index))
+    expect(log.append(at("warning", "notice 0", 0))).toBe(true)
+    // The window is unchanged by either: it is the replay, not the record.
+    expect(log.size).toBe(NOTICE_LOG_LIMIT)
   })
 })
 

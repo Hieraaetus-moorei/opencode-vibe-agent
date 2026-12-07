@@ -94,9 +94,10 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
 - The child uses the user's ordinary Vibe home (`~/.vibe`, or the user's `VIBE_HOME`). No generated home, no tool
   policy, no trust-store handling. The environment is inherited minus `MISTRAL_API_KEY`; Vibe still selects the
   credential itself (it may load its own home `.env`), and §5 checks what it selected.
-- Plugin storage keeps `opencodeSessionId → {vibeSessionId, seen, messages, inflight}` (`seen` = the count and hash of
-  user messages already delivered; `messages` = how many user messages the Vibe session has accepted, one per prompt
-  that became one — a command prompt leaves it where it was, §3.2).
+- Plugin storage keeps `opencodeSessionId → {vibeSessionId, seen, messages, foreign, inflight}` (`seen` = the count and
+  hash of user messages already delivered; `messages` = how many user messages the Vibe session has accepted, one per
+  prompt that became one — a command prompt leaves it where it was, §3.2; `foreign` = the assistant message ids another
+  provider produced that this Vibe session already received, §3.4).
   `inflight` is written **before** a prompt is sent, carrying the `messages` count it starts from, and is replaced by
   the new `seen` and `messages` as soon as Vibe's first notification that can only follow an accepted prompt arrives:
   Vibe journals the user message before it runs anything (it echoes it as a `user_message_chunk` only to its VS Code
@@ -185,9 +186,11 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   because its out-of-bounds refusal is raised while it prepares the prompt but shares its code with an in-turn image
   failure, so a session could not tell afterwards whether a prompt ran; the placeholder stands in for the rest, exactly
   as it does for a runtime without image support. Images travel with exactly the messages
-  the prompt delivers, because the slice is the one `followUp` uses: a follow-up carries only its own, and a lineage
-  restart starts from a cleared count, so its seed carries the images still visible in the history it re-sends — never
-  one the host has already dropped from that history. A command prompt carries none (below).
+  a prompt delivers after its first undelivered one, because the slice is the one `followUp` uses: a follow-up carries
+  only its own, a catch-up carries the tail it appends to its delta and not the delta's own attachments, which travel as
+  the labels the delta renders, and a lineage restart starts from a cleared count, so its seed carries the images still
+  visible in the history it re-sends — never one the host has already dropped from that history. A command prompt carries
+  none (below).
 - A lone user message that is one of Vibe's commands is sent as the command line alone. Vibe runs a command only when
   the prompt opens with one: it strips the text, takes the first whitespace-separated token, requires the `/` and
   resolves the name against its own registry, lowercasing it first (vibe/acp/commands/controller.py:123-135). A rendered
@@ -213,10 +216,51 @@ cached language model routes by (§3.8). The README configures OpenCode's title 
 model. Vibe compacts its own session history natively.
 
 ### 3.4 History lineage (the only fallback)
-If an OpenCode request does not extend the delivered user messages (edit, revert, fork, provider switch, host
-compaction, or the same text carrying a different image), the plugin starts a new Vibe session seeded with the OpenCode
-messages rendered as plain text (the existing `model/prompt.ts` render), and the stream begins with a short visible
-notice that the Vibe session was restarted. The first request after that is not cache-warm. No other recovery exists.
+If an OpenCode request does not extend the delivered user messages (edit, revert, fork, host compaction, or the same
+text carrying a different image), the plugin starts a new Vibe session seeded with the OpenCode messages rendered as
+plain text (the existing `model/prompt.ts` render), and the stream begins with a short visible notice that the Vibe
+session was restarted. The first request after that is not cache-warm. No other recovery exists.
+
+The user-message lineage cannot see an answer or tool round another provider added: the user sequence is unchanged, so
+only the assistant message's own model tells the difference. On every turn the registry reads `ctx.session.context` and
+compares the ids of assistant messages whose `model.providerID` is not `vibe-agent` with the `foreign` ids on the
+session row. An id the session never received is missing history, and the plugin continues the session it has instead
+of re-seeding: everything after the last user message Vibe delivered — the other provider's text, tool calls and settled
+results, and the user messages Vibe never got — is rendered as one catch-up prompt, and the request's new user message
+follows it in that same prompt. One prompt, so a catch-up costs one round trip and arrives in the order the turns
+were written.
+
+The boundary is proven, never guessed: every user message the visible history holds must render as the request renders
+it, in order, and the delivered-th user message must still be in that history. A message the host sends as plain user
+text renders as that same `<user>` block whichever row it stores — the user's own, a body it loaded for a skill, the text
+it injected — so a session holding those still lines up. A row the host composes into a message of its own does not: a
+shell result, an unrun location switch and a compaction checkpoint carry nothing the delta can reproduce, and a history
+holding one seeds instead. An edit, a revert, a fork, a host compaction that dropped messages, or a history shorter than
+the delivered count breaks the boundary the same way, and the seed above runs instead. Answers Vibe wrote itself
+(`model.providerID === "vibe-agent"`) are already in its session and are skipped, so a Vibe-only conversation neither
+catches up nor re-seeds. An answer with nothing to read — a reasoning part alone — is not history to deliver, and
+counting it would re-seed the session on every turn over a turn Vibe could never take.
+
+Nothing is truncated: the delta is the smallest prompt that carries what Vibe missed, and a stretch longer than the
+runtime takes is refused as any other prompt is — the record stays where it was and the next request sends the same
+delta, until the runtime takes it or the user starts a new OpenCode session. Sending the seed instead would not be
+smaller: it renders the whole visible history.
+
+Only what the prompt carried is recorded. A catch-up records the assistant ids it rendered; a seed records the ids of
+the answers that sit in the prompt it sent — before its last user message and, when a host stamps the stored ids onto
+the provider prompt, only those it still lists. The provider prompt type carries no id, so that filter is a host
+courtesy rather than a contract, and the rule above holds without it. Recording is gated on Vibe taking the prompt: a
+refused prompt, a fence or a crash records neither `seen` nor `foreign`, so the next turn renders and sends the same
+delta rather than skipping history. Both are counts and ids, never the text those messages carried (§3.1, README).
+
+A delta cannot precede a command: Vibe runs one only when the prompt opens with it (§3.2), so a command request is
+answered alone. A command adds no message to Vibe's history, so the delta is still undelivered there; a later request,
+whose boundary has moved past it, re-seeds once and that seed carries the turns.
+
+A row written before `foreign` existed has none, so a session holding another provider's answers catches up once on
+upgrade. A history read that fails is logged as `history.read-failed` and treated as no foreign history: the turn still
+runs, because a failed read is not one of the fail-closed cases (§2.4). The read is the host's latest visible window;
+a provider-native compaction, which §3.3 leaves to Vibe and the host, may keep older assistant rows out of it.
 
 What `seen` counts and hashes is a **lineage key** per user message, not the text the model reads. For a message with no
 images the key *is* that text, so a record written before images were forwarded still matches and keeps extending. A
@@ -327,9 +371,14 @@ catalogue: on Windows a background child that inherited the directory as its cwd
 directory is left in place either way, so withholding the catalogue would only turn a hygiene failure into no provider.
 Every discovery scratch directory lives under one parent, `<os temp>/opencode-vibe-agent/`, which is used only when it is
 provably this plugin's own: created 0700, a plain directory rather than a link, and on POSIX owned by this user with no
-group or other write bits. An activation sweeps that parent's `discovery-*` entries older than 30 minutes — at most 200, one
-removal attempt each, best effort, never a reason to withhold a catalogue, and reported as one note in the same line. A
-parent that is a link, a file or another user's is neither swept nor entered, and discovery falls back to the plain
+group or other write bits. An activation sweeps that parent's `discovery-*` entries older than 30 minutes, one removal
+attempt each, best effort, never a reason to withhold a catalogue, and reported as one note in the same line. 0.1.1's own
+`vibe-agent-discovery-*` directories are the second site and live in the temp root rather than under the parent, so they
+are swept first and whatever the parent's verdict is: a host that crashed mid-refresh left one beside a parent this
+version may refuse. Both sites are one implementation and draw on one budget of 200 removals per activation — the legacy
+entries first — because an activation that finds a pile in the shared temp directory must not stall the host's loop and
+then start on the parent's; a directory that is a link is skipped, and on POSIX so is one another account owns. A parent
+that is a link, a file or another user's is neither swept nor entered, and discovery falls back to the plain
 `vibe-agent-discovery-*` directory 0.1.1 created, so an unusable parent never costs a provider. A host that exited
 mid-refresh therefore costs one empty directory, and only until the next refresh. Removing that directory retries,
 because Bun's `fs.rmSync` ignores `maxRetries` and `retryDelay` (`src/temp.ts`), and the wait between attempts is a
@@ -458,17 +507,19 @@ is a surface that does not exist.
 ### 3.11 Diagnostics
 
 Every warning and error this plugin raises goes through one sender, `Notifier` (`src/notify.ts`), and is read three
-times: a line in the host's log, which is what a support report starts from and the only reading that survives a TUI
-that was not running; a toast or a system notification on whichever surface is watching (§3.10); and the sink, which is
-how the server part keeps its own log and publishes each notice as it accepts it. The line is `[vibe-agent] <message>`,
-written to stderr, and `Notifier` is the only place that composes the marker — the helpers that word a failure
+times: a line in this plugin's own log file and on stderr, which is what a support report starts from and the only
+reading that survives a TUI that was not running; a toast or a system notification on whichever surface is watching
+(§3.10); and the sink, which is how the server part keeps its own log and publishes each notice as it accepts it. The line
+is `[vibe-agent] <message>`, and `Notifier` is the only place that composes the marker — the helpers that word a failure
 (`discovery.failed`, `catalog.empty`, `catalog.failed`, `hostTools.disabled`) return the message alone, so a line cannot
 be logged without it. A notice whose surfaced sentence is prose carries its code separately (`runtime.placeholder`), so
 the toast says what a user has to do and the log still says what to grep for.
 
 `info` is the line and the sink: nothing is wrong, so nothing interrupts a session. A repeat of the same level and
 message is dropped, and the level is part of the key, because the same sentence promoted from a warning to an error is a
-new notice. The notifier never throws: a surface that went away mid-notice, or an emit whose registration was torn down,
+new notice. What answers "already seen" is one key set bounded at 256 entries, oldest first (`src/notices.ts`), because an
+activation lives as long as OpenCode's process does and a turn that re-renders would otherwise grow it for days; a key is
+only forgotten once the plugin has said more than a session could be told. The notifier never throws: a surface that went away mid-notice, or an emit whose registration was torn down,
 costs the line nothing (§2.4).
 
 The surfaced set is the two levels, at the durations OpenCode's own toasts use: an `error` for 20 s, a `warning` for 8 s.
@@ -478,11 +529,39 @@ written, the containment opt-in (§3.5), a bridge or skill that could not be reg
 a session raises (§5). A surface that cannot be reached — an older host, a registration the rpc domain refused — costs
 the toast and not the line, and says so once as `notices.unavailable`.
 
-Where the lines land is the host's business, but it is worth naming for a report. `console.error` from a plugin is the
-server process's stderr, which OpenCode records in its own log directory — `<XDG_DATA_HOME|~/.local/share>/opencode/log`
-on every platform, because OpenCode roots its global directories on XDG (`@opencode/util/dist/global.js:19`, `roots` from
-`global-roots.js`). `VIBE_AGENT_DEBUG=1` adds one line per lifecycle event (ids, reasons and outcomes, never prompt, file
-or credential content), and `--print-logs` on the server shows the same stream live.
+Where the lines land is this plugin's own business, because the host does not record them: OpenCode spawns the server
+with stderr ignored or with an 8 KB in-memory ring, so `grep '[vibe-agent]' opencode.log` finds nothing and a line that
+only went to stderr never reaches the report it was written for. `Notifier` therefore writes each line twice — stderr
+unchanged, and `opencode-vibe-agent.log` in the host's log directory, `<XDG_DATA_HOME|~/.local/share>/opencode/log` on
+every platform (`src/log.ts`). The directory is the host's own, resolved the way the host resolves it: XDG on every
+platform (`packages/util/src/global.ts`, `@opencode/util/dist/global-roots.js`), which is the rule §3.12 records for the
+config directory, and `packages/util/src/observability/logging.ts` is where the files the host rotates are built. A
+Windows user therefore gets `%USERPROFILE%\.local\share\opencode\log`, and the plugin's file sits beside the host's own.
+Every file line carries the instant and the pid that wrote it — `<ISO instant> [<pid>] [vibe-agent] <line>` — because two
+OpenCode processes append to one file and a report has to say which process a line came from. One notice is one line
+there: a notice that carries a child's stderr tail keeps the newlines `sanitize` leaves in it on stderr, and they are
+escaped on the way into the file, because the file is what a report greps line by line. Both entrypoints write it — the
+server part as it raises a notice, and the TUI entrypoint for what only it can raise (a runtime it could not resolve
+while no server answered), while what the server already reported reaches the TUI as `show`, which writes nothing.
+
+The file is bounded, and there is one of them rather than one per process: past 1 MiB it is renamed over
+`opencode-vibe-agent.log.1` and started again, so neither file holds more than the cap and the line that made it exceed,
+and the backup the rotation replaces is the one copy it discards. A rotation a peer's open handle refuses on Windows
+costs size and not the line — the live file keeps growing until a rotation succeeds — because a plugin that threw over a
+log would cost the turn.
+
+Rotation is checked before each append and tolerates the two races concurrent appends produce: a peer that rotated first
+(`ENOENT`), and a peer that holds the file open on Windows (`EBUSY`, `EPERM`). A write that cannot be made disables the
+file for the rest of the process, after one `log.disabled` line on stderr — never a throw into the plugin (§2.4). stderr
+is written first, so the file is an addition: losing it costs the copy a report is read from, not the notice.
+
+`VIBE_AGENT_DEBUG=1` adds one line per lifecycle event (ids, reasons and outcomes, never prompt, file or credential
+content) through the same writer, with two bounds. Each payload is `sanitize(JSON.stringify(data), 400)`, so a note that
+was handed a whole tool result cannot write it through, and one activation writes at most 200 notes before counting the
+rest and reporting them once as `debug.suppressed <n>` at dispose — a session that re-renders must not fill the file with
+the same event. The cap belongs to the activation, so a reload starts a fresh count, and the count is written even when
+the teardown before it throws. `--print-logs` on the server still shows the live stream, which is the one reading the file
+does not replace.
 
 ### 3.12 Plugin configuration file
 
@@ -594,7 +673,16 @@ With the bridge on, each session's `session/new`/`session/load` declares one pri
 plugin, which holds the park bound to the served session, execution and generation. The endpoint is a named pipe on
 Windows; elsewhere it is a unix socket under the platform's temp directory when the whole path fits `sun_path` (103
 bytes, macOS's limit), and otherwise under `/tmp` inside a directory created 0700 and removed with it — a path the
-kernel truncates would leave a bridge nothing can connect to. That name is random for each generation and carries no
+kernel truncates would leave a bridge nothing can connect to. A clean stop removes the endpoint; a crash leaves it, and
+because the name is random per generation nothing would ever reach that file again, so a bridge sweeps the directory it is
+about to bind in before it binds there (`sweepStaleEndpoints`, `src/acp/bridge.ts`). Staleness is a connection attempt and
+not an age: two OpenCode processes run at once and a generation that has been up for hours has a socket file exactly as
+old as a dead one, so an entry is a candidate by shape — `vibe-agent-bridge-<hex>.sock`, or the `vibe-agent-<hex>`
+directory the short-path form uses — by an age past 30 minutes and by owner, and is removed only when nothing answers on
+it. A probe that times out is treated as alive and the next activation asks again; at most 200 are probed per activation,
+together, and a probe or removal that fails costs the sweep and never the activation.
+
+That name is random for each generation and carries no
 secret, because a pipe name is listable; the name is in the bridge's argv, so a descriptor cached from an older
 generation never attaches a stale process. A listener that cannot bind is not a failed activation: it is a
 `hostTools.disabled` line naming the endpoint and the platform's error, the bridge is closed, no session declares the
@@ -773,9 +861,11 @@ written. Nothing here runs a tool, reads a file or opens a terminal.
 §4.3 and §4.5; session-grouped approval feedback (no OpenCode `source`); Vibe writes model and thinking defaults,
 migrations and session logs to its own home, so starting or changing an adapter session can change the user's Vibe CLI
 defaults; the user's Vibe skills, MCP servers and hooks apply to every Vibe-backed agent; lineage changes restart the
-Vibe session (§3.4); a forced cancel restarts the child (§3.5); title/compaction need a non-Vibe model (§3.3); local
-non-managed deployments only. The context window is catalogue-derived, not protocol-derived (§3.7), so a model Vibe does
-not list keeps OpenCode's 200 000 default.
+Vibe session (§3.4), and an edit of an assistant answer in place is not replayed at all — the user sequence is
+unchanged, so nothing tells the plugin that Vibe's copy of that answer is stale; a delta is never truncated, so history
+too long for the runtime is refused on every request rather than shortened (§3.4); a forced cancel restarts the child
+(§3.5); title/compaction need a non-Vibe model (§3.3); local non-managed deployments only. The context window is
+catalogue-derived, not protocol-derived (§3.7), so a model Vibe does not list keeps OpenCode's 200 000 default.
 
 A project-level `session.compaction.buffer` did not take effect in either of two live workspaces while manual compaction
 on the same session succeeded, so automatic compaction relies on the per-model `auto_compact_threshold` Vibe reports. A

@@ -3,10 +3,11 @@
 // part has no surface that could say it.
 
 import { afterAll, describe, expect, test } from "bun:test"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { PluginOptions } from "@opencode/plugin"
+import { LOG_FILE, logDirectory } from "../src/log.ts"
 import type { Notice } from "../src/notices.ts"
 import type { ToastOptions } from "../src/notify.ts"
 import { startupNotices, startupSurface, startupToast, type NoticeHost, type StartupOptions } from "../src/tui.ts"
@@ -283,6 +284,27 @@ describe("the notices the TUI shows", () => {
     await rig.start()
     expect(rig.shown).toHaveLength(1)
     expect(rig.shown[0]?.message).toContain("uv tool upgrade mistral-vibe")
+  })
+
+  test("the line it raises is in the plugin's own log file, stamped with this process", async () => {
+    // §3.11: the file is where a report is read from, and this entrypoint writes it too. A
+    // runtime this process cannot resolve while no server answered is exactly the notice a
+    // report needs, and stderr alone loses it.
+    const file = join(logDirectory(), LOG_FILE)
+    rmSync(file, { force: true })
+    const rig = surface({
+      version: "3.1.9",
+      pending: async () => {
+        throw new Error("the rpc was never registered")
+      },
+    })
+    await rig.start()
+    const [line] = readFileSync(file, "utf8").split("\n").slice(0, -1)
+    const [stamp, pid, ...rest] = (line ?? "").split(" ")
+    const text = stamp ?? ""
+    expect(new Date(text).toISOString()).toBe(text)
+    expect(pid).toBe(`[${process.pid}]`)
+    expect(rest.join(" ")).toContain("reports version 3.1.9")
   })
 
   test("an event that is not a notice is dropped, not shown as undefined", async () => {

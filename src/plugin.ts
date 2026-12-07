@@ -46,6 +46,7 @@ import {
 import {
   Sessions,
   type DirectorySource,
+  type HistorySource,
   type SessionStore,
 } from "./acp/sessions.ts"
 import type { BridgeOptions } from "./acp/bridge.ts"
@@ -54,6 +55,7 @@ import { discover, strongest, type CatalogModel, type DiscoverInput, type Discov
 import { VibeLanguageModel } from "./model/language-model.ts"
 import { readLimits } from "./model/limits.ts"
 import { sanitize } from "./redact.ts"
+import { LogFile } from "./log.ts"
 import { bundledSkill, registerSkill } from "./skill.ts"
 import {
   canonicalPath,
@@ -107,12 +109,17 @@ export default Plugin.define({
       // else, because a cloned project's `opencode.json` can carry plugin options.
       const settingsFile = settingsPath(env)
       const file = readSettings(settingsFile)
+      // This process's own log file (§3.11). Every line below goes to stderr and to it, with
+      // the instant and the pid: the host does not record a plugin's stderr, so a line a
+      // report is read from has to be written where a report is read.
+      const log = new LogFile()
       // Every warning this part raises goes through one notifier: one log line each, a
       // repeat dropped, and a toast when this process has a surface for one. The server
       // part has none itself (§3.10): what it accepts also goes to the notice log and, once
-      // the rpc below is registered, to the surfaces that are listening for it.
+      // the rpc below is registered, to the surfaces that are listening for it. The line is
+      // the log's, so stderr and the file cannot drift apart.
       const notices = new NoticeChannel()
-      const notifier = new Notifier({ sink: (entry) => notices.accept(entry) })
+      const notifier = new Notifier({ write: (line) => log.line(line), sink: (entry) => notices.accept(entry) })
       // The channel itself is soft (§2.4): a host without an `rpc` group, or one whose domain
       // refuses the definition, costs a surface that channel, never the activation that serves
       // every turn. A warning raised before it is still logged, and still replays from `pending`.
@@ -187,8 +194,18 @@ export default Plugin.define({
       const directory: DirectorySource = (sessionID) =>
         Effect.runPromise(
           ctx.session
-            .get({ sessionID } as unknown as Parameters<typeof ctx.session.get>[0])
+            // SAFETY: the hook carries the session id the host registered; the brand on
+            // its type is not part of the value.
+            .get({ sessionID } as Parameters<typeof ctx.session.get>[0])
             .pipe(Effect.map((session) => sessionDirectory(session, sessionID))),
+        )
+      // The visible history, as the host projects it for a request. Lineage reads the
+      // assistant messages' producing provider from it (§3.4): a prompt's user keys
+      // cannot say that an answer or tool round came from another provider.
+      const history: HistorySource = (sessionID) =>
+        Effect.runPromise(
+          // SAFETY: the same registered session id, branded by the host's own type.
+          ctx.session.context({ sessionID } as Parameters<typeof ctx.session.context>[0]),
         )
       // This activation's identity. It is what the `model.request` hook writes, so
       // a cached language model resolves this runtime and never a disposed one.
@@ -215,7 +232,7 @@ export default Plugin.define({
       // One line, from the first answer, without holding activation on it. A failure
       // is a logged disable and `question` stays bridged.
       void forms().then((surface) => {
-        console.error(
+        log.line(
           surface.forms === undefined
             ? `[vibe-agent] elicitation.disabled ${surface.disabled ?? "no form surface was found"}`
             : "[vibe-agent] elicitation.ready host form surface",
@@ -232,12 +249,12 @@ export default Plugin.define({
         // The billing switch (§5), from the file alone: `false` refuses a turn while the
         // account's allowance is spent, and a missing key follows the account.
         allowPayg: merged.settings.allowPayg ?? true,
-        // Opt-in diagnostics: lifecycle notes (ids, reasons, outcomes; never content)
-        // on stderr, which OpenCode's server log captures.
-        ...(env.VIBE_AGENT_DEBUG
-          ? { note: (event: string, data?: Record<string, unknown>) => console.error(`[vibe-agent] ${event} ${JSON.stringify(data ?? {})}`) }
-          : {}),
+        // Opt-in diagnostics: lifecycle notes (ids, reasons, outcomes; never content) on
+        // stderr and in this plugin's own log file (§3.11), each payload bounded and one
+        // activation capped at 200 of them.
+        ...(env.VIBE_AGENT_DEBUG ? { note: (event, data) => log.debug(event, data) } : {}),
         directory,
+        history,
         // The public Effect assertion: the session owns the fiber that runs it.
         assert: (input) =>
           ctx.permission.assert(input as unknown as Parameters<typeof ctx.permission.assert>[0]),
@@ -295,6 +312,10 @@ export default Plugin.define({
         }
       }
       register(generation, sessions)
+      // Registered before the sessions' own finalizer, so it runs after it: the notes a
+      // teardown raises are counted before the one line that says how many were dropped, and
+      // it runs even when that teardown throws.
+      yield* Effect.addFinalizer(() => Effect.sync(() => log.dispose()))
       // Registered here, before anything else can fail: an activation that dies
       // during the rest of setup must not leave its runtime in the router.
       const discovery = new AbortController()

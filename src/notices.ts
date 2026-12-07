@@ -65,6 +65,34 @@ export const NOTICE_METHOD = "pending"
 export const NOTICE_EVENT_TYPE = `rpc.${PLUGIN_ID}.${NOTICE_EVENT}` as const
 
 /**
+ * How many notice keys one activation remembers.
+ *
+ * Dropping a repeat leaves one line per reason, but the set that answers "seen" has to be
+ * bounded: an activation lives for as long as OpenCode's process does, and a re-rendered
+ * turn raises the same handful of sentences over and over. 256 is far more than the
+ * sentences this plugin raises, so a key is only ever forgotten once the plugin has said
+ * more than a session could be told.
+ */
+export const NOTICE_SEEN_LIMIT = 256
+
+/**
+ * Whether `key` is news, remembering it when it is.
+ *
+ * Past the bound the oldest key is forgotten, in insertion order: a notice that comes back
+ * after 256 others is news again, while one that just repeated is still a repeat. That is the
+ * whole of what a surface's dedupe and the server's log decide, so both call this.
+ */
+export function remember(seen: Set<string>, key: string): boolean {
+  if (seen.has(key)) return false
+  seen.add(key)
+  if (seen.size > NOTICE_SEEN_LIMIT) {
+    const oldest = seen.values().next()
+    if (oldest.done !== true) seen.delete(oldest.value)
+  }
+  return true
+}
+
+/**
  * The key a repeat is recognised by: the level and the message, never the message alone.
  *
  * The level is part of it, because the same sentence promoted from a warning to an error is a
@@ -99,9 +127,10 @@ export function notice(level: NoticeLevel, message: string, at: number = Date.no
  *
  * A repeat is dropped because a failure that recurs must leave one line per reason: discovery
  * fails once per activation and again on every refresh, and a session that kept re-raising the
- * same sentence would bury the first line that explained it. The bound drops the oldest entry
- * but remembers its key, so a notice that comes back is still a repeat and cannot push out a
- * newer one to say something a surface has already shown.
+ * same sentence would bury the first line that explained it. The window drops the oldest entry
+ * while the key set remembers 256 of them, so a notice that comes back is still a repeat for as
+ * long as a surface could have shown it — and cannot push out a newer one to say something a
+ * surface has already shown.
  */
 export class NoticeLog {
   readonly #notices: Notice[] = []
@@ -109,9 +138,7 @@ export class NoticeLog {
 
   /** Whether this notice was news; a repeat is not kept and not replayed. */
   append(entry: Notice): boolean {
-    const key = noticeKey(entry.level, entry.message)
-    if (this.#seen.has(key)) return false
-    this.#seen.add(key)
+    if (!remember(this.#seen, noticeKey(entry.level, entry.message))) return false
     this.#notices.push(entry)
     if (this.#notices.length > NOTICE_LOG_LIMIT) this.#notices.shift()
     return true

@@ -324,6 +324,16 @@ interface Step {
   readonly failCode?: number
   /** The error's `data`, which a runtime may use to carry detail a caller must not keep. */
   readonly failData?: unknown
+  /**
+   * Arm the crash-left turn after this step, so the next prompt is refused exactly as
+   * after a kill. The turn's teardown is what a later cancel sends, as Vibe forwards a
+   * turn no prompt waits on.
+   */
+  readonly armStale?: {
+    readonly refusals: number | "always"
+    readonly teardown?: ReadonlyArray<Step>
+    readonly teardownAt?: number
+  }
   /** Start a grandchild that outlives this process, writing its pid there. */
   readonly spawnDescendant?: string
   /**
@@ -781,6 +791,15 @@ function configOptions(): unknown[] {
 async function runSteps(steps: ReadonlyArray<Step>, sessionId: string, promptId: number | undefined): Promise<string> {
   for (const step of steps) {
     if (cancelled && script.onCancel !== "hang") return "cancelled"
+    if (step.armStale !== undefined) {
+      stale = {
+        refusals: step.armStale.refusals,
+        left: step.armStale.refusals === "always" ? 0 : step.armStale.refusals,
+        armed: false,
+        refused: 0,
+      }
+      continue
+    }
     if (step.spawnDescendant !== undefined) {
       // A grandchild in the same containment as this process: the runtime's own
       // tree, which a crash of this process must not leave running.
