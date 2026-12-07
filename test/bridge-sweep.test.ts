@@ -114,6 +114,10 @@ describe.skipIf(WINDOWS)("the endpoints an earlier generation left behind", () =
     try {
       mkdirSync(abandoned, { mode: 0o700 })
       await deadSocket(join(abandoned, "s.sock"))
+      // Binding the socket inside moved the directory's mtime, and the directory's own age is
+      // what a sweep judges — it is the instant the generation started, whatever became of the
+      // socket file afterwards.
+      aged(abandoned)
       aged(join(abandoned, "s.sock"))
       // A directory with no socket at all is the same leftover: nothing can be listening.
       mkdirSync(empty, { mode: 0o700 })
