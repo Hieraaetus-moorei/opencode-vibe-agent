@@ -457,9 +457,10 @@ export class Bridge {
 }
 
 /**
- * Removes the socket file and the private directory this bridge created. A crash leaves
- * them behind — documented as a known limitation — but a clean stop does not. The socket
- * file is the platform's to unlink; a named pipe disappears with its last handle.
+ * Removes the socket file and the private directory this bridge created, on a clean stop.
+ * A crash leaves them behind until the next activation's sweep reaches them
+ * (`sweepStaleEndpoints`), which is why the sweep is judged by liveness rather than age. The
+ * socket file is the platform's to unlink; a named pipe disappears with its last handle.
  */
 function discard(endpoint: BridgeEndpoint): void {
   if (process.platform === "win32") return

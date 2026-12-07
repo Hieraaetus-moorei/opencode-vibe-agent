@@ -804,11 +804,12 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
 
 ### Diagnostics
 
-Every warning and error the plugin raises is one line in OpenCode's log and, where a surface exists, one toast. The line
-is `[vibe-agent] <message>`, written to stderr, which OpenCode records in its own log directory —
-`<XDG_DATA_HOME|~/.local/share>/opencode/log` on every platform, since OpenCode roots its global directories on XDG. A
-repeat of the same line at the same level is dropped, so a discovery that fails on every refresh leaves one line per
-reason rather than one per attempt. `info` notices (`runtime.resolved`, `skill.registered`) are log lines only.
+Every warning and error the plugin raises is one line, written twice: on stderr and in the plugin's own log file. The
+line is `[vibe-agent] <message>`, and it is in `opencode-vibe-agent.log` inside OpenCode's log directory, next to the
+files OpenCode rotates itself ([Troubleshooting: where the logs are](#troubleshooting-where-the-logs-are)) — OpenCode
+does not keep a plugin's stderr, so the file is the copy a report is read from. A repeat of the same line at the same
+level is dropped, so a discovery that fails on every refresh leaves one line per reason rather than one per attempt.
+`info` notices (`runtime.resolved`, `skill.registered`) are log lines only.
 
 Every one of those lines is also a toast on the surface that is running ([The startup notice](#the-startup-notice)): the
 TUI shows what the server replayed or published — the settings file's ignored entries, an option it cannot honour, a
@@ -823,13 +824,39 @@ is otherwise silent: one `discovery.failed` line carrying the reason and its cle
 error shape it cannot read; `catalog.empty` when discovery returned no models, so the list the cache held stays as it
 was; and `catalog.failed` when a discovered catalogue could not be written, or the provider could not be reloaded after
 it. A refresh aborted by teardown reports nothing, and a settings file with an entry the plugin could not use is one line
-naming the file. Set `VIBE_AGENT_DEBUG=1` in the OpenCode process environment to print
-one line per lifecycle event to stderr as well (`child.started`, `session.created|loaded|reused`, `config.selected`,
+naming the file. Set `VIBE_AGENT_DEBUG=1` in the OpenCode process environment to write
+one line per lifecycle event as well (`child.started`, `session.created|loaded|reused`, `config.selected`,
 `permission.answered`, `turn.fenced`, `turn.orphaned`, `turn.orphan_retry`, `turn.orphan_update`, `session.retired`,
 `tools.received`,
 `tools.advertised`, `tools.skipped`, `tools.no-delegation`, `wake.enqueued`,
 `park.injected|resolved|refused|abandoned`, ...). The lines carry session ids, tool names, outcomes and reasons, never
-prompt, file or credential content. Start the server with `--print-logs` to see them.
+prompt, file or credential content, each payload is capped at 400 characters after the same redaction every message
+crosses, and one activation writes at most 200 of them — then one `debug.suppressed <n>` line says how many it dropped.
+Start the server with `--print-logs` to watch the same lines live.
+
+## Troubleshooting: where the logs are
+
+OpenCode does not record a plugin's stderr, so the plugin keeps its own log file beside OpenCode's. Every warning and
+error it raises, and every line `VIBE_AGENT_DEBUG` adds, is appended there with the instant and the process id:
+
+| OS | File |
+| --- | --- |
+| Linux | `~/.local/share/opencode/log/opencode-vibe-agent.log` |
+| macOS | `~/.local/share/opencode/log/opencode-vibe-agent.log` |
+| Windows | `%USERPROFILE%\.local\share\opencode\log\opencode-vibe-agent.log` |
+
+`XDG_DATA_HOME` replaces `~/.local/share` when it is set, on every platform, which is the rule OpenCode itself uses for
+the directory — on Windows too, so the file is never under `%LOCALAPPDATA%`. `grep '\[vibe-agent\]' <file>` is the
+starting point for a report; the same lines are on the server's stderr, which `--print-logs` shows live.
+
+Each line looks like `2026-12-07T08:24:47.123Z [4242] [vibe-agent] runtime.resolved /usr/local/bin/vibe-acp v3.2.0`, and
+every OpenCode process appends to the same file.
+
+The file is bounded and nothing has to be cleaned up by hand. Past 1 MiB it is renamed to `opencode-vibe-agent.log.1`
+and a fresh file is started, so the two together never hold more than 2 MiB and the one line that crossed the cap, and
+there is only ever one backup. A write that fails — a directory with no room, a permission problem — disables the file
+for that process after one `log.disabled` line on stderr: the plugin keeps serving turns and keeps writing its stderr
+lines.
 
 ## What is written where, and rollback
 
@@ -837,7 +864,8 @@ prompt, file or credential content. Start the server with `--print-logs` to see 
 | --- | --- | --- |
 | `vibe-agent.json` in OpenCode's global config directory | Your own settings for this plugin ([The configuration file](#the-configuration-file)). Read at activation and by the TUI entrypoint; never written. | you |
 | OpenCode plugin storage | `opencodeSessionId → {vibeSessionId, seen, messages, inflight}`, where `seen` is a count and a hash over the delivered messages' lineage keys — their rendered text plus a fingerprint per attached image, never the text or the payload itself and `inflight` marks a request that was admitted but whose outcome was never recorded. No message text. | this plugin |
-| The OS temp directory, `opencode-vibe-agent/` | one `discovery-*` directory per catalogue refresh, removed when that refresh ends; `discovery-*` entries older than 30 minutes are swept at the next activation, at most 200 per activation. A parent that is a link, a file or another user's directory is neither entered nor swept, and discovery falls back to `vibe-agent-discovery-*` beside it. | this plugin |
+| The OS temp directory, `opencode-vibe-agent/` | one `discovery-*` directory per catalogue refresh, removed when that refresh ends; `discovery-*` entries older than 30 minutes are swept at the next activation, and so are 0.1.1's own `vibe-agent-discovery-*` directories beside it, within one budget of 200 removals per activation. A parent that is a link, a file or another user's directory is neither entered nor swept, and discovery falls back to `vibe-agent-discovery-*` beside it. On Linux and macOS, a bridge socket a crashed host left in the temp directory is swept at the next activation once nothing answers on it, and is never removed while it does. | this plugin |
+| OpenCode's log directory, `log/` | `opencode-vibe-agent.log`, one line per warning, error and debug note, each stamped with the instant and the process id; past 1 MiB it becomes `opencode-vibe-agent.log.1` and a fresh file starts, so the pair stays under 2 MiB and one line ([Troubleshooting](#troubleshooting-where-the-logs-are)). | this plugin |
 | Your Vibe home (`~/.vibe`, or your `VIBE_HOME`) | Vibe's own `config.toml` defaults (model and thinking, when a session selects them), migration notes, session logs, caches | Vibe |
 | OS keyring | the Vibe credential | Vibe's setup flow |
 
