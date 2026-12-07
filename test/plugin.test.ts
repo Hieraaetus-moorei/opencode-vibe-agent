@@ -7,6 +7,7 @@
 // not merely that an error part was emitted.
 
 import { describe, expect, test } from "bun:test"
+import { readFileSync } from "node:fs"
 import type { LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { Model } from "@opencode/plugin/effect"
 import { Effect, Fiber } from "effect"
@@ -614,6 +615,19 @@ describe("the containment choice reaches discovery", () => {
     // not turn into the absence of the key, because `discoveryInput` is the one place
     // the choice is written down for a test to read.
     expect(chosen.containment).toBe("job")
+  })
+
+  test("the refresh passes the mode it resolved, rather than naming one at the call", () => {
+    // `discoveryInput` obeying its argument is only half the rule; the other half is the call
+    // site, and a refresh that hard-coded `"job"` there would still pass every case above and
+    // still spawn a contained child for an operator who chose `taskkill`. The call sits inside
+    // an activation effect that needs a runtime and a host context to run, so what is read here
+    // is the call itself: the argument list, normalized, and nothing about how it is formatted.
+    const source = readFileSync(new URL("../src/plugin.ts", import.meta.url), "utf8")
+    const call = /discover\(\s*discoveryInput\(\{([^}]*)\}/.exec(source)
+    expect(call).not.toBeNull()
+    const passed = (call?.[1] ?? "").split(",").map((part) => part.trim()).filter((part) => part.length > 0)
+    expect(passed).toEqual(["binary: runtime.binary", "args", "containment", "env", "signal: discovery.signal"])
   })
 })
 
