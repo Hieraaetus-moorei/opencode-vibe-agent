@@ -239,12 +239,11 @@ prefix; `_rewind/to` has no capability flag and is called only against a runtime
 while `session/fork` is used only when `agentCapabilities.sessionCapabilities.fork` is advertised. An older runtime
 that serves neither method answers the request with an error (`-32601` or `-32602`), and a newer one that changes the
 payload answers one the plugin treats as a failure: either way the boundary is not native, nothing is sent twice, and
-the fallback below runs. The stored `journal` keeps no message text and no per-message hash (README).
+the fallback below runs.
 
-If an OpenCode request does not extend the delivered user messages (edit, revert, fork, host compaction, or the same
-text carrying a different image), the plugin starts a new Vibe session seeded with the OpenCode messages rendered as
-plain text (the existing `model/prompt.ts` render), and the stream begins with a short visible notice that the Vibe
-session was restarted. The first request after that is not cache-warm. No other recovery exists.
+When the native branch cannot name the boundary, the plugin starts a new Vibe session seeded with the OpenCode messages
+rendered as plain text (the existing `model/prompt.ts` render), and the stream begins with a short visible notice that
+the Vibe session was restarted. The first request after that is not cache-warm. No other recovery exists.
 
 The user-message lineage cannot see an answer or tool round another provider added: the user sequence is unchanged, so
 only the assistant message's own model tells the difference. On every turn the registry reads `ctx.session.context` and
