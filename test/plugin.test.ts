@@ -7,6 +7,7 @@
 // not merely that an error part was emitted.
 
 import { describe, expect, test } from "bun:test"
+import { readFileSync } from "node:fs"
 import type { LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { Model } from "@opencode/plugin/effect"
 import { Effect, Fiber } from "effect"
@@ -398,7 +399,7 @@ describe("a failed discovery reports itself", () => {
       },
     }
     expect(discoveryFailureLog(error, false)).toBe(
-      "[vibe-agent] discovery.failed the child refused its scratch directory",
+      "discovery.failed the child refused its scratch directory",
     )
   })
 
@@ -406,7 +407,7 @@ describe("a failed discovery reports itself", () => {
     // `String()` cannot convert a null-prototype object, so the specific line throws
     // and the fallback's own `sanitize` decides what is printable.
     const line = discoveryFailureLog(Object.create(null), false)
-    expect(line).toBe("[vibe-agent] discovery.failed unprintable value")
+    expect(line).toBe("discovery.failed unprintable value")
   })
 
   test("the log line is the specific line when one is named", () => {
@@ -423,7 +424,7 @@ describe("a failed discovery reports itself", () => {
   test.each(["", "   ", "\t\n"])("a reason of %p is unreadable, so the line still says the failure", (message) => {
     // `new Error("")` used to produce `discovery.failed ` with nothing after it: a line
     // that names no reason is as invisible as no line at all.
-    expect(discoveryFailureLog(new Error(message), false)).toBe("[vibe-agent] discovery.failed no reason reported")
+    expect(discoveryFailureLog(new Error(message), false)).toBe("discovery.failed no reason reported")
   })
 })
 
@@ -432,21 +433,21 @@ describe("a refresh reports what it published", () => {
     // Activation cannot know this: at activation the only condition is "no cache yet",
     // which is the ordinary first start. The refresh is where an empty catalogue is known.
     expect(catalogEmptyLine()).toBe(
-      "[vibe-agent] catalog.empty discovery returned no models; the provider keeps the model list it had",
+      "catalog.empty discovery returned no models; the provider keeps the model list it had",
     )
   })
 
   test("a catalogue that could not be published carries its reason", () => {
     expect(catalogPublishLine(new Error("the storage rejected the write"))).toBe(
-      "[vibe-agent] catalog.failed the storage rejected the write",
+      "catalog.failed the storage rejected the write",
     )
   })
 
   test("the publish line is bounded and sanitised like every other note", () => {
     const line = catalogPublishLine("the storage rejected the write ".repeat(40))
-    expect(line.length).toBe("[vibe-agent] catalog.failed ".length + 401)
+    expect(line.length).toBe("catalog.failed ".length + 401)
     expect(line.endsWith("…")).toBe(true)
-    expect(catalogPublishLine(Object.create(null))).toBe("[vibe-agent] catalog.failed unprintable value")
+    expect(catalogPublishLine(Object.create(null))).toBe("catalog.failed unprintable value")
   })
 })
 
@@ -614,6 +615,19 @@ describe("the containment choice reaches discovery", () => {
     // not turn into the absence of the key, because `discoveryInput` is the one place
     // the choice is written down for a test to read.
     expect(chosen.containment).toBe("job")
+  })
+
+  test("the refresh passes the mode it resolved, rather than naming one at the call", () => {
+    // `discoveryInput` obeying its argument is only half the rule; the other half is the call
+    // site, and a refresh that hard-coded `"job"` there would still pass every case above and
+    // still spawn a contained child for an operator who chose `taskkill`. The call sits inside
+    // an activation effect that needs a runtime and a host context to run, so what is read here
+    // is the call itself: the argument list, normalized, and nothing about how it is formatted.
+    const source = readFileSync(new URL("../src/plugin.ts", import.meta.url), "utf8")
+    const call = /discover\(\s*discoveryInput\(\{([^}]*)\}/.exec(source)
+    expect(call).not.toBeNull()
+    const passed = (call?.[1] ?? "").split(",").map((part) => part.trim()).filter((part) => part.length > 0)
+    expect(passed).toEqual(["binary: runtime.binary", "args", "containment", "env", "signal: discovery.signal"])
   })
 })
 

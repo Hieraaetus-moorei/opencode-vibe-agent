@@ -202,7 +202,19 @@ export interface HarnessOptions {
   readonly forms?: FormBridge | FormSource
   /** How long a question waits; tests set a short bound where they need one. */
   readonly elicitationTimeoutMs?: number
+  /** What this part reports through `notify`, as the plugin's one sender would receive it. */
+  readonly notify?: NotifySink
 }
+
+/** One refusal a session reported: the level, the sentence, and any line override. */
+export interface Notified {
+  readonly level: "warning" | "error"
+  readonly message: string
+  readonly options?: { readonly line?: string }
+}
+
+/** The `notify` a session is handed: the plugin wires the notifier here (§3.11). */
+export type NotifySink = (level: "warning" | "error", message: string, options?: { readonly line?: string }) => void
 
 export interface Harness {
   readonly dir: string
@@ -212,6 +224,8 @@ export interface Harness {
   readonly assertions: Assertion[]
   /** Session decisions, as the plugin's diagnostic sink would record them. */
   readonly events: Array<{ event: string; data?: Record<string, unknown> }>
+  /** What a case's `notify` sink was handed, in order. Empty unless the case gave one. */
+  readonly notified: Notified[]
   log(): LogEntry[]
   entries(event: string): LogEntry[]
   /** The ACP prompt text of every `session/prompt` the fake received. */
@@ -271,6 +285,9 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
   const storage = options.storage ?? new MemoryStorage()
   const assertions: Assertion[] = []
   const events: Array<{ event: string; data?: Record<string, unknown> }> = []
+  // Every refusal this part reports, in the shape the plugin's notifier is handed: the level,
+  // the sentence a surface shows, and the line override when there is one.
+  const notified: Notified[] = []
   // The user's own environment, plus the one variable the scrub must drop.
   const env: NodeJS.ProcessEnv = options.env ?? {
     ...process.env,
@@ -303,6 +320,12 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
     ...(options.permissionWatch === undefined ? undefined : { permissionWatch: options.permissionWatch }),
     ...(options.forms === undefined ? undefined : { forms: formSourceOf(options.forms) }),
     ...(options.elicitationTimeoutMs === undefined ? undefined : { elicitationTimeoutMs: options.elicitationTimeoutMs }),
+    notify: (level, message, overrides) => {
+      // One entry per refusal: the level and sentence a surface shows, and the line when it
+      // differs. Built in one statement, because the record is read-only by design.
+      notified.push(overrides === undefined ? { level, message } : { level, message, options: overrides })
+      options.notify?.(level, message, overrides)
+    },
     note: (event, data) => events.push(data === undefined ? { event } : { event, data }),
   })
 
@@ -330,6 +353,7 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
     sessions,
     assertions,
     events,
+    notified,
     log,
     entries: (event) => log().filter((entry) => entry.ev === event),
     prompts: () =>

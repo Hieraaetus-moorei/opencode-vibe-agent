@@ -1,0 +1,227 @@
+// The plugin's own configuration file (ARCHITECTURE §3.11). Three decisions are asserted
+// here, and nothing else:
+//
+// 1. Where the file is: OpenCode's global config directory, or `OPENCODE_CONFIG_DIR`.
+// 2. What a file may say: known keys only, and a value that does not fit its key is one
+//    readable warning and ignored — never a throw, and never a half-read value.
+// 3. What outranks what: the file wins over the same option in OpenCode's plugin
+//    options, and the two settings that spend money or relax containment are read from
+//    the file alone, because a cloned project's `opencode.json` can set plugin options.
+
+import { describe, expect, test } from "bun:test"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import {
+  configDirectory,
+  parseSettings,
+  readSettings,
+  resolveOptions,
+  settingsPath,
+  settingsWarning,
+} from "../src/settings.ts"
+
+describe("where the file is", () => {
+  test.each([
+    [{ OPENCODE_CONFIG_DIR: "/srv/oc" }, "/home/u", "/srv/oc"],
+    [{ OPENCODE_CONFIG_DIR: "/srv/oc", XDG_CONFIG_HOME: "/xdg" }, "/home/u", "/srv/oc"],
+    // The host reads the override with `??` and nothing else (`packages/util/src/global.ts:79`),
+    // so an empty value is a directory rather than an absent one. A plugin that fell back to XDG
+    // here would judge a file the host never looked at.
+    [{ OPENCODE_CONFIG_DIR: "" }, "/home/u", ""],
+    [{ XDG_CONFIG_HOME: "/xdg" }, "/home/u", join("/xdg", "opencode")],
+    [{}, "/home/u", join("/home/u", ".config", "opencode")],
+  ])("configDirectory(%p, %p) is %p", (env, home, expected) => {
+    expect(configDirectory(env, home)).toBe(expected)
+  })
+
+  test("an XDG root is honoured, which is what OpenCode does on every platform", () => {
+    // `@opencode/util/global-roots` roots the global directories on XDG everywhere, so a
+    // Windows user gets `%USERPROFILE%\.config\opencode`, not `%APPDATA%`.
+    expect(configDirectory({ XDG_CONFIG_HOME: join("/xdg") }, join("/home", "u"))).toBe(
+      join("/xdg", "opencode"),
+    )
+  })
+
+  test("the file is named for the plugin, inside that directory", () => {
+    expect(settingsPath({ OPENCODE_CONFIG_DIR: "/srv/oc" }, "/home/u")).toBe(join("/srv/oc", "vibe-agent.json"))
+  })
+})
+
+describe("a settings file", () => {
+  test("an empty object sets nothing and says nothing", () => {
+    expect(parseSettings("{}")).toEqual({ settings: {}, warnings: [] })
+  })
+
+  test("every setting it knows is read", () => {
+    const text = JSON.stringify({
+      binary: "/opt/vibe/bin/vibe-acp",
+      args: ["--log-level", "debug"],
+      prestart: false,
+      containment: "taskkill",
+      hostTools: ["subagent"],
+      bridgeBinary: "/usr/local/bin/node",
+      allowPayg: true,
+    })
+    const parsed = parseSettings(text)
+    expect(parsed.settings.binary).toBe("/opt/vibe/bin/vibe-acp")
+    expect(parsed.settings.args).toEqual(["--log-level", "debug"])
+    expect(parsed.settings.prestart).toBe(false)
+    expect(parsed.settings.containment).toBe("taskkill")
+    expect(parsed.settings.hostTools).toEqual(["subagent"])
+    expect(parsed.settings.bridgeBinary).toBe("/usr/local/bin/node")
+    // Reserved, and said so rather than silently accepted (below).
+    expect(parsed.warnings).toHaveLength(1)
+    expect(parsed.warnings[0]).toContain("allowPayg")
+  })
+
+  test("`hostTools: null` turns the bridge off and is not a bad value", () => {
+    const parsed = parseSettings('{ "hostTools": null }')
+    expect(parsed.settings.hostTools).toBeNull()
+    expect(parsed.warnings).toEqual([])
+  })
+
+  test.each([
+    ["{", "not valid JSON"],
+    ["[]", "not a JSON object"],
+    ['"binary"', "not a JSON object"],
+    ["null", "not a JSON object"],
+  ])("%p is one warning, and no settings", (text, expected) => {
+    const parsed = parseSettings(text)
+    expect(parsed.settings).toEqual({})
+    expect(parsed.warnings).toHaveLength(1)
+    expect(parsed.warnings[0]).toContain(expected)
+  })
+
+  test.each([
+    ['{ "contianment": "job" }', 'unknown key "contianment" is ignored'],
+    ['{ "prestart": "yes" }', '"prestart" must be true or false, so it is ignored'],
+    ['{ "containment": "none" }', '"containment" must be "job" or "taskkill", so it is ignored'],
+    ['{ "binary": "" }', '"binary" must be a non-empty string, so it is ignored'],
+    ['{ "binary": 7 }', '"binary" must be a non-empty string, so it is ignored'],
+    ['{ "args": ["--x", 1] }', '"args" must be an array of strings, so it is ignored'],
+    ['{ "bridgeBinary": false }', '"bridgeBinary" must be a non-empty string, so it is ignored'],
+    ['{ "hostTools": ["bash"] }', '"hostTools" is not usable: "bash"'],
+    ['{ "hostTools": "subagent" }', '"hostTools" must be null or an array of host tool names, so it is ignored'],
+  ])("%p is ignored with one warning", (text, expected) => {
+    const parsed = parseSettings(text)
+    expect(parsed.warnings).toHaveLength(1)
+    expect(parsed.warnings[0]).toContain(expected)
+  })
+
+  test("a bad value does not take the good ones with it", () => {
+    const parsed = parseSettings('{ "prestart": "yes", "binary": "/opt/vibe-acp", "zzz": 1 }')
+    expect(parsed.settings).toEqual({ binary: "/opt/vibe-acp" })
+    expect(parsed.warnings).toHaveLength(2)
+    expect(parsed.warnings.join(" ")).toContain('"prestart"')
+    expect(parsed.warnings.join(" ")).toContain("zzz")
+  })
+})
+
+describe("reading the file", () => {
+  test("a missing file is the defaults, and no warning", () => {
+    // Every user without the file is the ordinary case, not a broken one.
+    const directory = mkdtempSync(join(tmpdir(), "vibe-settings-"))
+    try {
+      expect(readSettings(join(directory, "vibe-agent.json"))).toEqual({ settings: {}, warnings: [] })
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  test("a readable file is read", () => {
+    const directory = mkdtempSync(join(tmpdir(), "vibe-settings-"))
+    try {
+      const file = join(directory, "vibe-agent.json")
+      writeFileSync(file, '{ "prestart": false }', "utf8")
+      expect(readSettings(file).settings.prestart).toBe(false)
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  test("a file that cannot be read is one warning, never a throw", () => {
+    const directory = mkdtempSync(join(tmpdir(), "vibe-settings-"))
+    try {
+      // A directory where the file should be: `readFileSync` throws EISDIR on POSIX and
+      // ENOENT or EISDIR on Windows, and neither may reach the host as an exception.
+      const parsed = readSettings(directory)
+      expect(parsed.settings).toEqual({})
+      expect(parsed.unreadable).toBe(true)
+      expect(parsed.warnings).toHaveLength(1)
+      // The warning that names the file says which failure it is: nothing was read, so nothing
+      // is "partly ignored" either.
+      expect(settingsWarning("/home/u/.config/opencode/vibe-agent.json", parsed)).toStartWith(
+        "vibe-agent: /home/u/.config/opencode/vibe-agent.json could not be read: ",
+      )
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+})
+
+describe("the one warning a file earns", () => {
+  test("it names the file, and every entry it ignored", () => {
+    expect(
+      settingsWarning("/home/u/.config/opencode/vibe-agent.json", {
+        settings: {},
+        warnings: [
+          'unknown key "prestart " is ignored',
+          '"containment" must be "job" or "taskkill", so it is ignored',
+        ],
+      }),
+    ).toBe(
+      'vibe-agent: /home/u/.config/opencode/vibe-agent.json is partly ignored: unknown key "prestart " is ' +
+        'ignored; "containment" must be "job" or "taskkill", so it is ignored',
+    )
+  })
+
+  test("a file with nothing ignored earns no warning at all", () => {
+    expect(settingsWarning("/home/u/.config/opencode/vibe-agent.json", { settings: {}, warnings: [] })).toBeUndefined()
+  })
+})
+
+describe("what outranks what", () => {
+  const file = parseSettings('{ "binary": "/from/file/vibe-acp", "prestart": false }')
+  const path = "/home/u/.config/opencode/vibe-agent.json"
+
+  test("the file wins over the same option in OpenCode's plugin options", () => {
+    const resolved = resolveOptions({
+      pluginOptions: { binary: "/from/options/vibe-acp", prestart: true },
+      file,
+      path,
+    })
+    expect(resolved.settings.binary).toBe("/from/file/vibe-acp")
+    expect(resolved.settings.prestart).toBe(false)
+    expect(resolved.warnings).toEqual([])
+  })
+
+  test("an option the file does not mention still works", () => {
+    const resolved = resolveOptions({
+      pluginOptions: { binary: "/from/options/vibe-acp", hostTools: ["subagent"] },
+      file,
+      path,
+    })
+    expect(resolved.settings.binary).toBe("/from/file/vibe-acp")
+    expect(resolved.settings.hostTools).toEqual(["subagent"])
+  })
+
+  test.each(["containment", "allowPayg"])("`%s` is read from the file alone", (key) => {
+    // A cloned project's `opencode.json` can set plugin options, so a value that relaxes
+    // containment or spends money must not be reachable from there.
+    const resolved = resolveOptions({
+      pluginOptions: { [key]: key === "containment" ? "taskkill" : true },
+      file: parseSettings("{}"),
+      path,
+    })
+    expect(resolved.settings.containment).toBeUndefined()
+    expect(resolved.settings.allowPayg).toBeUndefined()
+    expect(resolved.warnings).toEqual([
+      `vibe-agent: the plugin option "${key}" is ignored: it is read only from ${path}`,
+    ])
+  })
+
+  test("an absent file-only option says nothing", () => {
+    expect(resolveOptions({ pluginOptions: {}, file: parseSettings("{}"), path }).warnings).toEqual([])
+  })
+})

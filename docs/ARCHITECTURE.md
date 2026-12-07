@@ -53,7 +53,7 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   mistral-vibe` — and neither throws. Activation still succeeds: the provider publishes exactly one
   placeholder model (`vibe-agent/vibe-not-installed` or `vibe-agent/vibe-outdated`), discovery and the catalogue cache
   are skipped, and a request to that model streams that message as ordinary assistant text and finishes with `stop`, so
-  the fix reads the same in the TUI and the GUI. A TUI entrypoint (§3.10) is meant to toast the same sentence at startup; in OpenCode 2.4.3 it does not. A `binary` option that is no path,
+  the fix reads the same in the TUI and the GUI. The TUI entrypoint (§3.10) toasts the same sentence at startup. A `binary` option that is no path,
   or an `args` option that is not a list of strings, is a resolution failure of the same kind, and its message names
   the option: falling through to `VIBE_ACP_PATH` or `PATH` there would run an install the operator did not point at,
   with nothing in the log to say so. Neither
@@ -406,20 +406,138 @@ is therefore published from the *second* request after a reload — the reload's
 without that wake.
 
 ### 3.10 TUI entrypoint
-The package's `exports["./tui"]` names `src/tui.ts`. The host resolves a plugin's `tui` entry through that subpath and
-the TUI loads it for every installed plugin that has one, so the toast needs nothing in a user's configuration: the
-plugin entry that registers the provider brings it too. `startupToast` runs the same `resolveRuntime` activation runs,
-reading the same `binary` option, and returns nothing when a runtime at or above the floor resolves — one bounded
-`vibe-acp --version` spawn at startup is the whole cost, and a usable install is silent. On a resolution failure it
-shows an `error` toast titled `Vibe Agent` for 20 seconds, carrying the failure's own message and the sentence that
-follows it: the provider stays registered with one placeholder model, and selecting that model gives the full steps.
-The server part has no surface for this — its Effect context carries `event` and `rpc`, no UI — which is why the notice
-is a second entrypoint rather than a log line. The GUI has none: a GUI entrypoint would be a prebuilt CommonJS
-`gui-experimental` bundle, so in the desktop app the placeholder model's reply is the notice.
 
-Status in 0.2.0: in a manual check against OpenCode 2.4.3 with an unresolvable `binary`, the placeholder model and its
-reply appeared and no toast did, in the TUI or the GUI. Until the cause is found (a later release), the placeholder
-model's reply is the only notice this design can rely on.
+A toast is the only thing a TUI shows without a session, and OpenCode reaches one through a TUI plugin: `ui.toast.show`
+takes `{ title?, message, variant: "info" | "success" | "warning" | "error", duration? }`
+(`@opencode/plugin/dist/tui/context.d.ts`, `ToastOptions`). The package's `exports["./tui"]` names `src/tui.ts` and lands
+there.
+
+The id a server plugin declares is a name it shares with the host, and `opencode` is the host's own: the desktop app
+refuses an id equal to `opencode` or nested under it (`packages/plugin/src/gui/host.ts`, `pluginIdAvailable`, v2.4.3), so
+an id of `opencode.vibe-agent` was a GUI bundle that never ran — silently, because the plugin it belongs to is optional.
+This plugin declares `opencode-vibe-agent`. The id is also the namespace of the plugin's own storage
+(`plugin:<char codes of the id>:<key>`, `packages/core/src/plugin/host.ts`, `storage()`), which is why moving it orphans
+what this plugin wrote under the old id: the catalogue cache described in §3.7 (`models`), and one row per OpenCode
+session described in §3.1 (`session/<id>`) holding the delivered count, the in-flight marker with the wake ids it was
+carrying, and the pending message ids. Nothing is migrated and nothing is deleted: the plugin cannot reach the other
+namespace, because the domain prefixes its own onto every key it is handed. The cost is bounded and already a supported
+path — a rediscovery for the cache, and §3.4's replay for a session whose mapping is gone. The one thing that is not
+rebuilt is the wake bookkeeping in that row, so a notification a later request still carries is published again rather
+than dropped as a repeat (§3.9).
+
+The host finds that entry without any help in a user's configuration. Its loader resolves a plugin's parts by subpath —
+`tui: entry(["tui"])` over `<package>/tui` (`@opencode/plugin/dist/host.js:39`) — and reports what it resolved as
+`Plugin.Info.features` beside `source: { type: "package", target: "<package name>" }`
+(`packages/core/src/plugin/module.ts`, v2.4.3). The TUI then loads exactly the plugins the server reports as
+`state.status === "active"` with `features.tui === true` (`packages/tui/src/plugin/context.tsx:96-102`), resolving the
+subpath again for itself (`resolvePlugin` → `Host.resolve(target).tui`). So the plugin entry that registers the provider
+brings the toast, and nothing needs installing twice. One caveat is worth knowing when reading a report: an entry that
+fails to resolve there is *skipped silently*, because a server-reported plugin is `optional: true`, so a packaging
+mistake in `exports` leaves no trace at all.
+
+`followNotices` is what makes a toast more than a second opinion: the entry calls the plugin's `pending` once at
+setup and shows what it answers (§3.11), subscribes to `rpc.opencode-vibe-agent.notice` on the bus it already has
+(`ctx.data.on`, whose type union carries `rpc.*`), and drops any payload that is not a whole notice before showing it.
+`startupNotices` then reads what activation reads — the same settings file (§3.12), the same `resolveRuntime`, one
+bounded `vibe-acp --version` spawn — and returns the notices it has: the settings file's ignored entries, an option it
+cannot honour, and the resolution failure. A usable runtime and a clean file say nothing. Both readings go through one
+`Notifier`, so the replay and the startup check cannot show one problem twice in two sentences, and the startup check
+stays for the case the replay cannot cover: an unreachable server, or a build whose registration was refused.
+
+The server part has no surface of its own, and the host's own `tui.toast.show` is not a door a plugin may use: it is an
+ephemeral event of the host's own (`@opencode/schema/dist/tui-event.js`) that the *server* publishes internally, and
+2.4.2 exposes no `tui` group in `@opencode/protocol/dist/groups` and no `showToast` in `@opencode/client/dist`. What a
+server plugin does have is its own rpc (`ctx.rpc.register`, `RpcDomain` in `@opencode/plugin/dist/effect/rpc.d.ts`): a
+definition of methods and events, published on the host's bus as `rpc.<id>.<name>` and callable from every client that
+can reach the server. That is the channel, and the plugin registers exactly two things on it:
+
+- `rpc.opencode-vibe-agent.notice`, one notice per event, emitted for every warning and error the activation accepts.
+- `pending`, which answers the log — bounded, deduplicated by level and message — so a surface that started after
+  activation is not blind to what came before it.
+
+Both surfaces read those two and nothing else. The TUI is one; the desktop app is the other, and its entry is not a
+module the app imports. It is a prebuilt CommonJS `./gui-experimental` bundle the app evaluates as text once per window
+(`@opencode/plugin/dist/host.js`, `Host.resolve`, which accepts only a `.cjs`/`.js` file), which is why
+`src/gui-experimental.cjs` is hand-written JavaScript that inlines the contract instead of importing it. A focused window
+shows a toast (`ctx.toast.show({ title, description, variant })`, where a `warning` takes the neutral `default` tone
+because `error` is for something that failed); an unfocused one sends a system notification
+(`ctx.attention.notify({ id, title, message, variant })`), which the app shows once per id across its windows — and the
+id is a digest of the notice, so two windows replaying one log notify once rather than twice.
+
+The client that carries the stream is read from `ctx` at every use, never captured: the host hands a window a new one
+after its server restarts (`@opencode/plugin/dist/gui/core.d.ts`, `BaseContext.client` — "read it where you call it"),
+and a subscription belongs to the client it was made on. A bundle with no owner of its own cannot follow `ctx.servers`,
+which is the reactive reading a TUI plugin would use, so the change is noticed wherever the window already touches the
+stream: at setup, on the last frame the old client delivers, and once a replay resolves. The new client is subscribed and
+asked for its log, and the ids this window has already shown survive the move, so the replay that covers the gap does not
+show one problem twice.
+
+One notice, one wording. The resolution failure is the case that forced the rule: activation raises it, and so does the
+TUI when it cannot reach activation, and two sentences for one missing runtime read as two problems. `runtimePlaceholder`
+is the sentence both raise, so the dedupe key — the level and the message — covers the overlap, and a notice whose
+surfaced sentence is prose still carries its `runtime.placeholder` code in the log line (§3.11).
+
+Where 0.2.0 went wrong, and what changed here: the entry read `binary` from the plugin options, but OpenCode hands a
+server-reported TUI entry *no options at all* (`serverTuiPlugins()` in `context.tsx` builds its entries with
+`{ entry, install: false, optional: true }` and no `options`). So the startup check looked for a runtime of its own —
+`VIBE_ACP_PATH`, then `PATH` — and stayed silent whenever the unusable `binary` was the only thing wrong, which is
+exactly what a manual check against OpenCode 2.4.3 with an unresolvable `binary` saw: the placeholder model and its
+reply, and no toast. The entry now reads the plugin's own file, which the server reads too, so both parts judge one
+runtime; and the toast is a notice, so the same sentence reaches the log whether or not a surface exists. The GUI entry
+0.3.x never shipped is the other half of that lesson: a surface is a second entrypoint, and one the host refuses by id
+is a surface that does not exist.
+
+### 3.11 Diagnostics
+
+Every warning and error this plugin raises goes through one sender, `Notifier` (`src/notify.ts`), and is read three
+times: a line in the host's log, which is what a support report starts from and the only reading that survives a TUI
+that was not running; a toast or a system notification on whichever surface is watching (§3.10); and the sink, which is
+how the server part keeps its own log and publishes each notice as it accepts it. The line is `[vibe-agent] <message>`,
+written to stderr, and `Notifier` is the only place that composes the marker — the helpers that word a failure
+(`discovery.failed`, `catalog.empty`, `catalog.failed`, `hostTools.disabled`) return the message alone, so a line cannot
+be logged without it. A notice whose surfaced sentence is prose carries its code separately (`runtime.placeholder`), so
+the toast says what a user has to do and the log still says what to grep for.
+
+`info` is the line and the sink: nothing is wrong, so nothing interrupts a session. A repeat of the same level and
+message is dropped, and the level is part of the key, because the same sentence promoted from a warning to an error is a
+new notice. The notifier never throws: a surface that went away mid-notice, or an emit whose registration was torn down,
+costs the line nothing (§2.4).
+
+The surfaced set is the two levels, at the durations OpenCode's own toasts use: an `error` for 20 s, a `warning` for 8 s.
+What is surfaced is everything the plugin raises — the settings file's ignored entries (§3.12), an option it cannot
+honour, a runtime that is missing or too old, a discovery that failed or found nothing, a catalogue that could not be
+written, the containment opt-in (§3.5), a bridge or skill that could not be registered (§4.6), and a credential refusal
+a session raises (§5). A surface that cannot be reached — an older host, a registration the rpc domain refused — costs
+the toast and not the line, and says so once as `notices.unavailable`.
+
+Where the lines land is the host's business, but it is worth naming for a report. `console.error` from a plugin is the
+server process's stderr, which OpenCode records in its own log directory — `<XDG_DATA_HOME|~/.local/share>/opencode/log`
+on every platform, because OpenCode roots its global directories on XDG (`@opencode/util/dist/global.js:19`, `roots` from
+`global-roots.js`). `VIBE_AGENT_DEBUG=1` adds one line per lifecycle event (ids, reasons and outcomes, never prompt, file
+or credential content), and `--print-logs` on the server shows the same stream live.
+
+### 3.12 Plugin configuration file
+
+The plugin owns one file, `vibe-agent.json`, in OpenCode's global config directory: `$OPENCODE_CONFIG_DIR` when it is
+set, otherwise `<XDG_CONFIG_HOME|~/.config>/opencode` — again XDG on every platform, so a Windows user gets
+`%USERPROFILE%\.config\opencode`, not `%APPDATA%` (`@opencode/util/dist/global-roots.js`; the environment override is
+`process.env.OPENCODE_CONFIG_DIR ?? Path.config`, `packages/util/src/global.ts:79`, so an empty value is a directory and
+not an absent one). A file that is not there is the defaults and says nothing; every user without one is the ordinary
+case. A file that is there and cannot be read is one warning that says so — "could not be read", never "partly
+ignored", because not one entry was judged — since a permission problem must not read as "no settings".
+
+Two settings are read from this file alone: `containment` (§3.5), which relaxes how a Windows child is owned, and
+`allowPayg` (§5), reserved for the billing gate. A cloned project's `opencode.json` can carry plugin options, so a value
+that gives up kill-on-close must not be reachable from a repository. The same key in OpenCode's plugin options is
+ignored, with one warning naming the file to use. Every other option still works from either place, and the file wins —
+it is also what the TUI entrypoint reads, which is what keeps the two parts judging one runtime (§3.10).
+
+The schema is closed and the values are decoded, not probed: `binary` and `bridgeBinary` are non-empty strings, `args` an
+array of non-empty strings, `prestart` a boolean, `containment` `"job"` or `"taskkill"`, `hostTools` `null` or an array
+of host tool names (the same `decideHostTools` activation runs decides it, so a tool Vibe already has is refused here
+too). A key this build does not know, or a value that does not fit its key, is *ignored* and reported in one warning that
+names the file and lists every entry it left out; the rest of the file still applies, and nothing throws. `allowPayg`
+parses and reserves: it changes no behaviour in this release, and setting it earns a warning that says so.
 
 ## 4. Permissions
 
