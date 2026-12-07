@@ -317,57 +317,26 @@ export default Plugin.define({
       yield* Effect.forkScoped(
         ctx.event
           .subscribe({
-            types: [
-              "session.forked",
-              "session.revert.staged",
-              "session.revert.cleared",
-              "session.revert.committed",
-            ],
+            types: [...BRANCH_EVENTS],
           })
           .pipe(
             Stream.runForEach((event) =>
               Effect.promise(async () => {
-                const data = (event as {
-                  type?: string
-                  data?: {
-                    sessionID?: string
-                    parentID?: string
-                    boundary?: { type?: unknown; messageID?: unknown }
-                    to?: unknown
-                    revert?: { messageID?: unknown }
-                  }
-                }).data
-                const type = (event as { type?: string }).type
-                if (data?.sessionID === undefined) return
-                if (type === "session.forked") {
-                  if (
-                    data.parentID === undefined ||
-                    (data.boundary?.type !== "before" && data.boundary?.type !== "through") ||
-                    typeof data.boundary.messageID !== "string"
-                  ) {
-                    return
-                  }
-                  const boundary: ForkBoundary = {
-                    type: data.boundary.type,
-                    messageID: data.boundary.messageID,
-                  }
-                  await sessions.forked({ sessionID: data.sessionID, parentID: data.parentID, boundary })
+                const action = branchEvent(event)
+                if (action === undefined) return
+                if (action.kind === "fork") {
+                  await sessions.forked(action)
                   return
                 }
-                if (type === "session.revert.staged") {
-                  const messageID = data.revert?.messageID
-                  if (typeof messageID === "string") {
-                    sessions.revertStaged({ sessionID: data.sessionID, to: messageID })
-                  }
+                if (action.kind === "revert-staged") {
+                  sessions.revertStaged(action)
                   return
                 }
-                if (type === "session.revert.cleared") {
-                  sessions.revertCleared(data.sessionID)
+                if (action.kind === "revert-cleared") {
+                  sessions.revertCleared(action.sessionID)
                   return
                 }
-                if (type === "session.revert.committed" && typeof data.to === "string") {
-                  await sessions.reverted({ sessionID: data.sessionID, to: data.to })
-                }
+                await sessions.reverted(action)
               }),
             ),
             Effect.catchCause(() => Effect.void),
@@ -720,6 +689,73 @@ export function vetRetry(): (event: { decision: { retry: boolean; delay?: number
     Effect.sync(() => {
       event.decision = { retry: false }
     })
+}
+
+/** The host events native fork/rewind reads. */
+export const BRANCH_EVENTS = [
+  "session.forked",
+  "session.revert.staged",
+  "session.revert.cleared",
+  "session.revert.committed",
+] as const
+
+/** What one branch event asks the session registry to do. */
+export type BranchAction =
+  | {
+      readonly kind: "fork"
+      readonly sessionID: string
+      readonly parentID: string
+      readonly boundary: ForkBoundary
+    }
+  | { readonly kind: "revert-staged"; readonly sessionID: string; readonly to: string }
+  | { readonly kind: "revert-cleared"; readonly sessionID: string }
+  | { readonly kind: "revert-committed"; readonly sessionID: string; readonly to: string }
+
+/**
+ * Decodes one host branch event. OpenCode's payload is the only place the boundary
+ * message id exists — the provider request carries text, not ids — so every field
+ * this reads is checked here, and an event of another shape is ignored rather than
+ * allowed to guess a boundary (§3.4).
+ */
+export function branchEvent(event: unknown): BranchAction | undefined {
+  const record = event as { type?: unknown; data?: unknown } | undefined
+  const type = record?.type
+  const data = record?.data as
+    | {
+        sessionID?: unknown
+        parentID?: unknown
+        boundary?: { type?: unknown; messageID?: unknown }
+        to?: unknown
+        revert?: { messageID?: unknown }
+      }
+    | undefined
+  if (typeof type !== "string" || typeof data?.sessionID !== "string") return undefined
+  switch (type) {
+    case "session.forked": {
+      const boundary = data.boundary
+      if (typeof data.parentID !== "string") return undefined
+      if (boundary?.type !== "before" && boundary?.type !== "through") return undefined
+      if (typeof boundary.messageID !== "string") return undefined
+      return {
+        kind: "fork",
+        sessionID: data.sessionID,
+        parentID: data.parentID,
+        boundary: { type: boundary.type, messageID: boundary.messageID },
+      }
+    }
+    case "session.revert.staged": {
+      const to = data.revert?.messageID
+      return typeof to === "string" ? { kind: "revert-staged", sessionID: data.sessionID, to } : undefined
+    }
+    case "session.revert.cleared":
+      return { kind: "revert-cleared", sessionID: data.sessionID }
+    case "session.revert.committed": {
+      const to = data.to
+      return typeof to === "string" ? { kind: "revert-committed", sessionID: data.sessionID, to } : undefined
+    }
+    default:
+      return undefined
+  }
 }
 
 /** What the host hands a command when it runs: the arguments typed after it, and how to deliver it. */
