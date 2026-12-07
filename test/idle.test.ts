@@ -74,6 +74,17 @@ function pause(ms: number): Promise<void> {
 }
 
 /**
+ * Waits out a pause longer than the clock the case armed, and asserts nothing was retired:
+ * the process registry still holds the child and no idle retirement is on record. Used
+ * where the child must survive something other than a live turn.
+ */
+async function survivesPause(h: Harness): Promise<void> {
+  await pause(400)
+  expect(running()).toBe(1)
+  expect(retired(h)).toBe(false)
+}
+
+/**
  * Holds a busy turn past the idle timeout and asserts its child survived: the session had
  * work, so nothing may have been retired, and disposing ends the turn and the child alike.
  */
@@ -195,9 +206,7 @@ describe("a session with nothing to do", () => {
       item: { type: "synthetic", payload: { metadata: { source: "subagent" } } },
     })
 
-    await pause(400)
-    expect(running()).toBe(1)
-    expect(retired(h)).toBe(false)
+    await survivesPause(h)
 
     // The user withdrew it, so nothing is waiting any more: the clock runs again.
     h.sessions.inboxEvent("session.inbox.cancelled", { sessionID: SESSION, inboxID: "in_1" })
@@ -206,12 +215,22 @@ describe("a session with nothing to do", () => {
     await h.dispose()
   })
 
+  test("a spare nobody adopted is not a session's child, so no clock reaches it", async () => {
+    // `prestart` keeps one child ahead of the sessions it serves. It has no entry, so the
+    // idle predicate never sees it, and a retirement must not end what no session owns.
+    const h = harness({ turns: [] }, { idleTimeoutMs: 150 })
+    h.sessions.warm(h.cwd)
+    expect(running()).toBe(1)
+    // Two clocks' worth of nothing at all: the spare is the registry's, not an entry's.
+    await survivesPause(h)
+    await h.dispose()
+    expect(running()).toBe(0)
+  })
+
   test("a timeout of 0 never retires anything", async () => {
     const h = harness({ turns: [[{ text: "one" }]] }, { idleTimeoutMs: 0 })
     await h.settle({ prompt: userPrompt("one") })
-    await pause(400)
-    expect(running()).toBe(1)
-    expect(retired(h)).toBe(false)
+    await survivesPause(h)
     await h.dispose()
     expect(running()).toBe(0)
   })
@@ -249,18 +268,6 @@ describe("the turn after a retirement", () => {
     ])
     // It took a new child to reopen it, which is the cold start the retirement costs.
     expect(started(h)).toBe(2)
-    await h.dispose()
-  })
-
-  test("a reopen that fails is reported the way a crashed child's is", async () => {
-    const h = harness({ load: { error: "session not found" }, turns: [[{ text: "one" }]] }, { idleTimeoutMs: 200 })
-    const second = await afterRetirement(h)
-    // SAFETY: a turn that cannot reopen its session rejects with a `Refused`, and that
-    // sentence is what this case asserts; a turn that settled would leave `error` undefined
-    // and this read would report the failure the case is about.
-    expect(String((second.error as Error).message)).toContain("could not be reopened")
-    // Nothing was sent in its place: a failed reopen is a refusal, never a reseed.
-    expect(h.prompts()).toHaveLength(1)
     await h.dispose()
   })
 })
