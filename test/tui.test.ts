@@ -162,13 +162,24 @@ describe("the notices the TUI shows", () => {
   }) {
     const shown: ToastOptions[] = []
     const subscribed: string[] = []
+    // What this entry asked the host for, in the order it asked: the subscription has to come
+    // before the replay, or a notice raised while `pending` is being answered is lost.
+    const order: string[] = []
     const handlers = new Map<string, (event: { data?: unknown }) => void>()
     let stopped = 0
     const host: NoticeHost = {
       ui: { toast: { show: (toast) => shown.push(toast) } },
-      client: { rpc: () => ({ pending: options.pending ?? (async () => ({ notices: [] })) }) },
+      client: {
+        rpc: () => ({
+          pending: () => {
+            order.push("pending")
+            return options.pending?.() ?? Promise.resolve({ notices: [] })
+          },
+        }),
+      },
       data: {
         on: (type, handler) => {
+          order.push("subscribe")
           subscribed.push(type)
           handlers.set(type, handler)
           return () => {
@@ -180,6 +191,7 @@ describe("the notices the TUI shows", () => {
     return {
       shown,
       subscribed,
+      order,
       get stopped() {
         return stopped
       },
@@ -203,6 +215,26 @@ describe("the notices the TUI shows", () => {
     expect(rig.shown).toEqual([
       { title: "Vibe Agent", message: "discovery.failed stopped", variant: "error", duration: 20_000 },
     ])
+  })
+
+  test("it subscribes before it asks for the replay, so a notice raised meanwhile is shown once", async () => {
+    // `pending` is answered over the same bus the events arrive on: a server that raises its
+    // first notice while this process is waiting for the log would lose it if the subscription
+    // came after the replay, and show it twice if the replay did not dedupe.
+    let answer: (value: { notices: readonly Notice[] }) => void = () => {}
+    const held = new Promise<{ notices: readonly Notice[] }>((resolve) => {
+      answer = resolve
+    })
+    const rig = surface({ pending: () => held })
+    const started = rig.start()
+    expect(rig.order).toEqual(["subscribe", "pending"])
+
+    const raised = { id: "error-1", level: "error" as const, title: "Vibe Agent", message: "discovery.failed stopped", at: 1 }
+    rig.deliver(raised)
+    // The replay answers with the same notice the event carried: one problem, one toast.
+    answer({ notices: [raised] })
+    await started
+    expect(rig.shown).toEqual([{ title: "Vibe Agent", message: "discovery.failed stopped", variant: "error", duration: 20_000 }])
   })
 
   test("the replay shows what the server raised before this process started", async () => {
