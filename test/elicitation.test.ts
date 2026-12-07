@@ -12,12 +12,15 @@ import type { CreateElicitationRequest, ElicitationSchema } from "@agentclientpr
 
 import { answerOf, mapElicitation } from "../src/acp/elicitation.ts"
 import type { FormBridge, FormCreateInput, FormOutcome } from "../src/acp/forms.ts"
+import { running } from "../src/runtime/process.ts"
 import {
   PASSED_TOOLS,
+  alive,
   conversation,
   finish,
   harness,
   settleTurn,
+  text,
   userPrompt,
   waitFor,
   type LogEntry,
@@ -113,6 +116,17 @@ function formRequest(schema: ElicitationSchema, message = "User input required")
 function toolsOf(entry: LogEntry | undefined): string[] | undefined {
   const tools = entry?.tools
   return Array.isArray(tools) ? tools.map(String) : undefined
+}
+
+/**
+ * The two handshakes of a runtime that refused the unstable capability: the one that carried
+ * it and the one without it. Every refusal case asserts exactly those two facts.
+ */
+function refusalHandshakes(h: ReturnType<typeof harness>): void {
+  const handshakes = h.entries("recv").filter((entry) => entry.method === "initialize")
+  expect(handshakes).toHaveLength(2)
+  expect(handshakes[0]?.capabilities).toMatchObject({ elicitation: { form: {} } })
+  expect(handshakes[1]?.capabilities).not.toHaveProperty("elicitation")
 }
 
 function formOf(mapped: ReturnType<typeof mapElicitation>) {
@@ -505,14 +519,41 @@ describe("elicitation roundtrip", () => {
     await h.ready()
     await h.drive({ prompt: userPrompt("hello"), tools: [QUESTION_TOOL, ...PASSED_TOOLS] })
 
-    const handshakes = h.entries("recv").filter((entry) => entry.method === "initialize")
-    expect(handshakes).toHaveLength(2)
-    expect(handshakes[0]?.capabilities).toMatchObject({ elicitation: { form: {} } })
-    expect(handshakes[1]?.capabilities).not.toHaveProperty("elicitation")
+    refusalHandshakes(h)
     // The session went on to open, and `question` came back to the bridge for it.
     const tools = await waitFor(() => toolsOf(h.entries("mcp-tools")[0]))
     expect(tools).toContain("question")
     await h.dispose()
+  })
+
+  test("a runtime that closes the connection over the capability is replaced, not retried", async () => {
+    // A runtime can refuse the unstable capability and take its connection with it. The
+    // retry then has no reader, so it is asked of a child of its own — without the
+    // capability — instead of writing once more into a dead pipe and failing the turn on it.
+    const forms = new MemoryForms()
+    const h = harness(
+      { rejectElicitation: true, closeOnElicitationReject: true, turns: [[{ text: "ok" }]] },
+      { hostTools: [], forms },
+    )
+    await h.ready()
+    const reply = await h.drive({ prompt: userPrompt("hello"), tools: [QUESTION_TOOL, ...PASSED_TOOLS] })
+    expect(text(reply)).toBe("ok")
+
+    // Two children: the one that refused the capability, and the replacement it forced.
+    const started = h.entries("start")
+    expect(started).toHaveLength(2)
+    expect(h.entries("initialize-rejected")).toHaveLength(1)
+    // The refusal closed the stream, which is why the retry could not travel over it.
+    expect(h.entries("connection-closed")).toHaveLength(1)
+    refusalHandshakes(h)
+
+    // The child that closed its stream is gone rather than left standing beside the
+    // replacement, and the session keeps a way to ask: `question` is back on the bridge.
+    const refused = Number(started[0]?.pid)
+    expect(await waitFor(() => (alive(refused) ? undefined : true))).toBe(true)
+    expect(await waitFor(() => toolsOf(h.entries("mcp-tools")[0]))).toContain("question")
+    await h.dispose()
+    expect(running()).toBe(0)
   })
 
   test("an explicit hostTools list naming question keeps it bridged", async () => {

@@ -135,32 +135,56 @@ interface Connection {
   readonly closed: Promise<void>
 }
 
+/**
+ * One child, the containment it sits in, and the ACP connection over it (§3.1). A client
+ * holds one of these at a time; a handshake that cannot be finished on the child it started
+ * with replaces the whole tree, because a connection never reopens.
+ */
+interface Tree {
+  readonly child: ChildProcess
+  readonly job?: { active(): number | undefined; terminate(): void }
+  readonly connection: Connection
+  /** False once this tree was replaced: its exit and its close belong to a child nobody holds. */
+  listening: boolean
+  /** Set when its connection ended; every request written after that fails on a dead pipe. */
+  ended: boolean
+}
+
 export class AcpClient {
   private readonly errors = new Tail()
-  /** Set synchronously by `start`, before the first request can be awaited. */
-  private connection!: Connection
-  /** The one handler for this child's own exit, registered by the owner. */
+  /** The child this client holds now; `connect` fills it before the first request can be awaited. */
+  private tree!: Tree
+  /** The one handler for the held child's own exit, registered by the owner. */
   private exitHandler?: () => void
   /** What this runtime said it takes; text only until `initialize` says otherwise. */
   private runtime: RuntimeCapabilities = TEXT_ONLY
-
-  private readonly child: ChildProcess
-  private readonly job?: { active(): number | undefined; terminate(): void }
   /**
    * Whether `initialize` advertises form elicitation (§4.7). Settable until the
    * handshake, because the form surface is discovered while the child boots; a
    * runtime that refuses the unstable capability clears it again.
    */
   private elicitation: boolean
+  /**
+   * Whether this client ever put the capability in a handshake. Only that can be refused,
+   * and only a refusal has a retry to give, so a client that never offered it has none.
+   */
+  private offered: boolean
+  /**
+   * Set while `initialize` runs. The handshake is the one request that reads its own
+   * failure and starts over, so the owner is told about a connection that ended under it
+   * once the handshake has decided what that close meant (§3.1, §4.7).
+   */
+  private handshaking = false
+  /** Whether the handshake in flight was answered by the runtime with a refusal. */
+  private refused = false
+  /** What this client was started with; a replacement child is started the same way. */
+  private readonly input: AcpClientInput
 
-  private constructor(
-    child: ChildProcess,
-    job: { active(): number | undefined; terminate(): void } | undefined,
-    elicitation: boolean,
-  ) {
-    this.child = child
-    this.job = job
-    this.elicitation = elicitation
+  private constructor(input: AcpClientInput) {
+    this.input = input
+    this.elicitation = input.elicitation === true
+    this.offered = this.elicitation
+    this.connect()
   }
 
   /**
@@ -169,6 +193,15 @@ export class AcpClient {
    * close ends the child.
    */
   static start(input: AcpClientInput): AcpClient {
+    return new AcpClient(input)
+  }
+
+  /**
+   * Starts one child and wires its streams and callbacks. The only place a child is
+   * created: `restart` runs it again, once the tree it replaced has been proven gone.
+   */
+  private connect(): void {
+    const input = this.input
     const spawned = spawn(
       {
         binary: input.binary,
@@ -181,9 +214,8 @@ export class AcpClient {
       input.seam ?? {},
     )
     const child = spawned.child
-    const client = new AcpClient(child, spawned.job, input.elicitation === true)
     child.stdin?.on("error", () => {})
-    child.stderr?.on("data", (chunk: Buffer) => client.errors.push(chunk.toString("utf8")))
+    child.stderr?.on("data", (chunk: Buffer) => this.errors.push(chunk.toString("utf8")))
 
     const readable = new ReadableStream<Uint8Array>({
       start(controller) {
@@ -246,12 +278,15 @@ export class AcpClient {
         ({ params }) => input.onRetrying?.(params),
       )
 
-    client.connection = app.connect(ndJsonStream(writable, readable)) as unknown as Connection
+    const connection = app.connect(ndJsonStream(writable, readable)) as unknown as Connection
+    const tree: Tree = { child, job: spawned.job, connection, listening: true, ended: false }
+    this.tree = tree
     child.once("exit", () => {
-      // The owner hears about the exit first: its retirement kills whatever the
-      // child left behind, and it is guarded by client identity there.
-      client.exitHandler?.()
-      client.connection.close(new Error("vibe-acp exited"))
+      // The stream is closed first so nothing waits on it, and the owner is told before any
+      // of those rejections is handled: its retirement kills whatever the child left behind,
+      // and it is guarded by client identity there.
+      connection.close(new Error("vibe-acp exited"))
+      this.treeEnded(tree)
     })
     // A runtime can close the ACP stream and stay alive — a denied or closed stdout leaves
     // exactly that — and this connection never reopens: every later request is rejected on
@@ -262,10 +297,19 @@ export class AcpClient {
     // Both signals can fire for one end: the exit handler closes the connection, which
     // resolves `closed`. The handler is guarded by client identity in the owner, so the
     // second call is a no-op, and a discovery client registers none at all.
-    void client.connection.closed.then(() => {
-      client.exitHandler?.()
+    void connection.closed.then(() => {
+      this.treeEnded(tree)
     })
-    return client
+  }
+
+  /** Records that one tree's connection ended, and reports it unless a handshake is reading it. */
+  private treeEnded(tree: Tree): void {
+    tree.ended = true
+    // A tree this client replaced is not the owner's, and one a handshake is reading is
+    // decided there: `initialize` reports the close itself once it knows whether the child
+    // was replaced or abandoned, so the owner never retires a child that is being replaced.
+    if (!tree.listening || this.handshaking) return
+    this.exitHandler?.()
   }
 
   /** Registers the one handler for this child's own exit. */
@@ -278,34 +322,104 @@ export class AcpClient {
     return this.errors.read(cap)
   }
 
+  /**
+   * The handshake, and the one retry an UNSTABLE capability earns (§4.7). Not every runtime's
+   * ACP schema carries `elicitation`, so one can refuse `initialize` outright: the same child
+   * is asked again without the field, and `question` stays on the host-tool bridge (§4.6). A
+   * runtime can also close the connection over it, and a closed connection never reopens
+   * (§3.1) — the retry would be written into a dead pipe, and the turn would fail on it — so
+   * that refusal is answered by a child of its own, without the capability, with the tree it
+   * replaced proven gone first (§3.5).
+   */
   async initialize(): Promise<RuntimeCapabilities> {
+    this.handshaking = true
+    this.refused = false
     let answer: unknown
+    let replaced = false
     try {
-      answer = await this.request("initialize", {
-        protocolVersion: PROTOCOL_VERSION,
-        // No fs and no terminal: Vibe reaches the workspace only through its own
-        // contained tools (ARCHITECTURE §3.1). Form elicitation is advertised only
-        // when this activation has OpenCode's own form surface to show it in
-        // (§4.7), so Vibe's `ask_user_question` is enabled without a second UI.
-        clientCapabilities: this.elicitation ? { elicitation: { form: {} } } : {},
-        clientInfo: CLIENT_INFO,
-      })
-    } catch (error) {
-      // `elicitation` is UNSTABLE in ACP: a runtime whose schema does not carry it
-      // can refuse the handshake outright. One retry without it keeps the session
-      // usable — `question` stays on the host-tool bridge (§4.6) — instead of
-      // failing an activation over a capability this runtime never heard of.
-      if (!this.elicitation) throw error
-      this.elicitation = false
-      answer = await this.request("initialize", {
-        protocolVersion: PROTOCOL_VERSION,
-        clientCapabilities: {},
-        clientInfo: CLIENT_INFO,
-      })
+      for (;;) {
+        const advertised = this.elicitation
+        try {
+          answer = await this.request("initialize", {
+            protocolVersion: PROTOCOL_VERSION,
+            // No fs and no terminal: Vibe reaches the workspace only through its own
+            // contained tools (ARCHITECTURE §3.1). Form elicitation is advertised only
+            // when this activation has OpenCode's own form surface to show it in
+            // (§4.7), so Vibe's `ask_user_question` is enabled without a second UI.
+            clientCapabilities: advertised ? { elicitation: { form: {} } } : {},
+            clientInfo: CLIENT_INFO,
+          })
+          break
+        } catch (error) {
+          if (advertised) {
+            this.elicitation = false
+            // Only the runtime's own answer can be a refusal, and only a refusal is worth
+            // another child: a transport failure is a child that ended, which the owner
+            // retires and the next turn replaces (§3.1).
+            this.refused = typeof (error as { code?: unknown }).code === "number"
+          }
+          // A refusal that left the connection open is retried on the same child; one that
+          // ended it is a different answer, because a connection never reopens (§3.1).
+          const ended = this.refused && !replaced && (await this.endedUnder())
+          if (!ended) {
+            if (!advertised) throw error
+            continue
+          }
+          replaced = true
+          await this.restart()
+        }
+      }
+    } finally {
+      this.handshaking = false
+      // Whatever the handshake could not answer reaches the owner now, once: a child that
+      // was replaced is not reported, because it was replaced rather than abandoned.
+      if (this.tree.ended) this.exitHandler?.()
     }
     // The runtime's own answer decides what a prompt may carry (ARCHITECTURE §3.2).
     this.runtime = capabilitiesOf(answer)
     return this.runtime
+  }
+
+  /**
+   * Whether the connection under this client has ended. A close that is already under way is
+   * given one turn of the event loop to be seen: the request it rejects and the `closed`
+   * promise it resolves come from the same event, and the promise is delivered second, so a
+   * rejection can be read while the close that caused it is still unrecorded.
+   */
+  private async endedUnder(): Promise<boolean> {
+    if (this.tree.ended) return true
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, 0)
+      timer.unref?.()
+    })
+    return this.tree.ended
+  }
+
+  /**
+   * Ends the tree this client holds and starts one in its place, without the elicitation
+   * capability. The close is bounded by `stop`, and a tree that cannot be proven gone refuses
+   * the replacement instead of standing beside it (§3.5): containment is the one thing a
+   * handshake retry may not soften.
+   */
+  private async restart(): Promise<void> {
+    const previous = this.tree
+    previous.listening = false
+    try {
+      previous.connection.close(new Error("vibe-acp was replaced after refusing the handshake"))
+    } catch {
+      // Already closed.
+    }
+    const teardown = await stop(previous.child)
+    if (!teardown.confirmed) {
+      throw new Error(
+        sanitize(
+          "vibe-acp: the child that refused the elicitation capability could not be confirmed gone " +
+            `(${teardown.note ?? "the teardown reported no confirmation"}), so no replacement is started beside it.`,
+          600,
+        ),
+      )
+    }
+    this.connect()
   }
 
   /**
@@ -315,6 +429,9 @@ export class AcpClient {
    */
   advertiseElicitation(on: boolean): void {
     this.elicitation = on
+    // Offering the capability is what a runtime can refuse, and the fallback is for a
+    // refusal: a client that never put it in a handshake has no refund to ask for.
+    if (on) this.offered = true
   }
 
   /** Whether this child's `initialize` advertised `elicitation.form` (§4.7). */
@@ -365,7 +482,7 @@ export class AcpClient {
   async cancel(sessionId: string): Promise<void> {
     if (!sessionId) return
     try {
-      await this.connection.agent.notify("session/cancel", { sessionId })
+      await this.tree.connection.agent.notify("session/cancel", { sessionId })
     } catch {
       // A cancelled turn is already being torn down; a failed notice changes
       // nothing about the teardown that follows.
@@ -379,7 +496,7 @@ export class AcpClient {
    * this is exactly `1` (ARCHITECTURE §3.5).
    */
   members(): number | undefined {
-    return this.job?.active()
+    return this.tree.job?.active()
   }
 
   /**
@@ -388,11 +505,11 @@ export class AcpClient {
    * respawns and `session/load`s.
    */
   terminate(): void {
-    if (this.job) {
-      this.job.terminate()
+    if (this.tree.job) {
+      this.tree.job.terminate()
       return
     }
-    const pid = this.child.pid
+    const pid = this.tree.child.pid
     if (pid === undefined) return
     try {
       process.kill(-pid, "SIGKILL")
@@ -404,16 +521,16 @@ export class AcpClient {
   /** Closes the connection and the child's whole tree. Bounded by `stop`. */
   async close(): Promise<Teardown> {
     try {
-      this.connection.close()
+      this.tree.connection.close()
     } catch {
       // Already closed.
     }
-    return stop(this.child)
+    return stop(this.tree.child)
   }
 
   private async request<Response = unknown, Params = unknown>(method: string, params: Params): Promise<Response> {
     try {
-      return await this.connection.agent.request<Response, Params>(method, params)
+      return await this.tree.connection.agent.request<Response, Params>(method, params)
     } catch (error) {
       throw translate(method, error, this.stderr())
     }

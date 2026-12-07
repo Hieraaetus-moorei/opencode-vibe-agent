@@ -478,6 +478,12 @@ interface Script {
    * as a runtime that does not know the unstable ACP capability does.
    */
   readonly rejectElicitation?: boolean
+  /**
+   * Hang up right after refusing the capability: the refusal is the last thing this
+   * runtime writes and the process ends with it, as a runtime that closes the connection
+   * over a handshake field it does not know does. Anything written after it has no reader.
+   */
+  readonly closeOnElicitationReject?: boolean
   readonly turns?: ReadonlyArray<ReadonlyArray<Step>>
 }
 
@@ -1079,6 +1085,12 @@ async function handle(line: string): Promise<void> {
       if (script.rejectElicitation === true && advertised !== undefined) {
         log({ ev: "initialize-rejected", reason: "unknown capability elicitation" })
         send({ id, error: { code: -32602, message: "Invalid params: unknown capability `elicitation`" } })
+        if (script.closeOnElicitationReject === true) {
+          // The pipe goes with the capability: the refusal is the last thing written here,
+          // so a retry issued afterwards is answered by nobody.
+          log({ ev: "connection-closed", reason: "initialize rejected over elicitation" })
+          process.exit(0)
+        }
         return
       }
       send({

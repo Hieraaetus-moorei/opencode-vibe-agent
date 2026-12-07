@@ -553,7 +553,10 @@ service belonging to another process would write the form into a database this s
 is a logged `elicitation.disabled` and no capability. The question is asked for while the child boots, after the spawn
 and before the handshake, so discovery never delays the runtime's cold start (§3.1); until the handshake there is
 nothing to ask. `elicitation` is an UNSTABLE ACP capability, so a runtime that refuses the handshake over it is retried
-once without it, and that session keeps `question` on the host-tool bridge.
+once without it, and that session keeps `question` on the host-tool bridge. A runtime can also close the connection
+over it, and a connection never reopens (§3.1): the retry is then asked of a child of its own, without the capability,
+after the refused tree has been proven gone (§3.5) — a retry written into a dead pipe would fail the turn over a
+capability the session can live without.
 
 The surface is settled per child, not per activation (§2.4). A missing service, a service that went away, and a
 runtime that refused the capability all end in the same place: no `elicitation.form` in that handshake, `question`
