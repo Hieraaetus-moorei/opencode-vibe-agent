@@ -12,7 +12,16 @@ import type { CreateElicitationRequest, ElicitationSchema } from "@agentclientpr
 
 import { answerOf, mapElicitation } from "../src/acp/elicitation.ts"
 import type { FormBridge, FormCreateInput, FormOutcome } from "../src/acp/forms.ts"
-import { PASSED_TOOLS, conversation, harness, userPrompt, waitFor, type LogEntry } from "./lib/harness.ts"
+import {
+  PASSED_TOOLS,
+  conversation,
+  finish,
+  harness,
+  settleTurn,
+  userPrompt,
+  waitFor,
+  type LogEntry,
+} from "./lib/harness.ts"
 
 const QUESTION_TOOL: LanguageModelV3FunctionTool = {
   type: "function",
@@ -66,7 +75,12 @@ class MemoryForms implements FormBridge {
   }
 
   async cancel(input: { readonly sessionID: string; readonly formID: string; readonly message?: string }): Promise<void> {
-    this.cancelled.push(input.formID)
+    // The host settles the form when it is cancelled and the wait hears it, which is the
+    // event the real bridge subscribes to. A second cancel for a form already settled is
+    // a no-op there, so it is one here: `cancelElicitations` and the wait's own cancel
+    // path both reach a form a fenced turn left open.
+    if (!this.cancelled.includes(input.formID)) this.cancelled.push(input.formID)
+    this.settle(input.formID, { status: "cancelled" })
   }
 
   answer(formID: string, answer: Record<string, string | number | boolean | string[]>): void {
@@ -538,6 +552,69 @@ describe("elicitation roundtrip", () => {
     expect(offered).toContain("question")
     expect(h.events.some((event) => event.event === "elicitation.disabled")).toBe(true)
     expect(h.entries("recv").filter((entry) => entry.method === "initialize")).toHaveLength(2)
+    await h.dispose()
+  })
+})
+
+// A form nobody will answer any more must not stay in the dock (ARCHITECTURE §4.7): the
+// turn was fenced, the plugin was disposed, or the child that asked is gone. Each of
+// those ends with the form cancelled in the host and this plugin's own wait settled,
+// instead of holding a request that has no reader.
+describe("elicitation cancellation", () => {
+  /** One question left open, with the harness that holds it. */
+  async function openQuestion() {
+    const forms = new MemoryForms()
+    const h = harness({ turns: [[{ elicitation: {} }, { text: "late" }]] }, { forms })
+    const turn = settleTurn(h.sessions, { prompt: userPrompt("ask me") })
+    const created = await waitFor(() => forms.created[0])
+    return { forms, h, turn, created }
+  }
+
+  test("an aborted turn cancels the question it left open", async () => {
+    const forms = new MemoryForms()
+    const h = harness({ turns: [[{ elicitation: {} }, { text: "late" }]] }, { forms })
+    const abort = new AbortController()
+    const turn = settleTurn(h.sessions, { prompt: userPrompt("ask me"), signal: abort.signal })
+    const created = await waitFor(() => forms.created[0])
+
+    abort.abort()
+    const result = await turn
+
+    expect(finish(result.parts)?.finishReason.raw).toBe("cancelled")
+    expect(forms.cancelled).toContain(created.id)
+    // Answered on the wire as well, so Vibe's request is not left parked on a question
+    // the user is no longer looking at.
+    expect(h.entries("elicitation-answer")[0]?.answer).toEqual({ action: "cancel" })
+    await h.dispose()
+  })
+
+  test("disposing the plugin cancels the question it left open", async () => {
+    const { forms, h, created } = await openQuestion()
+
+    await h.dispose()
+
+    expect(forms.cancelled).toContain(created.id)
+    expect(
+      h.events.some((event) => event.event === "elicitation.ended" && event.data?.reason === "cancelled"),
+    ).toBe(true)
+  })
+
+  test("a child that dies with a question open cancels it", async () => {
+    const { forms, h, turn, created } = await openQuestion()
+    const child = await waitFor(() => h.entries("start")[0])
+
+    process.kill(Number(child.pid))
+    const result = await turn
+
+    // The child that asked is gone, so the turn fails — and the question it left behind
+    // is cancelled rather than waiting for an answer nothing can deliver.
+    expect(result.error).toBeDefined()
+    await waitFor(() => (forms.cancelled.includes(created.id) ? true : undefined))
+    // The connection the question was asked over is what ends its wait, so the form is
+    // cancelled and the request behind it is settled by that close, not left pending.
+    expect(h.events.some((event) => event.event === "elicitation.ended" && event.data?.reason === "aborted")).toBe(
+      true,
+    )
     await h.dispose()
   })
 })

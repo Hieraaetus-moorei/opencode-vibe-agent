@@ -3219,6 +3219,11 @@ export class Sessions {
     // A fenced step abandons its parks: the parked call is failed closed and
     // any late native result is discarded.
     this.abandonParks(live.sessionID, `fenced: ${reason}`)
+    // And its questions: nobody is looking at a form this turn opened, so it is cancelled
+    // in the host — which settles the wait and answers Vibe `cancel` while its child is
+    // still there to hear it. Left to the settle bound below, the answer would be lost:
+    // the child is retired at that point, and a dead pipe delivers nothing (§4.7).
+    await this.cancelElicitations(live.sessionID)
     await this.joinFibers(live)
     const entry = this.entryOf(live)
     const client = entry?.child

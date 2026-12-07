@@ -597,7 +597,10 @@ is not one, and OpenCode's own docks omit an empty selection rather than send it
 The wait is bounded at thirty minutes (`elicitationTimeoutMs` for tests). That is a bound a person can answer a
 question within, not a deadline: no shorter timer in this plugin may end a parked question, the same rule §4.6 states
 for a parked host-tool call. A bound expiry cancels the form rather than leaving a question nobody is waiting for, and
-pending forms are cancelled when the session is deleted or the plugin is disposed.
+so does every end of the turn that opened it: a fenced turn cancels its pending forms before it tells Vibe to cancel,
+which settles the wait and answers `cancel` while the child can still hear it, and the session being deleted and the
+plugin being disposed cancel them the same way. A child whose connection ends takes its open question with it — the
+request's own abort cancels the form — so a runtime that dies mid-question leaves no form in the dock.
 
 Because the native tool then exists for that session, its host `question` is not advertised through the bridge: two
 paths for one user answer would make the model choose between OpenCode's dock and a 60 s-bound MCP copy. This applies
