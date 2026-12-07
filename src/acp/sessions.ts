@@ -71,6 +71,7 @@ import {
   renderUser,
   seedEndsWith,
   transcript,
+  type BranchHistoryMessage,
   type ImageBlock,
 } from "../model/prompt.ts"
 import {
@@ -128,12 +129,14 @@ export type DirectorySource = (sessionID: string) => Promise<string>
  * and one from another provider is history Vibe never saw even when the user messages
  * still extend what it delivered.
  */
-export interface HistoryMessage {
+export interface HistoryMessage extends BranchHistoryMessage {
   readonly id: string
-  readonly type: string
   readonly model?: { readonly providerID: string }
-  /** The stored content, rendered when the message is another provider's turn (§3.4). */
-  readonly content?: unknown
+}
+
+/** A request message the host may have stamped with the id of the message it stored. */
+interface IdentifiedMessage {
+  readonly id?: string
 }
 
 /** The visible history of an OpenCode session, as the host reports it. */
@@ -541,7 +544,7 @@ interface Plan {
    */
   readonly seed: () => string
   /** The foreign turns this prompt renders before the new user input, when it catches up. */
-  readonly catchUp?: CatchUp
+  readonly catchUp: CatchUp | undefined
   /** The foreign assistant ids the seed carries, recorded once Vibe accepts it. */
   readonly foreign: ReadonlyArray<string>
   /** Every user message of this request, which becomes the new `seen`. */
@@ -601,23 +604,38 @@ function extendsDelivered(seen: Seen | undefined, keys: ReadonlyArray<string>): 
   return hash(keys.slice(0, seen.count)) === seen.hash
 }
 
+/** Whether `message` is an answer another provider wrote, which this session never saw. */
+function isForeignAnswer(message: HistoryMessage): boolean {
+  return (
+    message.type === "assistant" &&
+    message.model?.providerID !== PROVIDER_ID &&
+    renderBranchHistory([message]).length > 0
+  )
+}
+
+/** Whether `message` is an answer this Vibe session wrote itself. */
+function isOwnAnswer(message: HistoryMessage): boolean {
+  return message.type === "assistant" && message.model?.providerID === PROVIDER_ID
+}
+
 /**
  * The assistant message ids another provider produced (§3.4), in history order. An
- * assistant message carries its producing model, so this is the only signal that tells
- * a Vibe-written answer from one Vibe has never seen — the user-message lineage cannot:
- * a provider switch that adds an answer and a tool round leaves that sequence unchanged.
+ * assistant message carries its producing model, so this is the only signal that tells a
+ * Vibe-written answer from one Vibe has never seen — the user-message lineage cannot: a
+ * provider switch that adds an answer and a tool round leaves that sequence unchanged.
+ *
+ * An answer with nothing to read — a reasoning part alone — is not history to deliver:
+ * counting it would re-seed a session on every turn over a turn Vibe could never take.
  */
-function foreignOf(history: ReadonlyArray<HistoryMessage>): string[] {
+function foreignOf(messages: Iterable<HistoryMessage>): string[] {
   const ids: string[] = []
-  for (const message of history) {
-    if (message.type !== "assistant") continue
-    if (message.model?.providerID === PROVIDER_ID) continue
-    ids.push(message.id)
+  for (const message of messages) {
+    if (isForeignAnswer(message)) ids.push(message.id)
   }
   return ids
 }
 
-/** Whether every foreign assistant in `current` was part of what the Vibe session seeded. */
+/** Whether every foreign assistant in `current` was part of what the Vibe session delivered. */
 function seededForeign(stored: ReadonlyArray<string> | undefined, current: ReadonlyArray<string>): boolean {
   if (current.length === 0) return true
   if (stored === undefined) return false
@@ -629,13 +647,40 @@ function seededForeign(stored: ReadonlyArray<string> | undefined, current: Reado
 interface CatchUp {
   readonly text: string
   readonly foreign: string[]
+  /** How many of the request's user messages the catch-up carried, in history order. */
+  readonly users: number
+}
+
+/** The user messages of a history, rendered as the request prompt renders them. */
+function renderedUsersOf(history: ReadonlyArray<HistoryMessage>): Array<string | undefined> {
+  const users: Array<string | undefined> = []
+  for (const message of history) {
+    if (message.type === "user") users.push(renderUser(message))
+  }
+  return users
+}
+
+/** The index of the `delivered`-th user message of a history, or `-1`. */
+function deliveredUserAt(history: ReadonlyArray<HistoryMessage>, delivered: number): number {
+  let users = 0
+  for (let index = 0; index < history.length; index += 1) {
+    if (history[index]!.type !== "user") continue
+    users += 1
+    if (users === delivered) return index
+  }
+  return -1
 }
 
 /**
- * The history Vibe did not receive, from the message after the last user message it
- * delivered through the one before the request's new user message (§3.4). A seed or a
- * replay that cannot be lined up with the visible users answers undefined: the caller
- * then falls back to a seed instead of inventing a boundary.
+ * The history this Vibe session did not receive: everything after the last user message
+ * it delivered, rendered for one catch-up prompt (§3.4). The request's own new message is
+ * left out — it is the prompt's tail — and the caller records only the ids this returns.
+ *
+ * The visible users are what the boundary is proven against: every user message of the
+ * history must render as the request renders it, in order. Anything else — an edit, a
+ * revert, a fork, a compaction that dropped messages, a history the context no longer
+ * reaches back to — answers undefined, and the caller falls back to the seed §3.4 already
+ * describes instead of inventing a boundary.
  */
 function catchUpOf(
   history: ReadonlyArray<HistoryMessage>,
@@ -643,45 +688,63 @@ function catchUpOf(
   visibleUsers: ReadonlyArray<string>,
 ): CatchUp | undefined {
   if (delivered <= 0 || visibleUsers.length === 0) return undefined
-  const historyUsers = history.reduce((count, message) => count + (message.type === "user" ? 1 : 0), 0)
-  if (historyUsers !== visibleUsers.length) return undefined
-  const last = history[history.length - 1]
-  if (last?.type !== "user") return undefined
-  const renderedLast = renderUser(last.content)
-  if (renderedLast === undefined || renderedLast !== visibleUsers[visibleUsers.length - 1]) return undefined
-  let users = 0
-  let lastDelivered = -1
-  for (let index = 0; index < history.length; index += 1) {
-    if (history[index]!.type !== "user") continue
-    users += 1
-    if (users === delivered) {
-      lastDelivered = index
-      break
-    }
+  const rendered = renderedUsersOf(history)
+  // The request may carry messages the host's context has not stored yet, never the
+  // other way round: a history that reaches further is one this prompt cannot carry.
+  if (rendered.length === 0 || rendered.length > visibleUsers.length) return undefined
+  for (let index = 0; index < rendered.length; index += 1) {
+    if (rendered[index] !== visibleUsers[index]) return undefined
   }
+  const lastDelivered = deliveredUserAt(history, delivered)
   if (lastDelivered < 0) return undefined
-  // A reply Vibe wrote itself is already in its session; the next missing turn starts
-  // at the first message that is not one of its own answers.
+  // A reply Vibe wrote itself is already in its session; the delta starts at the first
+  // turn it did not write.
   let start = lastDelivered + 1
-  while (start < history.length - 1) {
-    const message = history[start]!
-    if (message.type === "assistant" && message.model?.providerID === PROVIDER_ID) {
-      start += 1
-      continue
-    }
-    break
-  }
-  const segment = history.slice(start, -1)
-  if (segment.length === 0) return undefined
-  const rendered = segment.filter(
-    (message) => message.type !== "assistant" || renderBranchHistory([message]).length > 0,
-  )
-  const foreign = rendered
-    .filter((message) => message.type === "assistant" && message.model?.providerID !== PROVIDER_ID)
-    .map((message) => message.id)
+  while (start < history.length && isOwnAnswer(history[start]!)) start += 1
+  // The request's new message is the prompt's tail: the delta ends before it. A history
+  // that has not stored it yet already ends before it.
+  const trailing = rendered.length === visibleUsers.length && history[history.length - 1]?.type === "user" ? 1 : 0
+  const segment = history.slice(start, history.length - trailing)
+  const foreign = foreignOf(segment)
   if (foreign.length === 0) return undefined
-  const text = renderBranchHistory(rendered)
-  return text.length === 0 ? undefined : { text, foreign }
+  const text = renderBranchHistory(segment)
+  if (text.length === 0) return undefined
+  return { text, foreign, users: rendered.length - trailing }
+}
+
+/**
+ * The foreign assistant ids a seed carried (§3.4). A seed renders the whole request
+ * prompt, whose last message is the user's own: an answer stored after that message is
+ * not in it, so it stays undelivered and travels as the next turn's catch-up.
+ *
+ * When the host's request messages carry their stored ids, only the ids this plugin can
+ * see in both are recorded — a message the request no longer renders was never delivered,
+ * whatever the context still lists.
+ */
+function seedCarried(history: ReadonlyArray<HistoryMessage>, promptIds: ReadonlySet<string>): string[] {
+  const last = lastUserAt(history)
+  if (last < 0) return []
+  const carried = foreignOf(history.slice(0, last + 1))
+  return promptIds.size === 0 ? carried : carried.filter((id) => promptIds.has(id))
+}
+
+/**
+ * What one turn sends: the seed of a new session, the user messages Vibe has not received,
+ * or a catch-up prompt with those messages after it (§3.4).
+ */
+function promptText(plan: Plan, undelivered: ReadonlyArray<string>, tail: ReadonlyArray<string>): string {
+  if (plan.seedSession) return plan.seed()
+  if (plan.catchUp === undefined) return followUp(undelivered)
+  const caught = followUp(tail)
+  return caught.length === 0 ? plan.catchUp.text : `${plan.catchUp.text}\n\n${caught}`
+}
+
+/** The index of the last user message of a history, or `-1`. */
+function lastUserAt(history: ReadonlyArray<HistoryMessage>): number {
+  for (let index = history.length - 1; index >= 0; index -= 1) {
+    if (history[index]!.type === "user") return index
+  }
+  return -1
 }
 
 /** Why a request was refused before it could act; every one is a fail-closed path. */
@@ -1103,41 +1166,38 @@ export class Sessions {
     // What Vibe missed can often be caught up in the session it still has: the other
     // provider's turns after the last user message Vibe received, rendered before the
     // new input. A fresh session has nothing to catch up with, so it seeds instead.
-    const catchUp =
+    const missed =
       !unverified && entry.vibeSessionId !== undefined && fresh
         ? catchUpOf(history, entry.seen?.count ?? 0, visible.users)
         : undefined
+    // A command prompt must open with the command for Vibe to run it (§3.2), so a delta
+    // cannot carry one. That command is answered alone and the turns stay undelivered,
+    // which is what keeps a delta Vibe never read out of the record.
+    const held = missed !== undefined && commandPrompt(visible.users.slice(missed.users)) !== undefined
+    const catchUp = missed !== undefined && !held ? missed : undefined
+    // A held delta is neither a catch-up nor a reason to reseed: the command adds no
+    // message to Vibe's history, so the session is still the one to catch up in.
     const restart =
       !unverified &&
       entry.vibeSessionId !== undefined &&
       catchUp === undefined &&
-      (fresh || !extendsDelivered(entry.seen, visible.keys))
+      ((fresh && !held) || !extendsDelivered(entry.seen, visible.keys))
     const seedSession = !unverified && (entry.vibeSessionId === undefined || restart)
-    // Only the assistant ids the prompt actually carries may be recorded as delivered:
-    // the host's active context can hold a message the request no longer renders.
+    // Only the turns the prompt actually carries may be recorded as delivered: a seed
+    // renders what the request holds, a catch-up renders the segment it measured.
     const promptIds = new Set<string>()
     for (const message of input.prompt) {
-      const id = (message as { readonly id?: unknown }).id
-      if (typeof id === "string") promptIds.add(id)
+      // SAFETY: a request message is the stored message plus metadata, so it carries the
+      // id OpenCode read it from whenever it carries one at all.
+      const id = (message as IdentifiedMessage).id
+      if (id !== undefined) promptIds.add(id)
     }
-    const renderedForeign = new Set(
-      history
-        .filter(
-          (message) =>
-            message.type === "assistant" &&
-            message.model?.providerID !== PROVIDER_ID &&
-            renderBranchHistory([message]).length > 0,
-        )
-        .map((message) => message.id),
-    )
-    const carried = seedSession
-      ? foreign.filter((id) => promptIds.has(id) && renderedForeign.has(id))
-      : (catchUp?.foreign ?? [])
+    const carried = seedSession ? seedCarried(history, promptIds) : (catchUp?.foreign ?? [])
     const plan: Plan = {
       seedSession,
       restart,
       seed: () => transcript(input.prompt, sources(entry.trust), this.seedNote()).seed,
-      ...(catchUp === undefined ? {} : { catchUp }),
+      catchUp,
       foreign: carried,
       all: visible.users,
       images: visible.userImages,
@@ -1589,14 +1649,10 @@ export class Sessions {
       // the delivered count after that plan was made.
       const delivered = entry.seen?.count ?? 0
       const undelivered = plan.all.slice(delivered)
-      // A catch-up prompt carries the turns Vibe missed and then only the request's
-      // new user message; the undelivered users before it are already in the catch-up.
-      const tail = plan.catchUp === undefined ? undelivered : undelivered.slice(-1)
-      const text = plan.seedSession
-        ? plan.seed()
-        : plan.catchUp === undefined
-          ? followUp(undelivered)
-          : `${plan.catchUp.text}\n\n${followUp(tail)}`
+      // A catch-up prompt carries the turns Vibe missed and then the user messages it has
+      // not received; the delta already holds the ones before its own tail.
+      const tail = plan.catchUp === undefined ? undelivered : plan.all.slice(plan.catchUp.users)
+      const text = promptText(plan, undelivered, tail)
       // The images of exactly the messages this prompt delivers, and only when the
       // runtime advertised that it takes them (ARCHITECTURE §3.2). It is the same
       // slice as the text above: a new session carries the images of the messages that
@@ -1612,7 +1668,7 @@ export class Sessions {
         !client.capabilities.image || command !== undefined
           ? []
           : plan.images
-              .slice(plan.catchUp === undefined ? delivered : -1)
+              .slice(plan.catchUp === undefined ? delivered : plan.catchUp.users)
               .flat()
               .slice(0, MAX_IMAGES_PER_PROMPT)
       if (text.length === 0) {

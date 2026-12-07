@@ -334,74 +334,111 @@ export function followUp(users: ReadonlyArray<string>): string {
   return commandPrompt(users) ?? users.join("\n")
 }
 
-/** One stored history message, as `ctx.session.context` reports it (§3.4). */
+/**
+ * One stored history message, in the shapes `ctx.session.context` reports
+ * (`SessionMessage.User`, `SessionMessage.Assistant`): a user message keeps its text and
+ * attachments as fields, an assistant message its parts as `content` (§3.4).
+ */
 export interface BranchHistoryMessage {
+  /** `user`, `assistant`, or a tool result the host stored on its own. */
   readonly type: string
+  /** A user message's own text, which is what the prompt renders for it. */
+  readonly text?: string
+  /** A user message's attachments, of which the render keeps only the media type. */
+  readonly files?: ReadonlyArray<StoredAttachment>
+  /** An assistant message's text, reasoning and tool parts. */
   readonly content?: unknown
 }
 
-/** The tool part of a stored assistant message: its call and settled result. */
-interface StoredToolPart {
-  readonly id?: unknown
-  readonly name?: unknown
-  readonly state?: {
-    readonly status?: unknown
-    readonly input?: unknown
-    readonly content?: unknown
-    readonly error?: unknown
-    readonly metadata?: unknown
-  }
+/** One attachment of a stored user message; only its media type reaches the render. */
+interface StoredAttachment {
+  readonly mime?: string
+}
+
+/** One part of a stored assistant message, as `SessionMessage.AssistantContent` models it. */
+interface StoredPart {
+  readonly type?: string
+  readonly id?: string
+  readonly name?: string
+  readonly state?: StoredToolState
+}
+
+/** What one stored tool call was given, and the result it settled to. */
+interface StoredToolState {
+  readonly status?: string
+  readonly input?: unknown
+  readonly content?: unknown
+  readonly error?: unknown
 }
 
 /**
- * The text of one stored assistant message, as `transcript` renders one: its text, and
- * every tool call with the input and settled result the other provider produced. A
- * reasoning part stays out — it is the model's own, not history the next model reads.
+ * The lines of one stored assistant message, rendered as `transcript` renders the same
+ * turn: its text, then every tool call with the input and settled result the other
+ * provider produced. A reasoning part stays out — it is the model's own, not history the
+ * next model reads.
  */
-function assistantHistoryLines(content: unknown): string[] {
-  if (typeof content === "string") return textOf(content)
-  if (!Array.isArray(content)) return []
+function assistantHistoryLines(content: BranchHistoryMessage["content"]): string[] {
+  if (!Array.isArray(content)) return textOf(content)
   const lines: string[] = []
-  for (const part of content as ReadonlyArray<Record<string, unknown>>) {
-    if (part.type === "tool") {
-      const tool = part as StoredToolPart
-      const id = String(tool.id ?? "")
-      const name = String(tool.name ?? "")
-      lines.push(`<tool-call id="${id}" name="${name}">`, json(tool.state?.input ?? {}), "</tool-call>")
-      const status = tool.state?.status
-      if (status === "completed" || status === "error") {
-        const body = status === "completed" ? (tool.state?.content ?? tool.state?.metadata ?? {}) : (tool.state?.error ?? {})
-        lines.push(`<tool-result id="${id}" name="${name}" status="${status}">`, json(body), "</tool-result>")
-      }
+  // SAFETY: the context read reports the parts `SessionMessage.Assistant` stores, and a
+  // part this render does not know carries nothing rather than raising.
+  for (const part of content as ReadonlyArray<StoredPart>) {
+    if (part.type !== "tool") {
+      lines.push(...textOf([part]))
       continue
     }
-    if (part.type === "media") {
-      const media = part.media as { readonly mediaType?: unknown } | undefined
-      lines.push(`[attachment: ${String(media?.mediaType ?? "unknown")}]`)
-      continue
+    const id = String(part.id ?? "")
+    const name = String(part.name ?? "")
+    lines.push(`<tool-call id="${id}" name="${name}">`, json(part.state?.input ?? {}), "</tool-call>")
+    // Only a settled round is history: a call still running has no result to carry.
+    const status = part.state?.status
+    if (status === "completed" || status === "error") {
+      const body = status === "completed" ? (part.state?.content ?? {}) : (part.state?.error ?? {})
+      lines.push(`<tool-result id="${id}" name="${name}">`, json(body), "</tool-result>")
     }
-    lines.push(...textOf([part]))
   }
   return lines
+}
+
+/**
+ * The lines of one stored user message: its text, then a label per attachment, which is
+ * what `transcript` renders for the same message in the request prompt. An empty text
+ * carries nothing of its own, so a message that is only an attachment is its label.
+ */
+function userHistoryLines(message: BranchHistoryMessage): string[] {
+  const lines: string[] = []
+  if (message.text !== undefined && message.text.length > 0) lines.push(message.text)
+  for (const file of message.files ?? []) lines.push(`[attachment: ${file.mime ?? "unknown"}]`)
+  return lines
+}
+
+/**
+ * One stored user message rendered exactly as `transcript` renders it. The context read
+ * returns OpenCode's own stored messages, whose shapes differ from the provider prompt,
+ * so this is the one render both sides share: the catch-up's boundary compares them.
+ */
+export function renderUser(message: BranchHistoryMessage): string | undefined {
+  const lines = userHistoryLines(message)
+  return lines.length === 0 ? undefined : block("user", lines)
 }
 
 /**
  * Renders the turns another provider produced for the existing Vibe session, so a
  * catch-up prompt carries their text, tool calls and results before the user's next
  * message (§3.4). The blocks are the ones `transcript` uses; the result is prompt text,
- * not a seed, so it carries no transcript wrapper or system block.
+ * not a seed, so it carries no transcript wrapper and no system block.
  */
 export function renderBranchHistory(messages: ReadonlyArray<BranchHistoryMessage>): string {
   const blocks: string[] = []
   for (const message of messages) {
+    if (message.type === "user") {
+      const rendered = renderUser(message)
+      if (rendered !== undefined) blocks.push(rendered)
+      continue
+    }
     if (message.type === "assistant") {
       const lines = assistantHistoryLines(message.content)
       if (lines.length > 0) blocks.push(block("assistant", lines))
-      continue
-    }
-    if (message.type === "user") {
-      const lines = textOf(message.content)
-      if (lines.length > 0) blocks.push(block("user", lines))
       continue
     }
     if (message.type === "tool") {
@@ -410,16 +447,6 @@ export function renderBranchHistory(messages: ReadonlyArray<BranchHistoryMessage
     }
   }
   return blocks.join("\n\n")
-}
-
-/**
- * One user message rendered exactly as `transcript` renders it. The context hook reads
- * OpenCode's own stored messages, whose content is a different shape from the provider
- * prompt, so this is the one place both can share.
- */
-export function renderUser(content: unknown): string | undefined {
-  const lines = textOf(content)
-  return lines.length === 0 ? undefined : block("user", lines)
 }
 
 /**

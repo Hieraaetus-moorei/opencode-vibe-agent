@@ -1722,82 +1722,314 @@ describe("retry notices", () => {
 describe("A7 foreign provider history", () => {
   const ROW = STORAGE_SESSION + "session-1"
 
-  type AssistantTurn = Extract<LanguageModelV3Prompt[number], { role: "assistant" }> & { readonly id?: string }
+  /** A request message as the host sends it; OpenCode may carry the stored id with it. */
+  type PromptMessage = LanguageModelV3Prompt[number] & { readonly id?: string }
 
-  function userInfo(id: string, text: string): HistoryMessage {
-    return { type: "user", id, content: [{ type: "text", text }] }
+  function request(messages: PromptMessage[]): LanguageModelV3Prompt {
+    return messages
   }
 
-  function assistantTurn(id: string, text: string): AssistantTurn {
-    return { role: "assistant", id, content: [{ type: "text", text }] }
+  /** A stored user message, in the shape `ctx.session.context` reports (`SessionMessage.User`). */
+  function storedUser(id: string, text: string, files?: ReadonlyArray<{ readonly mime: string }>): HistoryMessage {
+    return files === undefined ? { type: "user", id, text } : { type: "user", id, text, files }
   }
 
-  function foreignHistory(id: string, text: string, call = "call-1"): HistoryMessage {
-    return {
-      type: "assistant",
-      id,
-      model: { providerID: "deepseek-v4.1-flash" },
-      content: [
-        { type: "text", text },
-        {
-          type: "tool",
-          id: call,
-          name: "read_file",
-          state: {
-            status: "completed",
-            input: { filePath: "a.txt" },
-            content: [{ type: "text", text: "file contents" }],
-          },
-        },
-      ],
-    }
+  /** A stored assistant message, and the provider that wrote it. */
+  function storedAssistant(
+    id: string,
+    content: HistoryMessage["content"],
+    providerID = "deepseek-v4.1-flash",
+  ): HistoryMessage {
+    return { type: "assistant", id, model: { providerID }, content }
   }
 
-  function foreignRound(id: string, text: string, call = "call-1"): AssistantTurn {
+  /** An assistant message's text parts, as the host stores them. */
+  function spoken(text: string): Array<{ readonly type: "text"; readonly text: string }> {
+    return [{ type: "text", text }]
+  }
+
+  /** A session that opens on "one", scripted to answer each prompt the test drives. */
+  function opening(answers: ReadonlyArray<string>, options: { readonly imageCapability?: true } = {}) {
+    const history: HistoryMessage[] = [storedUser("u1", "one")]
+    const h = harness(
+      { turns: answers.map((answer) => [{ text: answer }]), imageCapability: options.imageCapability === true },
+      { history: async () => history },
+    )
+    return { history, h }
+  }
+
+  /** The same session, after another provider answered its second message. */
+  async function afterSwitch(answers: ReadonlyArray<string>, answer = "The number is 4729.") {
+    const { history, h } = opening(answers)
+    await driveTurn(h.sessions, { prompt: userPrompt("one") })
+    history.push(
+      storedAssistant("a1", spoken("OK"), "vibe-agent"),
+      storedUser("u2", "two"),
+      storedAssistant("a2", spoken(answer)),
+    )
+    return { history, h }
+  }
+
+  /** The row a catch-up on one foreign answer writes, exactly. */
+  function caughtUpRow(prompt: LanguageModelV3Prompt) {
+    return { vibeSessionId: FIRST, seen: seenOf(prompt, 3), messages: 2, foreign: ["a2"] }
+  }
+
+  /** The session row this registry wrote, as the suite reads it back. */
+  function row(h: Harness) {
+    // SAFETY: this plugin wrote the row (§3.1); `MemoryStorage` holds it as unknown.
+    return h.storage.values.get(ROW) as
+      | {
+          readonly vibeSessionId?: string
+          readonly seen?: { readonly count: number }
+          readonly messages?: number
+          readonly foreign?: readonly string[]
+        }
+      | undefined
+  }
+
+  /** The blocks one `session/prompt` carried, as the fake logged them. */
+  function sent(h: Harness, index: number) {
+    const prompts = h.entries("recv").filter((entry) => entry.method === "session/prompt")
+    // SAFETY: the fake logs the ACP prompt array it received, block by block.
+    return prompts[index]?.prompt as
+      | ReadonlyArray<{ readonly type: string; readonly text?: string; readonly mimeType?: string }>
+      | undefined
+  }
+
+  /** The tool round another provider worked, as the request prompt carries it. */
+  function promptRound(id: string, text = "The number is 4729."): PromptMessage {
     return {
       role: "assistant",
       id,
       content: [
         { type: "text", text },
-        { type: "tool-call", toolCallId: call, toolName: "read_file", input: { filePath: "a.txt" } },
-        { type: "tool-result", toolCallId: call, toolName: "read_file", output: { type: "text", value: "file contents" } },
+        { type: "tool-call", toolCallId: "call-1", toolName: "read_file", input: { filePath: "a.txt" } },
+        { type: "tool-result", toolCallId: "call-1", toolName: "read_file", output: { type: "text", value: "file contents" } },
       ],
     }
   }
 
-  test("a foreign turn is caught up in the existing Vibe session", async () => {
-    const history: HistoryMessage[] = [userInfo("u1", "one")]
+  /** The second turn another provider answered, rendered as the delta carries it. */
+  const FOREIGN = [
+    "<user>",
+    "two",
+    "</user>",
+    "",
+    "<assistant>",
+    "The number is 4729.",
+    '<tool-call id="call-1" name="read_file">',
+    '{"filePath":"a.txt"}',
+    "</tool-call>",
+    '<tool-result id="call-1" name="read_file">',
+    '[{"type":"text","text":"file contents"}]',
+    "</tool-result>",
+    "</assistant>",
+  ].join("\n")
+
+  test("a foreign turn is caught up in the existing Vibe session, in one prompt", async () => {
+    const { history, h } = opening(["first", "second"])
+    expect(text(await driveTurn(h.sessions, { prompt: userPrompt("one") }))).toBe("first")
+
+    // Another provider answered the second message, with a tool round of its own.
+    history.push(
+      storedAssistant("a1", spoken("OK"), "vibe-agent"),
+      storedUser("u2", "two"),
+      storedAssistant("a2", [
+        { type: "text", text: "The number is 4729." },
+        {
+          type: "tool",
+          id: "call-1",
+          name: "read_file",
+          state: { status: "completed", input: { filePath: "a.txt" }, content: [{ type: "text", text: "file contents" }] },
+        },
+      ]),
+    )
+    const next = request([
+      ...userPrompt("one"),
+      { role: "assistant", content: spoken("OK") },
+      promptRound("a2"),
+      ...userPrompt("two"),
+      ...userPrompt("three"),
+    ])
+    expect(text(await driveTurn(h.sessions, { prompt: next }))).toBe("second")
+
+    // One prompt in the session Vibe already has: no seeded copy, no restart notice.
+    expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(1)
+    expect(h.prompts()).toHaveLength(2)
+    expect(h.prompts()[1]).toBe(`${FOREIGN}\n\n<user>\nthree\n</user>`)
+    // What the prompt carried is what the row records, and only that.
+    expect(row(h)).toEqual(caughtUpRow(next))
+    await h.dispose()
+  })
+
+  test("a catch-up Vibe refused is not recorded, and the next turn sends it again", async () => {
+    const history: HistoryMessage[] = [storedUser("u1", "one")]
     const h = harness(
-      { turns: [[{ text: "first" }], [{ text: "second" }]] },
+      {
+        // Silent, so nothing but the answer itself can count as acceptance.
+        silent: true,
+        turns: [[{ text: "first" }], [{ failPrompt: "the turn was refused", failCode: -32602 }], [{ text: "third" }]],
+      },
       { history: async () => history },
     )
     await driveTurn(h.sessions, { prompt: userPrompt("one") })
-
-    history.push(foreignHistory("a1", "The number is 4729."), userInfo("u2", "What number did you pick?"))
-    const prompt = [
+    history.push(
+      storedAssistant("a1", spoken("OK"), "vibe-agent"),
+      storedUser("u2", "two"),
+      storedAssistant("a2", spoken("The number is 4729.")),
+    )
+    const next = request([
       ...userPrompt("one"),
-      foreignRound("a1", "The number is 4729."),
-      ...userPrompt("What number did you pick?"),
-    ]
-    const result = await driveTurn(h.sessions, { prompt })
+      { role: "assistant", content: spoken("OK") },
+      { role: "assistant", content: spoken("The number is 4729.") },
+      ...userPrompt("two"),
+      ...userPrompt("three"),
+    ])
 
-    expect(text(result)).toContain("second")
-    // The Vibe session is kept: the catch-up is one prompt in it, not a new seed.
+    const refused = await h.settle({ prompt: next })
+    expect(String(refused.error)).toContain("the turn was refused")
+    // Nothing reached Vibe, so nothing is recorded: the missing turns are still missing.
+    expect(row(h)).toMatchObject({ seen: { count: 1 }, messages: 1 })
+    expect(row(h)?.foreign).toBeUndefined()
+
+    // The next request carries the same delta rather than skipping the refused one.
+    expect(text(await driveTurn(h.sessions, { prompt: next }))).toBe("third")
+    expect(h.prompts()[2]).toBe(
+      "<user>\ntwo\n</user>\n\n<assistant>\nThe number is 4729.\n</assistant>\n\n<user>\nthree\n</user>",
+    )
+    expect(row(h)).toEqual(caughtUpRow(next))
+    await h.dispose()
+  })
+
+  test("a switch that left no foreign answer sends nothing extra", async () => {
+    const { history, h } = opening(["first", "second"])
+    await driveTurn(h.sessions, { prompt: userPrompt("one") })
+    history.push(storedAssistant("a1", spoken("first"), "vibe-agent"), storedUser("u2", "two"))
+    expect(text(await driveTurn(h.sessions, { prompt: conversation("one", "two") }))).toBe("second")
+
+    // The other provider answered nothing, so the next message is the whole prompt.
     expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(1)
-    const sent = h.prompts()[1]!
-    expect(sent).toContain("The number is 4729.")
-    expect(sent).toContain('<tool-call id="call-1" name="read_file">')
-    expect(sent).toContain('<tool-result id="call-1" name="read_file" status="completed">')
-    expect(sent).toContain("file contents")
-    expect(sent).toContain("What number did you pick?")
-    expect(sent).not.toContain("<opencode-transcript>")
-    expect(h.storage.values.get(ROW)).toMatchObject({ seen: { count: 2 }, foreign: ["a1"] })
+    expect(h.prompts()[1]).toBe("<user>\ntwo\n</user>")
+    expect(row(h)).toMatchObject({ seen: { count: 2 }, messages: 2 })
+    expect(row(h)?.foreign).toBeUndefined()
+    await h.dispose()
+  })
+
+  test("every switch catches up only the turns that are new", async () => {
+    const { history, h } = await afterSwitch(["first", "second", "third"], "forty-seven")
+    const back = conversation("one", "two", "three")
+    await driveTurn(h.sessions, { prompt: back })
+    expect(h.prompts()[1]).toBe("<user>\ntwo\n</user>\n\n<assistant>\nforty-seven\n</assistant>\n\n<user>\nthree\n</user>")
+
+    // Away again: the same session catches up on the fourth message's answer alone.
+    history.push(
+      storedUser("u3", "three"),
+      storedAssistant("a3", spoken("second"), "vibe-agent"),
+      storedUser("u4", "four"),
+      storedAssistant("a4", spoken("another")),
+    )
+    const again = conversation("one", "two", "three", "four", "five")
+    await driveTurn(h.sessions, { prompt: again })
+    expect(h.prompts()[2]).toBe("<user>\nfour\n</user>\n\n<assistant>\nanother\n</assistant>\n\n<user>\nfive\n</user>")
+    expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(1)
+    expect(row(h)).toEqual({
+      vibeSessionId: FIRST,
+      seen: seenOf(again, 5),
+      messages: 3,
+      foreign: ["a2", "a4"],
+    })
+    await h.dispose()
+  })
+
+  test("a history that has not stored the new message yet still catches up", async () => {
+    const { h } = await afterSwitch(["first", "second"])
+    await driveTurn(h.sessions, { prompt: conversation("one", "two", "three") })
+    expect(h.prompts()[1]).toBe(
+      "<user>\ntwo\n</user>\n\n<assistant>\nThe number is 4729.\n</assistant>\n\n<user>\nthree\n</user>",
+    )
+    expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(1)
+    await h.dispose()
+  })
+
+  test("a history that cannot be lined up is seeded, not guessed at", async () => {
+    const history: HistoryMessage[] = [
+      storedUser("u1", "one"),
+      storedAssistant("a1", spoken("OK"), "vibe-agent"),
+      storedUser("u2", "an edited message"),
+      storedAssistant("a2", spoken("The number is 4729.")),
+    ]
+    const h = harness({ turns: [[{ text: "first" }], [{ text: "second" }]] }, { history: async () => history })
+    await driveTurn(h.sessions, { prompt: userPrompt("one") })
+
+    const next = request([
+      ...userPrompt("one"),
+      { role: "assistant", content: spoken("The number is 4729.") },
+      ...userPrompt("two"),
+    ])
+    const result = await driveTurn(h.sessions, { prompt: next })
+    expect(text(result)).toContain(NOTICE)
+    expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(2)
+    // The seed is what the request holds, rendered as the session §3.4 already describes.
+    expect(h.prompts()[1]).toBe(
+      "<opencode-transcript>\n<user>\none\n</user>\n<assistant>\nThe number is 4729.\n</assistant>\n<user>\ntwo\n</user>\n</opencode-transcript>",
+    )
+    // The answer that follows the seed's last user message was not in it, so it is not
+    // recorded as delivered: the next turn still has it to carry.
+    expect(row(h)).toMatchObject({ seen: seenOf(next, 2), messages: 1 })
+    expect(row(h)?.foreign).toBeUndefined()
+    await h.dispose()
+  })
+
+  test("a command is answered as a command, and the missing turn waits for the next message", async () => {
+    const { history, h } = opening(["first", "usage", "second"])
+    await driveTurn(h.sessions, { prompt: userPrompt("one") })
+    // Another provider answered the message Vibe already had, so the command is the only
+    // message still undelivered.
+    history.push(storedAssistant("a1", spoken("OK"), "vibe-agent"), storedAssistant("a2", spoken("forty-seven")))
+
+    // A delta ahead of the command would stop Vibe reading the prompt as one (§3.2).
+    await driveTurn(h.sessions, { prompt: conversation("one", "/usage") })
+    expect(h.prompts()[1]).toBe("/usage")
+    // A command adds no message to Vibe's history, so the delta is still undelivered.
+    expect(row(h)).toMatchObject({ seen: { count: 2 }, messages: 1 })
+    expect(row(h)?.foreign).toBeUndefined()
+
+    // The boundary has moved past the answer the delta would have carried, so the next
+    // request re-seeds; the foreign turn is in that seed, never dropped.
+    history.push(storedUser("u2", "/usage"), storedUser("u3", "three"))
+    const later = request([
+      ...userPrompt("one"),
+      { role: "assistant", content: spoken("forty-seven") },
+      ...userPrompt("/usage"),
+      ...userPrompt("three"),
+    ])
+    await driveTurn(h.sessions, { prompt: later })
+    expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(2)
+    expect(h.prompts()[2]).toContain("<assistant>\nforty-seven\n</assistant>")
+    await h.dispose()
+  })
+
+  test("a foreign answer with nothing to read is not history to deliver", async () => {
+    const { history, h } = opening(["first", "second"])
+    await driveTurn(h.sessions, { prompt: userPrompt("one") })
+    history.push(
+      storedAssistant("a1", spoken("first"), "vibe-agent"),
+      storedUser("u2", "two"),
+      // A reasoning-only turn: Vibe has nothing to read from it, and re-seeding every turn
+      // over it would cost the cache for a turn it could never receive.
+      storedAssistant("a2", [{ type: "reasoning", text: "thinking" }]),
+    )
+    expect(text(await driveTurn(h.sessions, { prompt: conversation("one", "two", "three") }))).toBe("second")
+
+    expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(1)
+    expect(h.prompts()[1]).toBe("<user>\ntwo\n</user>\n<user>\nthree\n</user>")
     await h.dispose()
   })
 
   test("a failed history read logs and lets the turn continue", async () => {
     let fail = false
-    const history: HistoryMessage[] = [userInfo("u1", "one")]
+    const history: HistoryMessage[] = [storedUser("u1", "one")]
     const h = harness(
       { turns: [[{ text: "first" }], [{ text: "second" }]] },
       {
@@ -1811,69 +2043,84 @@ describe("A7 foreign provider history", () => {
     fail = true
 
     const result = await driveTurn(h.sessions, { prompt: conversation("one", "two") })
-    expect(text(result)).toContain("second")
+    expect(text(result)).toBe("second")
     expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(1)
     expect(h.events.some((event) => event.event === "history.read-failed")).toBe(true)
-    expect(h.prompts()[1]).toContain("two")
+    expect(h.prompts()[1]).toBe("<user>\ntwo\n</user>")
     await h.dispose()
   })
 
-  test("an assistant id the prompt no longer carries is not recorded", async () => {
+  test("a seed records only the foreign ids its prompt carried", async () => {
     const history: HistoryMessage[] = [
-      userInfo("u1", "one"),
-      foreignHistory("a1", "old answer"),
-      userInfo("u2", "two"),
+      storedUser("u1", "one"),
+      storedAssistant("a1", spoken("old answer")),
+      storedUser("u2", "two"),
     ]
     const h = harness({ turns: [[{ text: "first" }]] }, { history: async () => history })
     // The context still lists a1, but this request renders a different assistant id.
-    const prompt = [...userPrompt("one"), assistantTurn("a-different", "old answer"), ...userPrompt("two")]
-    await driveTurn(h.sessions, { prompt })
+    const next = request([
+      ...userPrompt("one"),
+      { role: "assistant", id: "a-different", content: spoken("old answer") },
+      ...userPrompt("two"),
+    ])
+    await driveTurn(h.sessions, { prompt: next })
 
     expect(h.prompts()[0]).toContain("old answer")
-    expect((h.storage.values.get(ROW) as { foreign?: string[] } | undefined)?.foreign).toBeUndefined()
+    expect(row(h)?.foreign).toBeUndefined()
     await h.dispose()
   })
 
-  test("a taken-back request does not record the foreign ids it carried", async () => {
-    const history: HistoryMessage[] = [userInfo("u1", "one")]
-    const h = harness(
-      {
-        turns: [
-          [{ text: "first" }, { armStale: { refusals: "always", teardown: [{ text: "STALE-TEARDOWN" }] } }],
-          [{ text: "second" }],
-        ],
-      },
-      { history: async () => history, cancelSettleMs: 200 },
-    )
-    await driveTurn(h.sessions, { prompt: userPrompt("one") })
-    history.push(foreignHistory("a1", "a fact"), userInfo("u2", "two"))
-
-    const prompt = [...userPrompt("one"), foreignRound("a1", "a fact"), ...userPrompt("two")]
-    const failed = await h.settle({ prompt })
-    expect(String(failed.error)).toContain("A turn is already running")
-    // The teardown made the request look delivered, but the refusal that outlasted the
-    // recovery proves it was never taken: the foreign answer was not delivered either.
-    expect((h.storage.values.get(ROW) as { foreign?: string[] } | undefined)?.foreign).toBeUndefined()
-    await h.dispose()
-  })
-
-  test("a first seed records only the foreign ids its prompt carried", async () => {
+  test("a seed without message ids records the answers before its last user message", async () => {
     const history: HistoryMessage[] = [
-      userInfo("u1", "one"),
-      foreignHistory("a1", "a fact"),
-      userInfo("u2", "two"),
+      storedUser("u1", "one"),
+      storedAssistant("a1", spoken("first answer")),
+      storedUser("u2", "two"),
+      // Stored after the request's last user message: the seed does not render it.
+      storedAssistant("a2", spoken("an answer the seed never carried")),
     ]
-    const h = harness({ turns: [[{ text: "first" }]] }, { history: async () => history })
-    const prompt = [...userPrompt("one"), foreignRound("a1", "a fact"), ...userPrompt("two")]
-    await driveTurn(h.sessions, { prompt })
+    const h = harness({ turns: [[{ text: "first" }], [{ text: "second" }]] }, { history: async () => history })
+    await driveTurn(h.sessions, { prompt: conversation("one", "two") })
+    expect(row(h)).toMatchObject({ seen: { count: 2 }, foreign: ["a1"] })
 
-    expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(1)
-    expect(h.prompts()[0]).toContain("a fact")
-    expect(h.storage.values.get(ROW)).toMatchObject({ seen: { count: 2 }, foreign: ["a1"] })
+    // The answer the seed did not carry is the next turn's delta, not skipped history.
+    history.push(storedUser("u3", "three"))
+    await driveTurn(h.sessions, { prompt: conversation("one", "two", "three") })
+    expect(h.prompts()[1]).toBe(
+      "<assistant>\nan answer the seed never carried\n</assistant>\n\n<user>\nthree\n</user>",
+    )
+    expect(row(h)).toMatchObject({ seen: { count: 3 }, foreign: ["a1", "a2"] })
+    await h.dispose()
+  })
+
+  test("an attachment another provider saw is carried as the label the render gives it", async () => {
+    const { history, h } = opening(["first", "second"], { imageCapability: true })
+    await driveTurn(h.sessions, { prompt: userPrompt("one") })
+
+    history.push(
+      storedAssistant("a1", spoken("OK"), "vibe-agent"),
+      storedUser("u2", "", [{ mime: "image/png" }]),
+      storedAssistant("a2", spoken("a cat")),
+    )
+    const next = request([
+      ...userPrompt("one"),
+      { role: "assistant", content: spoken("OK") },
+      { role: "user", content: [{ type: "file", mediaType: "image/png", data: "AAAA" }] },
+      { role: "assistant", content: spoken("a cat") },
+      { role: "user", content: [{ type: "text", text: "three" }, { type: "file", mediaType: "image/png", data: "AAAA" }] },
+    ])
+    await driveTurn(h.sessions, { prompt: next })
+
+    // The other provider's attachment is history as text; only this turn's image travels
+    // as a block, so Vibe is never handed a payload the prompt did not carry.
+    const blocks = sent(h, 1)
+    expect(blocks?.map((block) => block.type)).toEqual(["text", "image"])
+    expect(blocks?.[0]?.text).toBe(
+      "<user>\n[attachment: image/png]\n</user>\n\n<assistant>\na cat\n</assistant>\n\n<user>\nthree\n[attachment: image/png]\n</user>",
+    )
+    expect(blocks?.[1]?.mimeType).toBe("image/png")
     await h.dispose()
   })
 })
-
 
 describe("A9 streaming and usage", () => {
   test("text, reasoning and one call are streamed once each", async () => {
@@ -3473,7 +3720,7 @@ describe("attached images", () => {
 
     const blocks = sent(h, 1)
     expect(blocks.map((block) => block.type)).toEqual(["text"])
-    expect(blocks[0]?.text).toBe("/mcp status")
+    expect(blocks?.[0]?.text).toBe("/mcp status")
     await h.dispose()
   })
 

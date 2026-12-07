@@ -768,7 +768,7 @@ prompt, file or credential content. Start the server with `--print-logs` to see 
 
 | Location | What | Written by |
 | --- | --- | --- |
-| OpenCode plugin storage | `opencodeSessionId → {vibeSessionId, seen, messages, inflight}`, where `seen` is a count and a hash over the delivered messages' lineage keys — their rendered text plus a fingerprint per attached image, never the text or the payload itself and `inflight` marks a request that was admitted but whose outcome was never recorded. No message text. | this plugin |
+| OpenCode plugin storage | `opencodeSessionId → {vibeSessionId, seen, messages, foreign, inflight}`, where `seen` is a count and a hash over the delivered messages' lineage keys — their rendered text plus a fingerprint per attached image, never the text or the payload itself, `foreign` is the ids of the assistant messages another provider produced that this Vibe session already received, and `inflight` marks a request that was admitted but whose outcome was never recorded. No message text. | this plugin |
 | The OS temp directory, `opencode-vibe-agent/` | one `discovery-*` directory per catalogue refresh, removed when that refresh ends; `discovery-*` entries older than 30 minutes are swept at the next activation, at most 200 per activation. A parent that is a link, a file or another user's directory is neither entered nor swept, and discovery falls back to `vibe-agent-discovery-*` beside it. | this plugin |
 | Your Vibe home (`~/.vibe`, or your `VIBE_HOME`) | Vibe's own `config.toml` defaults (model and thinking, when a session selects them), migration notes, session logs, caches | Vibe |
 | OS keyring | the Vibe credential | Vibe's setup flow |

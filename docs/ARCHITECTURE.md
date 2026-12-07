@@ -215,24 +215,40 @@ model. Vibe compacts its own session history natively.
 
 ### 3.4 History lineage (the only fallback)
 If an OpenCode request does not extend the delivered user messages (edit, revert, fork, host compaction, or the same
-text carrying a different image), or the visible history holds an assistant message another provider produced that this
-Vibe session never received, the plugin first tries to continue the session it has. The turns Vibe missed are rendered
-as a catch-up prompt — assistant text, tool calls and tool results included — and the request's new user message
-follows in that same prompt, so Vibe keeps its cached context for the turns it did receive. When no Vibe session exists
-or the visible history cannot be lined up with it, the plugin starts a new Vibe session seeded with the OpenCode
-messages rendered as plain text (the existing `model/prompt.ts` render), and the stream begins with a short visible
-notice that the Vibe session was restarted. The first request after that is not cache-warm.
+text carrying a different image), the plugin starts a new Vibe session seeded with the OpenCode messages rendered as
+plain text (the existing `model/prompt.ts` render), and the stream begins with a short visible notice that the Vibe
+session was restarted. The first request after that is not cache-warm. No other recovery exists.
 
-The user-message lineage cannot see an assistant answer or tool round added by another provider: the user sequence is
-unchanged, so only the assistant message's own model tells the difference. On every turn the registry reads
-`ctx.session.context` and keeps the ids of assistant messages whose `model.providerID` is not `vibe-agent`, comparing
-them with the `foreign` ids persisted on the session row. A new id is caught up in the existing session, and only the
-ids the prompt actually carried are recorded — the context can hold a message the request no longer renders. An
-assistant Vibe produced itself (`model.providerID === "vibe-agent"`) is never counted, so a Vibe-only conversation does
-not catch up or reseed. A row written before `foreign` existed has none, so an existing session catches up once on
-upgrade. A history read that fails is logged and treated as no foreign history; the turn still runs, and the failure is
-not one of the fail-closed cases. The read is the host's latest visible window; a provider-native compaction, which
-§3.3 leaves to Vibe and the host, may keep older assistant rows out of that window.
+The user-message lineage cannot see an answer or tool round another provider added: the user sequence is unchanged, so
+only the assistant message's own model tells the difference. On every turn the registry reads `ctx.session.context` and
+compares the ids of assistant messages whose `model.providerID` is not `vibe-agent` with the `foreign` ids on the
+session row. An id the session never received is missing history, and the plugin continues the session it has instead
+of re-seeding: everything after the last user message Vibe delivered — the other provider's text, tool calls and settled
+results, and the user messages Vibe never got — is rendered as one catch-up prompt, and the request's new user message
+follows it in that same prompt. One prompt, so a catch-up costs one round trip and arrives in the order the turns
+were written.
+
+The boundary is proven, never guessed: every user message the visible history holds must render as the request renders
+it, in order, and the delivered-th user message must still be in that history. An edit, a revert, a fork, a host
+compaction that dropped messages, or a history shorter than the delivered count breaks that, and the seed above runs
+instead. Answers Vibe wrote itself (`model.providerID === "vibe-agent"`) are already in its session and are skipped, so
+a Vibe-only conversation neither catches up nor re-seeds. An answer with nothing to read — a reasoning part alone — is
+not history to deliver, and counting it would re-seed the session on every turn over a turn Vibe could never take.
+
+Only what the prompt carried is recorded. A catch-up records the assistant ids it rendered; a seed records the ids of
+the answers that sit in the prompt it sent — before its last user message and, when the request carries message ids,
+only those it still lists. Recording is gated on Vibe taking the prompt: a refused prompt, a fence or a crash records
+neither `seen` nor `foreign`, so the next turn renders and sends the same delta rather than skipping history. Both are
+counts and ids, never the text those messages carried (§3.1, README).
+
+A delta cannot precede a command: Vibe runs one only when the prompt opens with it (§3.2), so a command request is
+answered alone. A command adds no message to Vibe's history, so the delta is still undelivered there; a later request,
+whose boundary has moved past it, re-seeds once and that seed carries the turns.
+
+A row written before `foreign` existed has none, so a session holding another provider's answers catches up once on
+upgrade. A history read that fails is logged as `history.read-failed` and treated as no foreign history: the turn still
+runs, because a failed read is not one of the fail-closed cases (§2.4). The read is the host's latest visible window;
+a provider-native compaction, which §3.3 leaves to Vibe and the host, may keep older assistant rows out of it.
 
 What `seen` counts and hashes is a **lineage key** per user message, not the text the model reads. For a message with no
 images the key *is* that text, so a record written before images were forwarded still matches and keeps extending. A
@@ -645,9 +661,10 @@ written. Nothing here runs a tool, reads a file or opens a terminal.
 §4.3 and §4.5; session-grouped approval feedback (no OpenCode `source`); Vibe writes model and thinking defaults,
 migrations and session logs to its own home, so starting or changing an adapter session can change the user's Vibe CLI
 defaults; the user's Vibe skills, MCP servers and hooks apply to every Vibe-backed agent; lineage changes restart the
-Vibe session (§3.4); a forced cancel restarts the child (§3.5); title/compaction need a non-Vibe model (§3.3); local
-non-managed deployments only. The context window is catalogue-derived, not protocol-derived (§3.7), so a model Vibe does
-not list keeps OpenCode's 200 000 default.
+Vibe session (§3.4), and an edit of an assistant answer in place is not replayed at all — the user sequence is
+unchanged, so nothing tells the plugin that Vibe's copy of that answer is stale; a forced cancel restarts the child
+(§3.5); title/compaction need a non-Vibe model (§3.3); local non-managed deployments only. The context window is
+catalogue-derived, not protocol-derived (§3.7), so a model Vibe does not list keeps OpenCode's 200 000 default.
 
 A project-level `session.compaction.buffer` did not take effect in either of two live workspaces while manual compaction
 on the same session succeeded, so automatic compaction relies on the per-model `auto_compact_threshold` Vibe reports. A
