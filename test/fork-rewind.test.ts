@@ -6,7 +6,7 @@
 import { describe, expect, test } from "bun:test"
 import { Schema } from "effect"
 import { running } from "../src/runtime/process.ts"
-import { conversation, harness, MemoryStorage, text, waitFor } from "./lib/harness.ts"
+import { conversation, harness, MemoryStorage, text, waitFor, type HarnessOptions } from "./lib/harness.ts"
 
 type UserItem = string | { readonly id: string; readonly text: string }
 
@@ -51,16 +51,86 @@ interface ScriptExtra {
 interface StoredRow {
   readonly seen?: { readonly count?: number }
   readonly messages?: number
+  readonly foreign?: readonly string[]
   readonly wakes?: readonly string[]
   journal?: unknown
 }
 
-function scripted(turns: number, extra: ScriptExtra = {}) {
-  return harness({
-    loadLeak: true,
-    turns: Array.from({ length: turns }, (_, index) => [{ text: String.fromCharCode(97 + index) }]),
-    ...extra,
-  })
+/** One message of the host's stored history, in the shape `ctx.session.context` reports. */
+interface StoredTurn {
+  readonly type: string
+  readonly id: string
+  readonly text?: string
+  readonly content?: unknown
+  readonly model?: { readonly providerID: string }
+}
+
+/** This plugin's own provider id, so an answer it wrote is history it already holds. */
+const VIBE = "vibe-agent"
+/** Another provider's id: its answers are history this Vibe session never wrote. */
+const OTHER = "deepseek-v4.1-flash"
+
+/** A stored user message the host's history holds. */
+function said(id: string, text: string): StoredTurn {
+  return { type: "user", id, text }
+}
+
+/** A stored assistant answer, written by `provider`. */
+function answered(id: string, provider: string, text: string): StoredTurn {
+  return { type: "assistant", id, model: { providerID: provider }, content: [{ type: "text", text }] }
+}
+
+/** How many times `needle` appears in `text`, so a prompt can be shown to carry it once. */
+function occurrences(text: string, needle: string): number {
+  return text.split(needle).length - 1
+}
+
+function scripted(turns: number, extra: ScriptExtra = {}, options: HarnessOptions = {}) {
+  return harness(
+    {
+      loadLeak: true,
+      turns: Array.from({ length: turns }, (_, index) => [{ text: String.fromCharCode(97 + index) }]),
+      ...extra,
+    },
+    options,
+  )
+}
+
+/**
+ * A scripted harness whose visible history is the array the case keeps appending to, as
+ * OpenCode stores the turns these branches cut.
+ */
+function withHistory(turns: number, history: StoredTurn[]) {
+  return scripted(turns, {}, { history: async () => history })
+}
+
+/**
+ * A session another provider also answered: a Vibe turn, that provider's answer, then a
+ * user message. The catch-up that carries the last two packs them into one Vibe entry, so a
+ * branch at that user message takes the answer with it.
+ */
+async function mixedParent(turns: number) {
+  const history: StoredTurn[] = []
+  const h = withHistory(turns, history)
+  await say(h, "session-1", "one")
+  history.push(said("u1", "one"), answered("a1", VIBE, "a"))
+  history.push(answered("a2", OTHER, "b"), said("u2", "two"))
+  return { history, h }
+}
+
+/**
+ * What a revert must produce: OpenCode drops the user message the entry started at and keeps
+ * the answer stored before it, so the next prompt renders that answer once more — ahead of
+ * the user's replacement message — in the session the rewind kept.
+ */
+async function revertedOnce(h: ReturnType<typeof harness>, history: StoredTurn[]) {
+  history.splice(3, 1)
+  const parts = await say(h, "session-1", "one", { id: "m2b", text: "two edited" })
+  const prompt = h.prompts().at(-1) ?? ""
+  expect(occurrences(prompt, "<assistant>\nb\n</assistant>")).toBe(1)
+  expect(prompt).toContain("<user>\ntwo edited\n</user>")
+  noFreshSession(h)
+  expect(text(parts)).toBe("c")
 }
 
 /** Sends a request without changing the host's visible context. */
@@ -124,6 +194,17 @@ async function twoTurns(turns: number, extra: ScriptExtra = {}) {
 
 function noFreshSession(h: ReturnType<typeof harness>) {
   expect(received(h, "session/new")).toHaveLength(1)
+}
+
+/**
+ * Three delivered turns whose prompts each carry a notice in front of the user's own
+ * message, the shape OpenCode 2.4.x sends: three Vibe entries covering two OpenCode
+ * messages apiece, so no user message starts or ends one of them (§3.4).
+ */
+async function noticed(h: ReturnType<typeof harness>) {
+  await say(h, "session-1", "recall A", "one")
+  await say(h, "session-1", "recall A", "one", "recall B", "two")
+  await say(h, "session-1", "recall A", "one", "recall B", "two", "recall C", "three")
 }
 
 /** What a branch that could not cut produces: a fresh seed carrying the visible history. */
@@ -362,6 +443,58 @@ describe("native branch", () => {
     await h.dispose()
   })
 
+  test("a fork before a message its own notice shares an entry with cuts at the entry below it", async () => {
+    const h = scripted(4)
+    // OpenCode stores a host-injected notice before every user message, and both travel in
+    // the same prompt, so one Vibe entry covers a pair and the user's own message falls
+    // inside it rather than on an edge.
+    await noticed(h)
+
+    // The last entry that ends at or before the boundary is the only cut Vibe can make.
+    // The child keeps the two full pairs and re-sends the rest of the third itself.
+    await requestFork(h, { type: "before", messageID: "m6" })
+    expect(received(h, "session/fork")[0]?.messageId).toBe("u2")
+
+    const parts = await say(h, "session-2", "recall A", "one", "recall B", "two", "recall C", "four")
+    noFreshSession(h)
+    expect(h.prompts().at(-1)).toContain("recall C")
+    expect(h.prompts().at(-1)).toContain("four")
+    expect(h.prompts().at(-1)).not.toContain("three")
+    expect(h.prompts().at(-1)).not.toContain("recall B")
+    expect(text(parts)).toBe("d")
+    await h.dispose()
+  })
+
+  test("a rewind to a message its own notice shares an entry with removes that entry", async () => {
+    const h = scripted(4)
+    await noticed(h)
+
+    // The boundary starts no entry of its own, so the entry that contains it is the one
+    // Vibe can remove. The notice in front of the message goes with it, and the next
+    // prompt sends it again beside the replacement.
+    await h.sessions.reverted({ sessionID: "session-1", to: "m6" })
+    expect(received(h, "_rewind/to")[0]?.messageId).toBe("u3")
+    expect(received(h, "_rewind/to")[0]?.restoreFiles).toBe(false)
+    // SAFETY: the row this rewind persisted, read back by shape (§3.1).
+    const rewound = h.storage.values.get("session/session-1") as StoredRow
+    expect(rewound.seen?.count).toBe(4)
+    expect(rewound.journal).toEqual([
+      { id: "u1", covers: 2 },
+      { id: "u2", covers: 2 },
+    ])
+
+    const parts = await say(h, "session-1", "recall A", "one", "recall B", "two", "recall C", {
+      id: "m6b",
+      text: "a different ask",
+    })
+    noFreshSession(h)
+    expect(h.prompts().at(-1)).toContain("recall C")
+    expect(h.prompts().at(-1)).toContain("a different ask")
+    expect(h.prompts().at(-1)).not.toContain("three")
+    expect(text(parts)).toBe("d")
+    await h.dispose()
+  })
+
   test("the journal coverage is stored beside the mapping, and no message text is", async () => {
     const h = scripted(2)
     // The first request can carry a whole resumed history: the seed is one entry.
@@ -408,28 +541,13 @@ describe("native branch", () => {
   })
 
   test("a rewind after a catch-up delta removes the entry that packed it", async () => {
-    const history: Array<{
-      readonly type: string
-      readonly id: string
-      readonly text?: string
-      readonly content?: unknown
-      readonly model?: { readonly providerID: string }
-    }> = []
-    const h = harness(
-      { loadLeak: true, turns: [[{ text: "a" }], [{ text: "b" }], [{ text: "c" }]] },
-      { history: async () => history },
-    )
+    const history: StoredTurn[] = []
+    const h = withHistory(3, history)
     await say(h, "session-1", "one")
-    history.push(
-      { type: "user", id: "u1", text: "one" },
-      { type: "assistant", id: "a1", model: { providerID: "vibe-agent" }, content: [{ type: "text", text: "a" }] },
-    )
+    history.push(said("u1", "one"), answered("a1", VIBE, "a"))
     // A turn another provider answered, then two user messages: the catch-up carries
     // both in one prompt, so one Vibe entry covers two OpenCode messages.
-    history.push(
-      { type: "assistant", id: "a2", model: { providerID: "deepseek-v4.1-flash" }, content: [{ type: "text", text: "b" }] },
-      { type: "user", id: "u2", text: "two" },
-    )
+    history.push(answered("a2", OTHER, "b"), said("u2", "two"))
     await say(h, "session-1", "one", "two", "three")
     // SAFETY: the row the catch-up wrote, read back by shape (§3.1).
     const caught = h.storage.values.get("session/session-1") as StoredRow
@@ -442,6 +560,72 @@ describe("native branch", () => {
     expect((h.storage.values.get("session/session-1") as StoredRow).journal).toEqual([
       { id: "u1", covers: 1 },
     ])
+    await h.dispose()
+  })
+
+  test("a rewind sends the foreign answer its removed entry carried again", async () => {
+    const { history, h } = await mixedParent(3)
+    // The catch-up packs the answer and the user message into one Vibe entry, so rewinding
+    // to that message removes the answer from Vibe's journal while OpenCode still shows it.
+    await say(h, "session-1", "one", "two", "three")
+    // SAFETY: the row the catch-up wrote, read back by shape (§3.1).
+    expect((h.storage.values.get("session/session-1") as StoredRow).foreign).toEqual(["a2"])
+
+    await rewoundTo(h, "m2", "u2")
+    await revertedOnce(h, history)
+    await h.dispose()
+  })
+
+  test("a staged revert sends the foreign answer its removed entry carried again", async () => {
+    const { history, h } = await mixedParent(3)
+    await say(h, "session-1", "one", "two", "three")
+
+    // The desktop stages the revert and commits it in the same send that builds the next
+    // request, so the rewind is applied by that turn rather than by its own event.
+    h.sessions.revertStaged({ sessionID: "session-1", to: "m2" })
+    await revertedOnce(h, history)
+    await h.dispose()
+  })
+
+  test("a fork keeps the foreign answers inside the prefix it copies", async () => {
+    const { h } = await mixedParent(3)
+    await say(h, "session-1", "one", "two")
+
+    // The forked prefix is both entries, so the catch-up entry that carried the other
+    // provider's answer is copied into the child's Vibe session as well.
+    const forkRequest = await fork(h, { type: "through", messageID: "m2" })
+    expect(forkRequest.messageId).toBe("u2")
+
+    const parts = await say(h, "session-2", "one", "two", "three")
+
+    // The child's history holds that answer too, and the fork already delivered it: the
+    // first turn continues the forked session instead of re-seeding it over the answer.
+    noFreshSession(h)
+    expect(h.prompts().at(-1)).toBe("<user>\nthree\n</user>")
+    // SAFETY: the row the child's first turn wrote, read back by shape (§3.1).
+    const child = h.storage.values.get("session/session-2") as StoredRow | undefined
+    expect(child?.foreign).toEqual(["a2"])
+    // Two copied entries and the child's own: no replay has named the copied ones yet.
+    expect(child?.journal).toEqual([{ covers: 1 }, { covers: 1 }, { covers: 1 }])
+    expect(text(parts)).toBe("c")
+    await h.dispose()
+  })
+
+  test("a fork through the last message of a notice pair keeps that pair", async () => {
+    const h = scripted(4)
+    await noticed(h)
+
+    // m4 is the second message of the second pair, so the boundary sits inside that entry
+    // rather than on an edge. `through` still keeps it: Vibe can name it, and only the two
+    // messages after it are delivered again.
+    const forkRequest = await fork(h, { type: "through", messageID: "m4" })
+    expect(forkRequest.messageId).toBe("u2")
+    expect(forkRequest._meta).toEqual({ messageId: "u2" })
+
+    const parts = await say(h, "session-2", "recall A", "one", "recall B", "two", "recall C", "four")
+    noFreshSession(h)
+    expect(h.prompts().at(-1)).toBe("<user>\nrecall C\n</user>\n<user>\nfour\n</user>")
+    expect(text(parts)).toBe("d")
     await h.dispose()
   })
 

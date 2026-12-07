@@ -1108,7 +1108,7 @@ export interface RuntimeOptions {
  *
  * A value that is absent — or null, which a JSON configuration often uses for "no value" —
  * is not a mistake, and a path that is simply not usable is `locate`'s own failure, which
- * already names the install command.
+ * names the path it tried, the setting it came from, and the install command.
  */
 export function optionFailure(options: RuntimeOptions): RuntimeFailure | undefined {
   const binary = options.binary
