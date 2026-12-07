@@ -393,20 +393,61 @@ cache consumption cannot travel beside occupancy through this interface, because
 both. The reported occupancy is close to, not identical with, the meter's sum while a turn's accumulated output is part
 of that sum.
 
+A turn's **cost** is Vibe's own meter, and it never reaches the host. `usage_update.cost` is the session's cumulative
+charge in USD, computed from the active model's own rates (`vibe/utils/pricing.py:session_token_cost`,
+`vibe/acp/agent.py:1916-1924`, `vibe/app_server/_runtime.py:3211-3213`), and the runtime sends no field at all while the
+session has spent nothing. OpenCode takes a reported charge only from its own protocol mappers — `SessionUsage.record`
+uses `usage.cost` when it is set and otherwise prices the turn from `Model.Info.cost`
+(`packages/core/src/session/usage.ts:21-49`) — and an AI SDK provider's finish usage is mapped to tokens alone
+(`packages/core/src/aisdk.ts:879-895`), so nothing a provider plugin reports becomes a charge.
+
+Publishing a rate instead is what the host would fall back to, and it is refused here. The only input OpenCode would price
+is the final call's prompt, which is one of many calls in a turn, so its figure reads several times too low on every turn
+that runs a tool; and inflating the reported tokens to make a rate add up would move the one number the context meter and
+compaction read. No model therefore carries a rate (§3.7), the host's spend views — the model menu's `$in/$out`, the TUI
+sidebar line and prompt footer, the session totals — show nothing for a Vibe model, and the true cost is surfaced out of
+band:
+
+- One line per turn at settle, on the plugin's own log: `cost.turn session=<id> turn=<USD> total=<USD> model=<id>`. It is
+  a record rather than a notice: it is written undeduplicated, earns no toast, and does not enter the notice log
+  (§3.11). `turn` is the rise in the meter from the reading this turn's prompt left behind, and a reading *below* that
+  baseline is a meter that restarted under the turn — a Vibe session reopened or replaced — in which case the whole
+  reading is the new session's own spend, because a turn is never a negative charge. A turn that reported no reading
+  writes no line: a `$0.0000` would be a measurement nobody made. `total` is the sum of those deltas for the OpenCode
+  session in this process, so a plugin restart starts it at zero and says so in the line, while each turn's own charge is
+  still measured from Vibe's meter. A turn that continues after a bridged host call settles twice (§4.6) and leaves two
+  lines, one per request, each stating what that request added.
+- A toast when the total crosses a `costNoticeStep` (§3.12): 1 USD by default, off at 0, and one notice per step however
+  many the turn crossed, because the sentence states the total. It is a notice about a moment (§3.11), so a surface shows
+  it although its level is `info`, and a surface that starts later is not shown it.
+
+`/vibe-usage` remains the runtime's own answer about the plan allowance: the command is registered and its text forwarded
+(README "Vibe commands"), so the plugin cannot add a line to the reply.
+
 ### 3.7 Models and efforts
 Discovered from the installed runtime through a throwaway session with a short TTL cache; never hard-coded; no prompt.
 Each model's context window is read from Vibe's own catalogue, `<vibe home>/model_catalog_cache.json`
 (`max_context_length`), because ACP publishes none and `usage_update.size` is the compaction budget (§3.6). An exact id
 wins; a unique alias is accepted; an id claimed by several entries with different windows counts as unknown. Every
 failure — no file, unreadable, malformed, unusable size — leaves OpenCode's own default rather than a guess, and nothing
-is inferred. Output metadata is OpenCode's default 32 000 because Vibe publishes no cap; no officially verified Vibe output limit
-exists, so the figure is metadata for the host, never a capability claim. Advertised thinking levels are exactly the
+is inferred. Each model's **output cap** travels on its catalogue entry, from a dated table in `src/model/caps.ts`, and
+each row there names the entry it came from: models.dev's `mistral` provider, whose entry for that model states a
+`limit.output` (read 2026-12-07; `mistral-large-4-0` is its `mistral-large-4` entry, the alias Vibe's own catalogue gives
+it). Neither Mistral's model pages, Vibe's own model settings nor ACP state an output limit at all — `build_model_config`
+names a model's thinking levels and nothing else (`vibe/acp/utils.py:191-212`), and the runtime's model settings carry a
+window and a price (`vibe/core/config/vibe_schema.py:232-259`) — so a model no published entry names carries none, and
+OpenCode's own default stands. The cap is metadata for the host, never a capability claim: no request is sized to it.
+
+A model carries **no rate**: the host would price a turn from it, and the only input a plugin provider can price is the
+final call's prompt, so the figure it would show is several times too low on a turn that runs tools (§3.6). What a turn
+cost is Vibe's own meter, reported out of band. Advertised thinking levels are exactly the
 ones Vibe reports, with `Default` meaning no variant. A model's levels are read from its own catalogue entry: in Vibe
 3.2.0 the `model` option's values each carry `_meta.thinking_levels`, so a client can show a model's levels before
 switching to it (`vibe/acp/utils.py:190-208`). A discovery therefore writes the model option once, to load the remote
 catalogue. A runtime that names no levels on the entry is still made current and its selector read back: no write for
 the model the session is already on, and one round trip for each other model that advertises none. `CATALOG_VERSION` is bumped whenever the shape changes, so a cache
-written without limits is discarded instead of served. The refresh publishes no provider when it fails, and its own catch
+written without limits is discarded instead of served, and a row that states a rate — 0.3.1's shape — is re-discovered
+rather than served for six hours. The refresh publishes no provider when it fails, and its own catch
 is silent, so each way it can end without a published catalogue reports itself in exactly one line. A failure reports
 `discovery.failed` with the failure and its cleanup cause, or a bounded `sanitize(cause, 400)` for a shape it cannot
 read — a null-prototype rejection and a throwing `cause` getter included, and an empty or whitespace-only reason counted
@@ -570,6 +611,15 @@ activation lives as long as OpenCode's process does and a turn that re-renders w
 only forgotten once the plugin has said more than a session could be told. The notifier never throws: a surface that went away mid-notice, or an emit whose registration was torn down,
 costs the line nothing (§2.4).
 
+Two readings sit outside that shape. A notice about a **moment** — the step a session's spend has just crossed (§3.6) —
+is the one `info` notice a surface shows: nothing failed, and the operator asked to be told, so `moment: true` travels
+with it and both surfaces show it at their `info` duration. It is published to the surfaces listening at that moment and
+left out of the log a starting surface replays, because a crossing that happened before it started is not news to it; the
+flag is `true` when present, so a payload that says `false` is not one this plugin wrote. A **record** is not a notice at
+all: `Notifier.line` writes one line under the same marker with no dedupe, no sink and no toast, and the cost of a turn
+is the case that needs it — a figure that differs every turn and is news even when it reads the same, which the notice
+dedupe would otherwise drop.
+
 The surfaced set is the two levels, at the durations OpenCode's own toasts use: an `error` for 20 s, a `warning` for 8 s.
 What is surfaced is everything the plugin raises — the settings file's ignored entries (§3.12), an option it cannot
 honour, a runtime that is missing or too old, a discovery that failed or found nothing, a catalogue that could not be
@@ -645,9 +695,12 @@ and nothing else.
 The schema is closed and the values are decoded, not probed: `binary` and `bridgeBinary` are non-empty strings, `args` an
 array of non-empty strings, `prestart` a boolean, `containment` `"job"` or `"taskkill"`, `hostTools` `null` or an array
 of host tool names (the same `decideHostTools` activation runs decides it, so a tool Vibe already has is refused here
-too), `allowPayg` a boolean, and `idleTimeout` a non-negative number of minutes or `false`. A key this build does not
-know, or a value that does not fit its key, is *ignored* and reported in one warning that names the file and lists every
-entry it left out; the rest of the file still applies, and nothing throws.
+too), `allowPayg` a boolean, `idleTimeout` a non-negative number of minutes or `false`, and `costNoticeStep` a finite
+number of USD, 0 or more — 0 being the off switch for the step a session's spend is announced at (§3.6), and a negative
+number no step at all. A key this build does not know, or a value that does not fit its key, is *ignored* and reported in
+one warning that names the file and lists every entry it left out; the rest of the file still applies, and nothing
+throws. The same value in the plugin options is decoded the same way and earns the same kind of warning when it does not
+fit.
 
 ## 4. Permissions
 

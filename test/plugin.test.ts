@@ -207,13 +207,38 @@ describe("the registered model", () => {
     const defaults = Model.Info.default(PROVIDER_ID as never, Model.ID.make("deepseek-v4-1-flash-1017"))
     const known = modelInfo({ ...catalog, context: 1_048_576 }) as unknown as { limit: { context: number; output: number } }
     expect(known.limit.context).toBe(1_048_576)
-    // Vibe publishes no output cap and generation is its own: a zero here would
-    // read as "no output at all", so OpenCode's default stands.
+    // An entry this build prices nothing names keeps OpenCode's own output default: a
+    // zero would read as "no output at all".
     expect(known.limit.output).toBe(defaults.limit.output)
 
     const unknown = modelInfo(catalog) as unknown as { limit: { context: number } }
     // `usage_update.size` is Vibe's compaction budget, so it is never a window.
     expect(unknown.limit.context).toBe(defaults.limit.context)
+  })
+
+  test("the published cap is the model's output limit, and no rate is published", () => {
+    // OpenCode prices a turn from a model's `cost` entries and only takes a reported charge from
+    // its own protocol mappers, never from an AI SDK provider, so a rate a plugin publishes is the
+    // spend views' only figure — and it is several times too low, because the input it prices is
+    // the final internal call's prompt rather than every call's. So no rate travels at all, and the
+    // model's own meter is reported out of band instead (§3.6, §3.7).
+    // SAFETY: `modelInfo` publishes a `Model.Info`, whose `cost` is the host's own list and whose
+    // `limit` is the two numbers OpenCode reads; this reader only names them.
+    const priced = modelInfo({ ...catalog, output: 128_000 }) as {
+      readonly cost: ReadonlyArray<unknown>
+      readonly limit: { readonly output: number }
+    }
+    expect(priced.cost).toEqual([])
+    expect(priced.limit.output).toBe(128_000)
+  })
+
+  test("a model no published entry names publishes the host's empty cost, never a zero rate", () => {
+    // An all-zero rate reads as "free" in every picker and spend view; an empty list reads as
+    // "unpriced", which is the truth.
+    // SAFETY: `modelInfo` publishes a `Model.Info`, whose `cost` is the host's own list;
+    // this reader only asks whether that list is empty.
+    const info = modelInfo(catalog) as { readonly cost: ReadonlyArray<unknown> }
+    expect(info.cost).toEqual([])
   })
 
   test("the model takes text and runs its own tools", () => {
@@ -557,6 +582,37 @@ describe("the catalogue cache", () => {
     const served = catalogueFromCache(rowFor(RUNTIME), RUNTIME)
     expect(served?.models).toEqual(models)
     expect(served?.fetched).toBe(1_700_000_000_000)
+  })
+
+  test("the output cap survives the cache round trip", () => {
+    // The row is what the next six hours are served from, so a capped model has to come back
+    // capped: a row that dropped the figure would republish a model with the host's default.
+    const priced: CatalogModel[] = [
+      {
+        id: "deepseek-v4-1-flash-1017",
+        name: "DeepSeek V4.1 Flash",
+        thinking: ["high"],
+        output: 128_000,
+      },
+    ]
+    const next = catalogueRefresh({
+      discovered: { models: priced, image: false },
+      catalog: [],
+      image: false,
+      now: 1_700_000_000_000,
+      runtime: RUNTIME,
+    })
+    expect(catalogueFromCache(next?.row, RUNTIME)?.models).toEqual(priced)
+  })
+
+  test("a row written under the previous shape is not served", () => {
+    // 0.3.1 wrote version 6, whose entries carried a rate this build no longer publishes, and
+    // 0.3.0 wrote 5, whose entries carried neither figure. Serving either would keep a shape this
+    // build cannot vouch for for six hours after the upgrade (§3.7).
+    const row = rowFor(RUNTIME)
+    expect(catalogueFromCache({ ...row, v: 6 }, RUNTIME)).toBeUndefined()
+    expect(catalogueFromCache({ ...row, v: 5 }, RUNTIME)).toBeUndefined()
+    expect(catalogueFromCache(row, RUNTIME)).toBeDefined()
   })
 
   test("a row from another binary is not served", () => {

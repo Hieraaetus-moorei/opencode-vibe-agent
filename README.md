@@ -89,6 +89,7 @@ restart. The provider appears as **Vibe Agent** (`vibe-agent`).
 | `bridgeBinary` | absolute path | The JavaScript runtime that runs the private host-tool bridge. Must be an absolute path to an existing file — anything else fails activation. Defaults to `node` on `PATH`; with no runtime at all the bridge is disabled with a `hostTools.disabled` log line and everything else keeps working. |
 | `containment` | `"job"`, or `"taskkill"` | Read from [`vibe-agent.json`](#the-configuration-file) only. `"job"` by default. On Windows the child is assigned to a Job Object before the first ACP byte, and a child that cannot be contained is never started. `"taskkill"` opts into a job-less spawn on Windows, for a host without `bun:ffi`: teardown then runs `taskkill /PID <pid> /T /F` and the child's own exit is the only confirmation. That gives up kill-on-close, so a host that crashes leaves the child and its descendants running. POSIX ignores the option. Any value other than `"job"` or `"taskkill"` fails activation. |
 | `idleTimeout` | number of minutes, or `false` | Five by default. How long a session may have nothing to do — no turn running or queued, no tool call OpenCode is executing for Vibe, no question waiting for an answer, no background result waiting for the next message — before its `vibe-acp` child is ended. The next message spawns one and reopens the same Vibe session, so the cost is the runtime's cold start, never the conversation. `0` or `false` keeps every child for as long as OpenCode runs. See below, including what each choice costs. |
+| `costNoticeStep` | number, `0` or more | The step of USD at which a session's spend, as Vibe itself reports it, is announced with a toast. `1` by default; `0` keeps the per-turn line in the plugin's log and shows no toast. See [Token accounting and context](#token-accounting-and-context) and [The configuration file](#the-configuration-file). |
 
 `containment` keeps the default fail-closed: on a Windows host without `bun:ffi` a Vibe child is refused unless
 `containment: "taskkill"` is set. The option changes only how Windows owns and ends the tree; it never relaxes a
@@ -208,6 +209,7 @@ activation.
 | `containment` | `"job"` or `"taskkill"` | The Windows containment mode ([Options](#options)). **Read from this file only.** |
 | `allowPayg` | boolean | `false` refuses a turn before it is sent while the account's Vibe allowance is spent, naming this setting and the reset day; absent follows the account, which is what Mistral does anyway. At most one turn per allowance period can still cross 100%, because the reading that shows it arrives after the turn that spent it. **Read from this file only.** |
 | `idleTimeout` | number of minutes, or `false` | How long a session may have nothing to do before its child is ended, as the option of the same name. Five when absent; `0` or `false` never retires. |
+| `costNoticeStep` | number, `0` or more | The step of USD a session's spend is announced at, from Vibe's own meter: `1` by default, so a toast says "This session has used $3.00 of Vibe credit (Vibe's own count)." the first time the session's total passes each dollar. `0` turns the toast off and keeps the per-turn line in the plugin's log. A negative number or a value that is not a number is ignored with a warning. |
 
 Two rules decide where a setting may come from. `containment` and `allowPayg` are read from this file **only**, because a
 cloned project's `opencode.json` can carry plugin options and neither a relaxed containment nor a spending switch may be
@@ -683,8 +685,27 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
   same wall-clock measurement either way, so the duration is comparable; the rate answers how much of a step's wall
   time produced text, and a turn spends part of it running tools. Vibe counts reasoning tokens inside its output count
   and reports no split, so the figure includes them and OpenCode shows reasoning as zero.
-- **Output limit** is OpenCode's own default (32 000), carried so the field is not a zero. Vibe publishes no output cap:
-  it is not a Vibe capability, and requests should not be sized to it.
+- **Cost is Vibe's own meter, not a figure in OpenCode's spend views.** Vibe prices every turn at the active model's
+  rates and reports what the session has spent on every `usage_update` (`usage_update.cost`: a cumulative amount in
+  USD). A Vibe plan is a money allowance, so the figure is a slice of it rather than a second bill. This provider
+  publishes **no rates** on its models, so OpenCode's spend views — the model menu's `$in/$out`, the sidebar line, the
+  prompt footer and the session totals — stay empty for Vibe models on purpose. An estimate there would be worse than
+  nothing: OpenCode prices its turns from the tokens this provider reports, and the only input a provider plugin can
+  price is the final internal call's prompt while a Vibe turn makes many calls, so a published rate reads several times
+  too low on every turn that runs a tool. Faking those tokens to make a rate add up would break the context meter and
+  compaction, which read the same number. Where the true cost appears instead:
+  - One line per turn in the plugin's own log — `cost.turn session=<id> turn=<USD> total=<USD> model=<id>` — in
+    `opencode-vibe-agent.log` beside OpenCode's logs (see [Diagnostics](#diagnostics)). Both amounts are USD as Vibe
+    reports them, at four decimal places, and `total` is the running sum for that OpenCode session in this process.
+  - A toast when the session's total crosses a step, at `1` USD by default: "This session has used $3.00 of Vibe credit
+    (Vibe's own count)." Set `costNoticeStep` to another number of USD, or to `0` to keep the line and drop the toast —
+    see [The configuration file](#the-configuration-file).
+  - `/vibe-usage` is still Vibe's own answer about the plan's allowance: the plugin registers the command and forwards
+    its text, and Vibe's command handler writes the reply, so nothing here can add a line to it.
+- **Output limit** is the model's published output cap, from its entry in the `mistral` provider of
+  [models.dev](https://models.dev) (read 2026-12-07): neither Mistral's model pages, Vibe's own model settings nor ACP
+  state one. It is metadata for the host — this provider sends no output cap to Vibe — and a model with no published
+  cap keeps OpenCode's default rather than a zero.
 - **Two compactions exist, and this provider only supplies one of them.** Vibe compacts its own session, always on, when
   the context reaches the model's threshold (`auto_compact_threshold`). OpenCode's own automatic compaction is separate
   and fires from the measured prompt; it runs on `agents.compaction.model`, which is why that agent must not be a Vibe
@@ -866,7 +887,10 @@ TUI shows what the server replayed or published — the settings file's ignored 
 runtime that is missing or too old, a discovery or catalogue failure, the containment opt-in, a bridge or skill that
 could not be registered, a credential refusal — plus what it reads itself at startup. An `error` stays up 20 s and a
 `warning` 8 s. In the desktop app a focused window shows a toast and an unfocused one a system notification. An `info`
-notice is never a toast.
+notice is not a toast, with one exception: a notice about a moment — the step a session's spend has just crossed —
+is shown, because nothing is wrong with it but you asked to be told ([Token accounting and
+context](#token-accounting-and-context)). It is not kept for a surface that starts later either, and one line about a
+turn is not a notice at all: `cost.turn` is written every turn, undeduplicated, and never shown.
 
 One line is printed at every activation whatever `VIBE_AGENT_DEBUG` says: `runtime.resolved <binary> v<version>`, or
 `runtime.placeholder` with the failure. The catalogue reports itself as well, because an activation that offers no model
