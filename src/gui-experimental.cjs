@@ -9,8 +9,9 @@
 //
 // A focused window shows a toast, in the corner of the window it is looking at. An unfocused one
 // sends a system notification instead, which is what a user who is somewhere else needs, and the
-// host shows one per id across every window. Nothing here is shown for an `info` notice: the
-// server already wrote that line, and nothing is wrong with it.
+// host shows one per id across every window. Nothing here is shown for an `info` notice unless it
+// says it is about a moment (`moment`, §3.6): otherwise the server already wrote that line, and
+// nothing is wrong with it.
 
 /**
  * A Standard Schema that runs `check` and passes the value through. The server validates both
@@ -46,14 +47,20 @@ const SURFACED = ["warning", "error"];
 /** The title a notice carries when it does not bring one. */
 const TITLE = "Vibe Agent";
 
-/** How long a toast stays up: the error a user has to act on holds longer than a warning. */
-const DURATION = { warning: 8000, error: 20000 };
+/**
+ * How long a toast stays up: the error a user has to act on holds longer than a warning, and an
+ * `info` notice — the one a session's spend has just crossed (ARCHITECTURE §3.6) — is the
+ * shortest, because nothing is wrong with it.
+ */
+const DURATION = { info: 5000, warning: 8000, error: 20000 };
 
 /**
  * The toast tone and the notification tone for one level. The window's toast has no `warning`:
  * `error` is for something that failed, and a warning that only costs a guarantee is `default`.
+ * An `info` notice is only ever shown when it says it is about a moment, and then it is `default`
+ * as well.
  */
-const VARIANT = { warning: "default", error: "error" };
+const VARIANT = { info: "default", warning: "default", error: "error" };
 
 /** The level of a notice, or null when the value is not one. */
 function levelOf(value) {
@@ -70,6 +77,9 @@ function isNotice(value) {
   if (typeof value.id !== "string" || value.id.length === 0) return false;
   if (levelOf(value.level) === null) return false;
   if (typeof value.title !== "string" || typeof value.message !== "string") return false;
+  // A moment is the flag that tells this window an `info` notice is worth showing (§3.6); it is
+  // `true` when present, so a payload that says anything else is not one the server wrote.
+  if (value.moment !== undefined && value.moment !== true) return false;
   return typeof value.at === "number" && Number.isFinite(value.at);
 }
 
@@ -102,7 +112,7 @@ function focused() {
   return document.hasFocus();
 }
 
-/** The toast this level earns, or null for a level that is a log line only. */
+/** The toast this notice earns, or null for a notice that is a log line only. */
 function toastFor(notice) {
   const variant = VARIANT[notice.level];
   if (variant === undefined) return null;
@@ -114,7 +124,7 @@ function toastFor(notice) {
   };
 }
 
-/** The system notification this level earns, or null for a level that is a log line only. */
+/** The system notification this notice earns, or null for a notice that is a log line only. */
 function notificationFor(notice) {
   const variant = VARIANT[notice.level];
   if (variant === undefined) return null;
@@ -124,6 +134,15 @@ function notificationFor(notice) {
     message: notice.message,
     variant,
   };
+}
+
+/**
+ * Whether this notice is one the window shows: a level worth interrupting a session for, or an
+ * `info` notice that says it is about a moment — the step a session's own spend has just crossed
+ * (ARCHITECTURE §3.6), which is nothing to act on and which the operator asked to be told.
+ */
+function surfaces(notice) {
+  return SURFACED.includes(notice.level) || notice.moment === true;
 }
 
 /**
@@ -150,7 +169,7 @@ function setup(ctx) {
 
   const present = (notice) => {
     if (stoppedNow() || !isNotice(notice)) return;
-    if (!SURFACED.includes(notice.level)) return;
+    if (!surfaces(notice)) return;
     if (shown.has(notice.id)) return;
     shown.add(notice.id);
     if (focused()) {

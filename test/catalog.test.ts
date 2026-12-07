@@ -128,28 +128,25 @@ describe("A2 discovery", () => {
     expect(catalog.find((model) => model.id === "deepseek-v4-1-flash-1017")).not.toHaveProperty("context")
   })
 
-  test("a model's published rates and output cap travel with its catalogue row", async () => {
-    // Vibe bills a turn at Mistral's published per-model rates, and ACP carries no price
-    // at all. The row therefore takes the figures the price list states, exactly, so the
-    // published model can be priced by the host (§3.7).
+  test("a model's published output cap travels with its catalogue row", async () => {
+    // ACP states no output limit, so the row takes the one models.dev's entry states, exactly,
+    // and no rate at all: a rate published here is what the host would price a turn with, and a
+    // turn's real charge is Vibe's own meter (§3.6, §3.7).
     const { found } = await discovered()
     const deepseek = found.models.find((model) => model.id === "deepseek-v4-1-flash-1017")
-    expect(deepseek?.cost).toEqual({ input: 0.3, output: 1.2, cacheRead: 0.007 })
     expect(deepseek?.output).toBe(128_000)
     const flash = found.models.find((model) => model.id === "zai-glm-5-3-flash")
-    expect(flash?.cost).toEqual({ input: 0.15, output: 0.5, cacheRead: 0.03 })
     expect(flash?.output).toBe(131_072)
+    expect(found.models.every((model) => !("cost" in model))).toBe(true)
   })
 
-  test("a model no price list names carries no rates and no cap", async () => {
-    // A zero rate reads as "free" in the model picker and in every spend view, so a model
-    // the published figures do not establish stays unstated: the host's own defaults are
-    // its decision, never an invented number (§2.4, §3.7).
+  test("a model no published entry names carries no cap", async () => {
+    // The host's own default is its decision, never an invented number: a model the published
+    // entries do not establish stays unstated (§2.4, §3.7).
     const invented = { id: "glm-5-4-preview", name: "GLM 5.4", thinking: ["high"] }
     const f = fixture({ models: [invented], initialModels: [invented.id] })
     const { models: catalog } = await discover({ binary: process.execPath, args: f.args, env: process.env })
     expect(catalog[0]!.id).toBe("glm-5-4-preview")
-    expect(catalog[0]).not.toHaveProperty("cost")
     expect(catalog[0]).not.toHaveProperty("output")
   })
 

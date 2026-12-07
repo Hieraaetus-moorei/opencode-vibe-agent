@@ -32,6 +32,14 @@ export type Notice = {
   readonly message: string
   /** When this process accepted it, in milliseconds. */
   readonly at: number
+  /**
+   * This notice is about a moment, not a condition: the step a session's own spend has just
+   * crossed (§3.6). It is published to the surfaces listening at that moment and left out of the
+   * log `pending` replays — a crossing that happened before a surface started is not news to it —
+   * and it is the one `info` notice a surface shows, because nothing is wrong and the operator
+   * asked to be told.
+   */
+  readonly moment?: true
 }
 
 /** The title every notice carries, so one is recognisable at a glance. */
@@ -118,8 +126,9 @@ export function noticeId(level: NoticeLevel, message: string): string {
 }
 
 /** One notice, stamped with the process's clock unless a test says otherwise. */
-export function notice(level: NoticeLevel, message: string, at: number = Date.now()): Notice {
-  return { id: noticeId(level, message), level, title: NOTICE_TITLE, message, at }
+export function notice(level: NoticeLevel, message: string, at: number = Date.now(), moment = false): Notice {
+  const entry = { id: noticeId(level, message), level, title: NOTICE_TITLE, message, at }
+  return moment ? { ...entry, moment: true } : entry
 }
 
 /**
@@ -168,6 +177,7 @@ const NOTICE = Schema.Struct({
   title: Schema.String,
   message: Schema.String,
   at: Schema.Finite,
+  moment: Schema.optional(Schema.Literal(true)),
 })
 
 /** Whether a value is a whole notice, as a surface receives one off the bus. */
@@ -207,7 +217,9 @@ export class NoticeChannel {
 
   /** Keeps the notice if it is news, then tells the surfaces that are listening. */
   accept(entry: Notice): void {
-    if (!this.#log.append(entry)) return
+    // A notice about a moment is published and not kept: what it says was true when it happened,
+    // and a surface that starts afterwards has nothing to do with it (§3.11).
+    if (entry.moment !== true && !this.#log.append(entry)) return
     this.#emit?.(entry)
   }
 

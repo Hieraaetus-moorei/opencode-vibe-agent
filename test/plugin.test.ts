@@ -216,30 +216,25 @@ describe("the registered model", () => {
     expect(unknown.limit.context).toBe(defaults.limit.context)
   })
 
-  test("the published rates are the cost a turn is priced at, and the cap is its limit", () => {
-    // OpenCode prices a turn from its model's `cost` and only takes a reported charge
-    // from its own protocol mappers, never from an AI SDK provider, so these rates are
-    // the one figure that reaches the spend views (§3.6, §3.7).
-    // SAFETY: `modelInfo` publishes a `Model.Info`; a rate's brand erases to a plain
-    // number, which is what the host reads and what this reader names.
-    const priced = modelInfo({
-      ...catalog,
-      cost: { input: 0.3, output: 1.2, cacheRead: 0.007 },
-      output: 128_000,
-    }) as {
-      readonly cost: ReadonlyArray<{ readonly input: number; readonly output: number; readonly cache: { readonly read: number; readonly write: number } }>
+  test("the published cap is the model's output limit, and no rate is published", () => {
+    // OpenCode prices a turn from a model's `cost` entries and only takes a reported charge from
+    // its own protocol mappers, never from an AI SDK provider, so a rate a plugin publishes is the
+    // spend views' only figure — and it is several times too low, because the input it prices is
+    // the final internal call's prompt rather than every call's. So no rate travels at all, and the
+    // model's own meter is reported out of band instead (§3.6, §3.7).
+    // SAFETY: `modelInfo` publishes a `Model.Info`, whose `cost` is the host's own list and whose
+    // `limit` is the two numbers OpenCode reads; this reader only names them.
+    const priced = modelInfo({ ...catalog, output: 128_000 }) as {
+      readonly cost: ReadonlyArray<unknown>
       readonly limit: { readonly output: number }
     }
-    expect(priced.cost).toEqual([{ input: 0.3, output: 1.2, cache: { read: 0.007, write: 0 } }])
+    expect(priced.cost).toEqual([])
     expect(priced.limit.output).toBe(128_000)
-    // Vibe publishes no cache-write counter (it bills a write as input), so the write
-    // rate is a stated zero rather than an absent field the host would read as a guess.
-    expect(priced.cost[0]!.cache.write).toBe(0)
   })
 
-  test("a model no price list names publishes the host's empty cost, never a zero rate", () => {
-    // An all-zero rate reads as "free" in every picker and spend view; an empty list
-    // reads as "unpriced", which is the truth.
+  test("a model no published entry names publishes the host's empty cost, never a zero rate", () => {
+    // An all-zero rate reads as "free" in every picker and spend view; an empty list reads as
+    // "unpriced", which is the truth.
     // SAFETY: `modelInfo` publishes a `Model.Info`, whose `cost` is the host's own list;
     // this reader only asks whether that list is empty.
     const info = modelInfo(catalog) as { readonly cost: ReadonlyArray<unknown> }
@@ -589,15 +584,14 @@ describe("the catalogue cache", () => {
     expect(served?.fetched).toBe(1_700_000_000_000)
   })
 
-  test("the rates and the output cap survive the cache round trip", () => {
-    // The row is what the next six hours are served from, so a priced model has to come
-    // back priced: a row that dropped the figures would republish an unpriced provider.
+  test("the output cap survives the cache round trip", () => {
+    // The row is what the next six hours are served from, so a capped model has to come back
+    // capped: a row that dropped the figure would republish a model with the host's default.
     const priced: CatalogModel[] = [
       {
         id: "deepseek-v4-1-flash-1017",
         name: "DeepSeek V4.1 Flash",
         thinking: ["high"],
-        cost: { input: 0.3, output: 1.2, cacheRead: 0.007 },
         output: 128_000,
       },
     ]
@@ -612,9 +606,11 @@ describe("the catalogue cache", () => {
   })
 
   test("a row written under the previous shape is not served", () => {
-    // 0.3.1 wrote version 5, whose entries carried no rates and no cap. Serving one would
-    // keep publishing an unpriced provider for six hours after the upgrade (§3.7).
+    // 0.3.1 wrote version 6, whose entries carried a rate this build no longer publishes, and
+    // 0.3.0 wrote 5, whose entries carried neither figure. Serving either would keep a shape this
+    // build cannot vouch for for six hours after the upgrade (§3.7).
     const row = rowFor(RUNTIME)
+    expect(catalogueFromCache({ ...row, v: 6 }, RUNTIME)).toBeUndefined()
     expect(catalogueFromCache({ ...row, v: 5 }, RUNTIME)).toBeUndefined()
     expect(catalogueFromCache(row, RUNTIME)).toBeDefined()
   })
