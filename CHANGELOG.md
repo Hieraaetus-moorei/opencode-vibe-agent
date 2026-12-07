@@ -19,6 +19,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **A fork or a revert whose boundary names a message that is not a user message still starts from Vibe's own journal.**
+  OpenCode hands the boundary the newest message, which is normally the answer that ends a turn, and only user messages
+  had a place in the branch map, so the native fork was skipped and the session re-seeded from the full history. A
+  boundary naming an answer now carries the place of the user messages before it: `through` keeps the turn that answer
+  ended, `before` keeps everything shown before it, and a revert to an answer with nothing after it still falls back to
+  the seed. A message carrying media still leaves the seed.
 - **A plugin reload no longer cuts the cached models off from the generation that is serving them.** OpenCode keeps
   one language model per location and serves it again after this plugin's hooks are replaced. The router that maps a
   request to its runtime was a map on the module, so the reloaded module started with an empty one and a request the
