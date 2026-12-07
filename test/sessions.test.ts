@@ -562,6 +562,9 @@ describe("delivery accounting", () => {
     const result = await second
     expect(result.error).toBeUndefined()
     expect(steered()).toBe(1)
+    // The note is local and the notification is not: waiting for the fake's log keeps this
+    // read from outrunning the cancel the case is about.
+    await waitFor(() => (h.entries("cancel").length === 2 ? true : undefined), 3_000)
     expect(h.entries("cancel")).toHaveLength(2)
     expect(text(result.parts)).toBe("b")
     expect(finish(result.parts)?.finishReason.unified).toBe("stop")
