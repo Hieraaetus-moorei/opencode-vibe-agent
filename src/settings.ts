@@ -2,7 +2,7 @@
 // directory (ARCHITECTURE §3.12).
 //
 // Two kinds of setting do not belong in OpenCode's plugin options. `containment` relaxes
-// how a child is owned (§3.5) and `allowPayg` is reserved for the billing gate (§5), and a
+// how a child is owned (§3.5) and `allowPayg` is the billing switch (§5), and a
 // cloned project's `opencode.json` can set plugin options — so a value that gives up
 // kill-on-close, or spends money, must not be reachable from a repository. Those two are
 // read from this file alone, and the same key in the plugin options is ignored with one

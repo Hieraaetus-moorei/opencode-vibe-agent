@@ -660,6 +660,16 @@ function readingOf(view: BudgetView, payg: boolean | undefined): Balance {
   return balance
 }
 
+/**
+ * Whether a reading's allowance period has already reset (§5): `resetAt`'s calendar day is
+ * past. Both sides are `YYYY-MM-DD` strings compared as strings, in UTC, so no locale or
+ * timezone enters the decision.
+ */
+function resetPassed(balance: Balance | undefined): boolean {
+  const reset = balance?.reset
+  return reset !== undefined && reset < new Date().toISOString().slice(0, 10)
+}
+
 /** One JSON value as Vibe's answer carried it, which is what a refusal has to name. */
 type Json = typeof Schema.Json.Type
 
@@ -1545,9 +1555,15 @@ export class Sessions {
       if (entry.unverified !== undefined) await this.confirm(entry, plan.all)
       const options = await this.control(client, entry, live, input)
       await this.allowance(client, entry, live, input.model, options)
-      // The allowance the gate read is what `allowPayg: false` refuses on (§5): before the
-      // session's settings are written and before anything is sent, so a refused turn leaves
-      // no more trace than the gate's own refusal does.
+      // A reading whose reset day has passed belongs to a period that is over (§5): with
+      // `allowPayg: false` the guard would refuse on it for the rest of the session, because
+      // a refused turn never runs and so never earns the read that follows it. Re-read first;
+      // a read that fails keeps the old reading, and the guard then refuses on it — the
+      // fail-closed side.
+      if (this.options.allowPayg === false && resetPassed(entry.balance)) await this.follow(client, entry, live)
+      // The allowance the gate read is what `allowPayg: false` refuses on (§5): after the
+      // settings above are written and before anything is sent, so a refused turn dispatches
+      // no prompt and leaves no more trace than the gate's own refusal does.
       this.guard(entry)
       if (live.fenced.value) return
       this.attested(entry, options, input)
@@ -2437,9 +2453,10 @@ export class Sessions {
 
   /**
    * `allowPayg: false` (§5): the turn is refused before anything is sent while the last reading
-   * of the account says the allowance is spent. That reading is the previous turn's follow read,
-   * so a turn admitted just under 100% can still cross it — at most one per period — which is why
-   * the refusal names the setting and the reset day instead of promising a bound it cannot keep.
+   * of the account says the allowance is spent. That reading is the previous turn's follow read
+   * — or the re-read a passed reset day earns — so a turn admitted just under 100% can still
+   * cross it: at most one per period. The refusal names the setting and the reset day instead of
+   * promising a bound it cannot keep.
    */
   private guard(entry: Entry): void {
     if (this.options.allowPayg !== false) return

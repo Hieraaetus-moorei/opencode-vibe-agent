@@ -756,7 +756,9 @@ written. Nothing here runs a tool, reads a file or opens a terminal.
 - `allowPayg: false` in `vibe-agent.json` (§3.12) refuses a turn before it is sent while that last reading is at or past
   100%, naming the setting and the reset day. It refuses on a reading taken after the previous turn, so a turn admitted
   just under 100% can still cross it: at most one turn per period runs while the allowance is spent, which is why the
-  setting is documented as an early refusal and not as a guarantee. An account that reports no reset day loses the date
+  setting is documented as an early refusal and not as a guarantee. A reading whose reset day has already passed is
+  read again before the refusal is made, so a period that has rolled over is judged on its fresh figure; a re-read that
+  fails keeps the old reading and the refusal stands. An account that reports no reset day loses the date
   clause rather than being given an invented one.
 - With the top-up off, Mistral enforces the allowance itself and answers an exhausted turn with its usage-limit error
   (`-31001`, `You're out of Vibe allowance.`, `vibe/acp/exceptions.py:124-137`), which says what happened and not what

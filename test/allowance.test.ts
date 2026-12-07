@@ -244,6 +244,16 @@ const SPENT_NOTICE = "Your Vibe allowance is used up; turns are now paid from yo
 const RESET = "2026-12-01T00:00:00Z"
 const RESET_DAY = "2026-12-01"
 
+/** A reset day unambiguously ahead of any run of this suite. */
+const FUTURE_RESET = "2999-01-01T00:00:00Z"
+
+const FUTURE_DAY = "2999-01-01"
+
+/** A reset day unambiguously in the past, so the period it named has rolled over. */
+const PAST_RESET = "2020-01-01T00:00:00Z"
+
+const PAST_DAY = "2020-01-01"
+
 /** The refusal `allowPayg: false` raises, with the reset day the answer names. */
 const GUARD = (day?: string): string =>
   "vibe-agent: your Vibe allowance is used up and pay-as-you-go is off in vibe-agent.json. " +
@@ -410,8 +420,10 @@ describe("allowPayg: false", () => {
   test("the turn that crosses 100% runs, and the next one is refused", async () => {
     // The reading that shows it arrived after the turn that crossed it, so one turn can still
     // run on a spent allowance. That is the setting's documented cost, not a race to close.
+    // A reset day still ahead, so the period is the one still running: the scenario is
+    // date-independent, and no re-read of a passed reset day steps in between the two reads.
     const h = harness(
-      { accountByRead: [account(99.9, false, RESET), account(100.4, false, RESET)], turns: [[{ text: "a" }]] },
+      { accountByRead: [account(99.9, false, FUTURE_RESET), account(100.4, false, FUTURE_RESET)], turns: [[{ text: "a" }]] },
       { allowPayg: false },
     )
     const first = await h.settle({ prompt: userPrompt("one") })
@@ -419,7 +431,7 @@ describe("allowPayg: false", () => {
     expect(h.prompts()).toHaveLength(1)
 
     const second = await settleTurn(h.sessions, { prompt: conversation("one", "two") })
-    expect(refusalText(second)).toBe(GUARD(RESET_DAY))
+    expect(refusalText(second)).toBe(GUARD(FUTURE_DAY))
     expect(h.prompts()).toHaveLength(1)
     await h.dispose()
   })
@@ -433,4 +445,58 @@ describe("allowPayg: false", () => {
     expect(h.notified).toEqual([{ level: "warning", message: SPENT_NOTICE }])
     await h.dispose()
   })
+
+  // Both refuse on the gate's own reading, with no second read: usage at exactly 100 is
+  // "at or past", and a reset day still ahead names the period still running.
+  for (const [name, usage] of [
+    ["usage exactly 100", 100],
+    ["a reset day still ahead", 100.4],
+  ] as const) {
+    test(`${name} refuses on the gate's reading, with no second read`, async () => {
+      const h = harness(
+        { account: account(usage, false, FUTURE_RESET), turns: [[{ text: "must not run" }]] },
+        { allowPayg: false },
+      )
+      const result = await h.settle({ prompt: userPrompt("go") })
+      expect(result.error).toBeInstanceOf(Refused)
+      expect(refusalText(result)).toBe(GUARD(FUTURE_DAY))
+      expect(h.prompts()).toHaveLength(0)
+      expect(h.entries("recv").filter((entry) => entry.method === "_account/read")).toHaveLength(1)
+      await h.dispose()
+    })
+  }
+
+  test("a reading whose reset day has passed is re-read before the guard, so a rolled-over period admits again", async () => {
+    const h = harness(
+      {
+        accountByRead: [account(100.4, false, PAST_RESET), account(3.2, false, "2027-01-01T00:00:00Z")],
+        turns: [[{ text: "after the reset" }]],
+      },
+      { allowPayg: false },
+    )
+    const result = await h.settle({ prompt: userPrompt("go") })
+    expect(result.error).toBeUndefined()
+    expect(h.prompts()).toHaveLength(1)
+    expect(h.notified).toEqual([])
+    // The gate's read, the re-read before the guard, and the turn's own follow read.
+    expect(h.entries("recv").filter((entry) => entry.method === "_account/read")).toHaveLength(3)
+    await h.dispose()
+  })
+
+  test("a re-read that cannot be read keeps the old reading and the refusal", async () => {
+    const h = harness(
+      {
+        accountByRead: [account(100.4, false, PAST_RESET), { ...CHAT, budget: undefined }],
+        turns: [[{ text: "must not run" }]],
+      },
+      { allowPayg: false },
+    )
+    const result = await h.settle({ prompt: userPrompt("go") })
+    expect(result.error).toBeInstanceOf(Refused)
+    expect(refusalText(result)).toBe(GUARD(PAST_DAY))
+    expect(h.prompts()).toHaveLength(0)
+    expect(h.entries("recv").filter((entry) => entry.method === "_account/read")).toHaveLength(2)
+    await h.dispose()
+  })
+
 })
