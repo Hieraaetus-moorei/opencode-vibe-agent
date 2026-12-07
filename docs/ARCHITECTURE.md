@@ -398,9 +398,14 @@ catalogue: on Windows a background child that inherited the directory as its cwd
 directory is left in place either way, so withholding the catalogue would only turn a hygiene failure into no provider.
 Every discovery scratch directory lives under one parent, `<os temp>/opencode-vibe-agent/`, which is used only when it is
 provably this plugin's own: created 0700, a plain directory rather than a link, and on POSIX owned by this user with no
-group or other write bits. An activation sweeps that parent's `discovery-*` entries older than 30 minutes — at most 200, one
-removal attempt each, best effort, never a reason to withhold a catalogue, and reported as one note in the same line. A
-parent that is a link, a file or another user's is neither swept nor entered, and discovery falls back to the plain
+group or other write bits. An activation sweeps that parent's `discovery-*` entries older than 30 minutes, one removal
+attempt each, best effort, never a reason to withhold a catalogue, and reported as one note in the same line. 0.1.1's own
+`vibe-agent-discovery-*` directories are the second site and live in the temp root rather than under the parent, so they
+are swept first and whatever the parent's verdict is: a host that crashed mid-refresh left one beside a parent this
+version may refuse. Both sites are one implementation and draw on one budget of 200 removals per activation — the legacy
+entries first — because an activation that finds a pile in the shared temp directory must not stall the host's loop and
+then start on the parent's; a directory that is a link is skipped, and on POSIX so is one another account owns. A parent
+that is a link, a file or another user's is neither swept nor entered, and discovery falls back to the plain
 `vibe-agent-discovery-*` directory 0.1.1 created, so an unusable parent never costs a provider. A host that exited
 mid-refresh therefore costs one empty directory, and only until the next refresh. Removing that directory retries,
 because Bun's `fs.rmSync` ignores `maxRetries` and `retryDelay` (`src/temp.ts`), and the wait between attempts is a
@@ -529,17 +534,19 @@ is a surface that does not exist.
 ### 3.11 Diagnostics
 
 Every warning and error this plugin raises goes through one sender, `Notifier` (`src/notify.ts`), and is read three
-times: a line in the host's log, which is what a support report starts from and the only reading that survives a TUI
-that was not running; a toast or a system notification on whichever surface is watching (§3.10); and the sink, which is
-how the server part keeps its own log and publishes each notice as it accepts it. The line is `[vibe-agent] <message>`,
-written to stderr, and `Notifier` is the only place that composes the marker — the helpers that word a failure
+times: a line in this plugin's own log file and on stderr, which is what a support report starts from and the only
+reading that survives a TUI that was not running; a toast or a system notification on whichever surface is watching
+(§3.10); and the sink, which is how the server part keeps its own log and publishes each notice as it accepts it. The line
+is `[vibe-agent] <message>`, and `Notifier` is the only place that composes the marker — the helpers that word a failure
 (`discovery.failed`, `catalog.empty`, `catalog.failed`, `hostTools.disabled`) return the message alone, so a line cannot
 be logged without it. A notice whose surfaced sentence is prose carries its code separately (`runtime.placeholder`), so
 the toast says what a user has to do and the log still says what to grep for.
 
 `info` is the line and the sink: nothing is wrong, so nothing interrupts a session. A repeat of the same level and
 message is dropped, and the level is part of the key, because the same sentence promoted from a warning to an error is a
-new notice. The notifier never throws: a surface that went away mid-notice, or an emit whose registration was torn down,
+new notice. What answers "already seen" is one key set bounded at 256 entries, oldest first (`src/notices.ts`), because an
+activation lives as long as OpenCode's process does and a turn that re-renders would otherwise grow it for days; a key is
+only forgotten once the plugin has said more than a session could be told. The notifier never throws: a surface that went away mid-notice, or an emit whose registration was torn down,
 costs the line nothing (§2.4).
 
 The surfaced set is the two levels, at the durations OpenCode's own toasts use: an `error` for 20 s, a `warning` for 8 s.
@@ -549,11 +556,39 @@ written, the containment opt-in (§3.5), a bridge or skill that could not be reg
 a session raises (§5). A surface that cannot be reached — an older host, a registration the rpc domain refused — costs
 the toast and not the line, and says so once as `notices.unavailable`.
 
-Where the lines land is the host's business, but it is worth naming for a report. `console.error` from a plugin is the
-server process's stderr, which OpenCode records in its own log directory — `<XDG_DATA_HOME|~/.local/share>/opencode/log`
-on every platform, because OpenCode roots its global directories on XDG (`@opencode/util/dist/global.js:19`, `roots` from
-`global-roots.js`). `VIBE_AGENT_DEBUG=1` adds one line per lifecycle event (ids, reasons and outcomes, never prompt, file
-or credential content), and `--print-logs` on the server shows the same stream live.
+Where the lines land is this plugin's own business, because the host does not record them: OpenCode spawns the server
+with stderr ignored or with an 8 KB in-memory ring, so `grep '[vibe-agent]' opencode.log` finds nothing and a line that
+only went to stderr never reaches the report it was written for. `Notifier` therefore writes each line twice — stderr
+unchanged, and `opencode-vibe-agent.log` in the host's log directory, `<XDG_DATA_HOME|~/.local/share>/opencode/log` on
+every platform (`src/log.ts`). The directory is the host's own, resolved the way the host resolves it: XDG on every
+platform (`packages/util/src/global.ts`, `@opencode/util/dist/global-roots.js`), which is the rule §3.12 records for the
+config directory, and `packages/util/src/observability/logging.ts` is where the files the host rotates are built. A
+Windows user therefore gets `%USERPROFILE%\.local\share\opencode\log`, and the plugin's file sits beside the host's own.
+Every file line carries the instant and the pid that wrote it — `<ISO instant> [<pid>] [vibe-agent] <line>` — because two
+OpenCode processes append to one file and a report has to say which process a line came from. One notice is one line
+there: a notice that carries a child's stderr tail keeps the newlines `sanitize` leaves in it on stderr, and they are
+escaped on the way into the file, because the file is what a report greps line by line. Both entrypoints write it — the
+server part as it raises a notice, and the TUI entrypoint for what only it can raise (a runtime it could not resolve
+while no server answered), while what the server already reported reaches the TUI as `show`, which writes nothing.
+
+The file is bounded, and there is one of them rather than one per process: past 1 MiB it is renamed over
+`opencode-vibe-agent.log.1` and started again, so neither file holds more than the cap and the line that made it exceed,
+and the backup the rotation replaces is the one copy it discards. A rotation a peer's open handle refuses on Windows
+costs size and not the line — the live file keeps growing until a rotation succeeds — because a plugin that threw over a
+log would cost the turn.
+
+Rotation is checked before each append and tolerates the two races concurrent appends produce: a peer that rotated first
+(`ENOENT`), and a peer that holds the file open on Windows (`EBUSY`, `EPERM`). A write that cannot be made disables the
+file for the rest of the process, after one `log.disabled` line on stderr — never a throw into the plugin (§2.4). stderr
+is written first, so the file is an addition: losing it costs the copy a report is read from, not the notice.
+
+`VIBE_AGENT_DEBUG=1` adds one line per lifecycle event (ids, reasons and outcomes, never prompt, file or credential
+content) through the same writer, with two bounds. Each payload is `sanitize(JSON.stringify(data), 400)`, so a note that
+was handed a whole tool result cannot write it through, and one activation writes at most 200 notes before counting the
+rest and reporting them once as `debug.suppressed <n>` at dispose — a session that re-renders must not fill the file with
+the same event. The cap belongs to the activation, so a reload starts a fresh count, and the count is written even when
+the teardown before it throws. `--print-logs` on the server still shows the live stream, which is the one reading the file
+does not replace.
 
 ### 3.12 Plugin configuration file
 
@@ -665,7 +700,16 @@ With the bridge on, each session's `session/new`/`session/load` declares one pri
 plugin, which holds the park bound to the served session, execution and generation. The endpoint is a named pipe on
 Windows; elsewhere it is a unix socket under the platform's temp directory when the whole path fits `sun_path` (103
 bytes, macOS's limit), and otherwise under `/tmp` inside a directory created 0700 and removed with it — a path the
-kernel truncates would leave a bridge nothing can connect to. That name is random for each generation and carries no
+kernel truncates would leave a bridge nothing can connect to. A clean stop removes the endpoint; a crash leaves it, and
+because the name is random per generation nothing would ever reach that file again, so a bridge sweeps the directory it is
+about to bind in before it binds there (`sweepStaleEndpoints`, `src/acp/bridge.ts`). Staleness is a connection attempt and
+not an age: two OpenCode processes run at once and a generation that has been up for hours has a socket file exactly as
+old as a dead one, so an entry is a candidate by shape — `vibe-agent-bridge-<hex>.sock`, or the `vibe-agent-<hex>`
+directory the short-path form uses — by an age past 30 minutes and by owner, and is removed only when nothing answers on
+it. A probe that times out is treated as alive and the next activation asks again; at most 200 are probed per activation,
+together, and a probe or removal that fails costs the sweep and never the activation.
+
+That name is random for each generation and carries no
 secret, because a pipe name is listable; the name is in the bridge's argv, so a descriptor cached from an older
 generation never attaches a stale process. A listener that cannot bind is not a failed activation: it is a
 `hostTools.disabled` line naming the endpoint and the platform's error, the bridge is closed, no session declares the

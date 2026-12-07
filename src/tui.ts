@@ -19,6 +19,7 @@
 import type { Plugin } from "@opencode/plugin/tui"
 import type { PluginOptions } from "@opencode/plugin"
 import { PLUGIN_ID } from "./config.ts"
+import { LogFile } from "./log.ts"
 import {
   NOTICE_EVENT_TYPE,
   NOTICE_TITLE,
@@ -149,13 +150,19 @@ export async function followNotices(notifier: Notifier, host: NoticeHost): Promi
  * One TUI startup: the surface, the server's notices, and this process's own reading of the
  * same facts, all through one notifier. Returns the cleanup the host runs when the plugin goes
  * away.
+ *
+ * The notifier writes the plugin's own log file as well as stderr (§3.11): what this process
+ * raises on its own — a runtime it could not resolve while no server answered — is the notice a
+ * report needs most, and a line that only reached this process's stderr is a line the host did
+ * not record. What the server already raised arrives through `show`, which writes nothing.
  */
 export async function startupSurface(
   host: NoticeHost,
   options: PluginOptions,
   locate: StartupOptions = {},
 ): Promise<() => void> {
-  const notifier = new Notifier({ surface: { show: (toast) => host.ui.toast.show(toast) } })
+  const log = new LogFile()
+  const notifier = new Notifier({ surface: { show: (toast) => host.ui.toast.show(toast) }, write: (line) => log.line(line) })
   const stop = await followNotices(notifier, host)
   for (const notice of await startupNotices(options, locate)) notifier.notify(notice.level, notice.message)
   return stop

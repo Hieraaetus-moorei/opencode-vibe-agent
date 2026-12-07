@@ -1805,6 +1805,7 @@ describe("A7 foreign provider history", () => {
           readonly seen?: { readonly count: number }
           readonly messages?: number
           readonly foreign?: readonly string[]
+          readonly journal?: readonly { readonly id?: string; readonly covers: number }[]
         }
       | undefined
   }
