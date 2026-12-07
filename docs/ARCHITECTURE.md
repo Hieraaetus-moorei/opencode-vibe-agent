@@ -239,10 +239,13 @@ If an OpenCode request does not extend the delivered user messages (edit, revert
 compaction, or the same text carrying a different image), the plugin first tries the runtime's native branch: a fork
 uses `session/fork` at the boundary's Vibe journal id, and a revert uses Vibe's `rewind/to` extension. The anchor comes
 from OpenCode's `context` hook (the only place an OpenCode message id exists) and a `session/load` replay (the only
-protocol read that carries Vibe's journal ids for a non-VS-Code client). Native branching is used only when the
-boundary is the edge of one Vibe prompt; a boundary inside a multi-message prompt, a runtime without the methods, or a
-failed request falls through to the fallback below. The anchor is positional: the `k`-th OpenCode user message is placed
-in the journal entry the stored `covers` counts put it in, so repeated text ("go", "continue") names the right entry.
+protocol read that carries Vibe's journal ids for a non-VS-Code client). The cut is always a prompt edge: a boundary
+inside a prompt that carried several messages — a seed packing the visible history, a catch-up, the notice a host
+stores in front of a user message — cuts at that entry's own edge, and the messages between the cut and the boundary
+are delivered again by the next request rather than dropped. A boundary no entry reaches (a fork before the first
+prompt), a runtime without the methods, or a failed request falls through to the fallback below. The anchor is
+positional: the `k`-th OpenCode user message is placed in the journal entry the stored `covers` counts put it in, so
+repeated text ("go", "continue") names the right entry.
 
 Per Vibe entry the row keeps `{ id, covers }`: the id a `session/load` replay named that entry by, and how many
 OpenCode user messages it carries. The count is the part a replay cannot tell back — a seed or a catch-up packs
