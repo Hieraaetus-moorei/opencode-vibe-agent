@@ -32,11 +32,11 @@ function received(h: ReturnType<typeof harness>, method: string) {
   return h.entries("recv").filter((entry) => entry.method === method)
 }
 
-function scripted(turns: number) {
+function scripted(turns: number, extra: Record<string, unknown> = {}) {
   return harness({
-    history: true,
     loadLeak: true,
     turns: Array.from({ length: turns }, (_, index) => [{ text: String.fromCharCode(97 + index) }]),
+    ...extra,
   })
 }
 
@@ -51,9 +51,24 @@ async function say(h: ReturnType<typeof harness>, sessionID: string, ...items: R
   return await send(h, sessionID, ...items)
 }
 
-async function fork(h: ReturnType<typeof harness>, boundary: { readonly type: "before" | "through"; readonly messageID: string }) {
+async function requestFork(
+  h: ReturnType<typeof harness>,
+  boundary: { readonly type: "before" | "through"; readonly messageID: string },
+) {
   await h.sessions.forked({ sessionID: "session-2", parentID: "session-1", boundary })
+}
+
+async function fork(h: ReturnType<typeof harness>, boundary: { readonly type: "before" | "through"; readonly messageID: string }) {
+  await requestFork(h, boundary)
   return await waitFor(() => received(h, "session/fork")[0])
+}
+
+/** A parent with a seed and one follow-up: two journal entries, two messages. */
+async function twoTurns(turns: number, extra: Record<string, unknown> = {}) {
+  const h = scripted(turns, extra)
+  await say(h, "session-1", "one")
+  await say(h, "session-1", "one", "two")
+  return h
 }
 
 function noFreshSession(h: ReturnType<typeof harness>) {
@@ -93,6 +108,15 @@ describe("native branch", () => {
     expect(h.prompts().at(-1)).not.toContain("one")
     expect(h.prompts().at(-1)).not.toContain("two")
     expect(text(parts)).toBe("c")
+    // The child's own counts start at the fork: two parent entries plus its own
+    // message, with its own coverage and no wake ledger inherited from the parent.
+    const child = h.storage.values.get("session/session-2") as
+      | { seen?: { count?: number }; messages?: number; covers?: number[]; wakes?: string[] }
+      | undefined
+    expect(child?.seen?.count).toBe(3)
+    expect(child?.messages).toBe(3)
+    expect(child?.covers).toEqual([1, 1, 1])
+    expect(child?.wakes).toBeUndefined()
     await h.dispose()
   })
 
@@ -227,6 +251,94 @@ describe("native branch", () => {
     // The ordinary path: a new Vibe session seeded with the visible history.
     expect(received(h, "session/new")).toHaveLength(2)
     expect(h.prompts().at(-1)).toContain("one")
+    await h.dispose()
+  })
+
+  test("repeated prompts fork at the boundary's position, not its text", async () => {
+    const h = scripted(3)
+    await say(h, "session-1", "go")
+    await say(h, "session-1", "go", "go")
+    await say(h, "session-1", "go", "go", "go")
+
+    // Three identical messages: the second must name the second entry, not the
+    // last one whose text ends with "go".
+    const forkRequest = await fork(h, { type: "through", messageID: "m2" })
+    expect(forkRequest.messageId).toBe("u2")
+    await h.dispose()
+  })
+
+  test("repeated prompts rewind the entry that starts at the boundary, not its text", async () => {
+    const h = scripted(3)
+    await say(h, "session-1", "go")
+    await say(h, "session-1", "go", "go")
+    await say(h, "session-1", "go", "go", "go")
+
+    await h.sessions.reverted({ sessionID: "session-1", to: "m3" })
+    const rewind = await waitFor(() => received(h, "_rewind/to")[0])
+    expect(rewind.messageId).toBe("u3")
+    await h.dispose()
+  })
+
+  test("the journal coverage is stored beside the mapping", async () => {
+    const h = scripted(2)
+    // The first request can carry a whole resumed history: the seed is one entry.
+    await say(h, "session-1", "one", "two")
+    const seeded = h.storage.values.get("session/session-1") as { covers?: number[] } | undefined
+    expect(seeded?.covers).toEqual([2])
+
+    await say(h, "session-1", "one", "two", "three")
+    const extended = h.storage.values.get("session/session-1") as { covers?: number[] } | undefined
+    expect(extended?.covers).toEqual([2, 1])
+    await h.dispose()
+  })
+
+  test("a late fork event leaves a child that has already run alone", async () => {
+    const h = scripted(3)
+    await say(h, "session-1", "one")
+    await say(h, "session-1", "one", "two")
+    await say(h, "session-2", "one", "two", "three")
+
+    await h.sessions.forked({
+      sessionID: "session-2",
+      parentID: "session-1",
+      boundary: { type: "through", messageID: "m2" },
+    })
+    expect(received(h, "session/fork")).toHaveLength(0)
+    expect(received(h, "session/new")).toHaveLength(2)
+    await h.dispose()
+  })
+
+  test("a refused fork leaves the lineage seed, whatever its error text", async () => {
+    const h = await twoTurns(3, { forkError: { code: -32602, message: "unrelated protocol failure" } })
+
+    await requestFork(h, { type: "through", messageID: "m1" })
+    expect(received(h, "session/fork")).toHaveLength(1)
+
+    const parts = await say(h, "session-2", "one", "two", "three")
+    expect(received(h, "session/new")).toHaveLength(2)
+    expect(h.prompts().at(-1)).toContain("one")
+    expect(h.prompts().at(-1)).toContain("two")
+    expect(h.prompts().at(-1)).toContain("three")
+    expect(text(parts)).toBe("c")
+    await h.dispose()
+  })
+
+  test("a failed journal read drops the cached options, so the next turn reopens", async () => {
+    const h = await twoTurns(4, { load: { error: "the journal read failed", errorOnce: true } })
+
+    // The fork retires the parent's child and the replacement's first load fails.
+    // The retry is the point: keeping the old options would prompt a session this
+    // child never opened.
+    await requestFork(h, { type: "through", messageID: "m1" })
+    expect(received(h, "session/fork")).toHaveLength(0)
+    expect(received(h, "session/load")).toHaveLength(1)
+
+    const parts = await say(h, "session-1", "one", "two", "three")
+    expect(received(h, "session/new")).toHaveLength(1)
+    expect(received(h, "session/load")).toHaveLength(2)
+    expect(h.prompts().at(-1)).toContain("three")
+    expect(h.prompts().at(-1)).not.toContain("one")
+    expect(text(parts)).toBe("c")
     await h.dispose()
   })
 })

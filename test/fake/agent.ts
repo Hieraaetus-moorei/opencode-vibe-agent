@@ -378,6 +378,8 @@ interface Script {
    * does; `false` models a runtime that only serves `session/load`.
    */
   readonly fork?: boolean
+  /** Refuse every `session/fork` with this error, as a runtime that cannot name the boundary does. */
+  readonly forkError?: { readonly code: number; readonly message: string }
   /**
    * Ignore a `session/cancel` that arrives before the turn is running, as Vibe does while
    * no turn is active (`vibe/acp/session.py:40-43`). The ignored cancel is logged as
@@ -435,6 +437,8 @@ interface Script {
   readonly trust?: string
   readonly load?: {
     readonly error?: string
+    /** Fail only the first `session/load` this child serves, as a transient read does. */
+    readonly errorOnce?: boolean
     readonly replay?: ReadonlyArray<Step>
     /** Send the cumulative counters after the reply instead of before it. */
     readonly usageAfterReply?: boolean
@@ -556,8 +560,8 @@ interface JournalEntry {
 
 const journalPath = join(stateDir, "journal.jsonl")
 
-/** Every journal entry one session holds, in the order the runtime accepted them. */
-function journalEntries(sessionId: string): JournalEntry[] {
+/** Every journal entry in the state directory, in the order the runtime accepted them. */
+function readJournal(): JournalEntry[] {
   let raw: string
   try {
     raw = readFileSync(journalPath, "utf8")
@@ -575,9 +579,14 @@ function journalEntries(sessionId: string): JournalEntry[] {
       // A half-written line the process died inside: no message was recorded for it.
       continue
     }
-    if (entry.sessionId === sessionId) entries.push(entry)
+    entries.push(entry)
   }
   return entries
+}
+
+/** Every journal entry one session holds, in the order the runtime accepted them. */
+function journalEntries(sessionId: string): JournalEntry[] {
+  return readJournal().filter((entry) => entry.sessionId === sessionId)
 }
 
 /**
@@ -586,25 +595,9 @@ function journalEntries(sessionId: string): JournalEntry[] {
  * this read-modify-write never races a concurrent prompt.
  */
 function replaceJournal(sessionId: string, entries: ReadonlyArray<JournalEntry>): void {
-  const kept: string[] = []
-  let raw = ""
-  try {
-    raw = readFileSync(journalPath, "utf8")
-  } catch {
-    // No journal yet: every entry to keep will be written below.
-  }
-  for (const line of raw.split("\n")) {
-    if (line.trim().length === 0) continue
-    let entry: JournalEntry
-    try {
-      entry = JSON.parse(line) as JournalEntry
-    } catch {
-      continue
-    }
-    if (entry.sessionId !== sessionId) kept.push(JSON.stringify(entry))
-  }
-  for (const entry of entries) kept.push(JSON.stringify(entry))
-  writeFileSync(journalPath, kept.length === 0 ? "" : `${kept.join("\n")}\n`, "utf8")
+  const kept = readJournal().filter((entry) => entry.sessionId !== sessionId)
+  const lines = [...kept, ...entries].map((entry) => JSON.stringify(entry))
+  writeFileSync(journalPath, lines.length === 0 ? "" : `${lines.join("\n")}\n`, "utf8")
 }
 
 /**
@@ -1126,8 +1119,13 @@ async function handle(line: string): Promise<void> {
       }
       mcpSpawnAll(params.mcpServers)
       if (script.load?.error) {
-        send({ id, error: { code: -32000, message: script.load.error } })
-        return
+        // `errorOnce` is durable: the state directory remembers the attempt, so a
+        // replacement child starts with the retry rather than the same failure.
+        const attempt = counter(`load-attempt-${sessionId.replaceAll(/[^A-Za-z0-9_-]/g, "_")}`)
+        if (script.load.errorOnce !== true || attempt === 0) {
+          send({ id, error: { code: -32000, message: script.load.error } })
+          return
+        }
       }
       const usage = () =>
         update(
@@ -1166,6 +1164,11 @@ async function handle(line: string): Promise<void> {
       return
     }
     case "session/fork": {
+      if (script.forkError !== undefined) {
+        log({ ev: "recv", method, sessionId: params.sessionId, error: script.forkError.code })
+        send({ id, error: script.forkError })
+        return
+      }
       const source = String(params.sessionId)
       const entries = journalEntries(source)
       if (entries.length === 0) {
@@ -1287,10 +1290,6 @@ async function handle(line: string): Promise<void> {
       turnActive = false
       promptServing = true
       const sessionId = String(params.sessionId)
-      const text =
-        (params.prompt as ReadonlyArray<{ text?: string }> | undefined)
-          ?.map((block) => block.text ?? "")
-          .join("") ?? ""
       log({ ev: "recv", method, sessionId, prompt: params.prompt })
       const prompt = counter("prompt-index")
       const text = (params.prompt as ReadonlyArray<{ text?: string }> | undefined)
@@ -1305,7 +1304,7 @@ async function handle(line: string): Promise<void> {
         // Vibe journals the user message when it accepts the prompt, before it runs any
         // work, and that journal is the session's history. A command is answered by the
         // runtime's own handler and never becomes a user message, so it stays out of it.
-        const messageId = `u${counter("user-message")}`
+        const messageId = `u${counter("user-message") + 1}`
         if (command === undefined) {
           const entry: JournalEntry = { sessionId, messageId, text: text ?? "" }
           appendFileSync(journalPath, JSON.stringify(entry) + "\n", "utf8")

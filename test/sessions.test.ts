@@ -644,6 +644,8 @@ describe("a command prompt", () => {
       vibeSessionId: FIRST,
       seen: { count: 2, hash: expect.any(String) },
       messages: 1,
+      // The seed is one journal entry; the command adds none.
+      covers: [1],
     })
 
     const abort = new AbortController()
@@ -670,6 +672,8 @@ describe("a command prompt", () => {
       vibeSessionId: FIRST,
       seen: { count: 4, hash: expect.any(String) },
       messages: 3,
+      // The command added no journal entry; the other three messages did.
+      covers: [1, 1, 1],
     })
     await h.dispose()
   })
@@ -720,6 +724,7 @@ describe("A6 persistence", () => {
       seen: { count: 2, hash: expect.any(String) },
       // Two prompts reached Vibe, so its history holds two user messages.
       messages: 2,
+      covers: [1, 1],
     })
     await h.dispose()
   })
@@ -1143,6 +1148,7 @@ describe("one accepted turn's durable writes", () => {
       vibeSessionId: FIRST,
       seen: seenOf(prompt, 1),
       messages: 1,
+      covers: [1],
     })
     await h.dispose()
   })
