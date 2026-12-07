@@ -440,11 +440,15 @@ out beside a teardown still in flight.
 ### 3.8 Plugin reload and generation routing
 OpenCode caches one language model per location and serves it again after this plugin's hooks are replaced, so a model
 created by a retired generation would otherwise run on a disposed runtime
-(`packages/core/src/aisdk.ts:270-271,337-338`). Each activation therefore registers its runtime in a module-scope
-router under a fresh generation id, and the `model.request` hook — which OpenCode reads from the live generation on
-every request (`plugin/hooks.ts:88-96`, `session/model-request.ts:355`) — writes that id into a provider request header.
+(`packages/core/src/aisdk.ts:270-271,337-338`). Each activation therefore registers its runtime, under a fresh
+generation id, in a router shared by the whole process — a map under a `Symbol.for` key, beside the child registry —
+and the `model.request` hook — which OpenCode reads from the live generation on every request
+(`plugin/hooks.ts:88-96`, `session/model-request.ts:355`) — writes that id into a provider request header.
 The language model holds no runtime of its own: it resolves the generation per request, which keeps locations and
 sessions isolated. A request that no live generation backs is refused with a message stating that nothing was sent.
+The registry is on the process because the reload replaces the module as well: a module-level map would come back
+empty in the instance that replaced it, and a generation that is still serving would answer no request. The key does
+not move with the plugin id, for the same reason the child registry's does not.
 Each generation still owns its children, permissions and storage. Disposal retires the generation before it disposes
 the runtime, and a stale finalizer cannot remove a newer registration of the same id. A reload still ends a turn that
 was running: the models are routed, the interrupted stream is not resumed.
