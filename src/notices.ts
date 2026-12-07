@@ -217,10 +217,50 @@ export const NOTICES_RPC = {
 } satisfies Rpc.PortableDefinition
 
 /**
- * The `pending` handler's whole body, as the host's RPC layer wants it: the log, and nothing a
- * caller can move. Kept apart from the Effect that registers it so a test reads the same
- * function the activation registers.
+ * The server part's end of §3.10: the log a surface replays, and the live channel it listens on.
+ *
+ * `accept` is the notifier's sink, so everything this part raises lands here whether or not a
+ * surface is reachable: the log is the record, and `attach` is what makes a notice also travel.
  */
-export function pendingNotices(log: NoticeLog): PendingOutput {
-  return { notices: log.list() }
+export class NoticeChannel {
+  readonly #log = new NoticeLog()
+  #emit: ((notice: Notice) => void) | undefined
+
+  /** Keeps the notice if it is news, then tells the surfaces that are listening. */
+  accept(entry: Notice): void {
+    if (!this.#log.append(entry)) return
+    this.#emit?.(entry)
+  }
+
+  /** What `pending` answers: the log as it stood when a surface asked. */
+  pending(): PendingOutput {
+    return { notices: this.#log.list() }
+  }
+
+  /**
+   * Publishes every accepted notice to `emit`, and answers the way to stop: the registration is
+   * cleared at teardown, so an emit never outlives the rpc it belongs to.
+   */
+  attach(emit: (notice: Notice) => void): () => void {
+    this.#emit = emit
+    return () => {
+      if (this.#emit === emit) this.#emit = undefined
+    }
+  }
+}
+
+/**
+ * The sentence every resolution failure ends with, so the notice names the way out instead of
+ * only what is wrong.
+ */
+export const PLACEHOLDER_HINT =
+  "The Vibe provider stays registered with one placeholder model; select it in a session for the full steps."
+
+/**
+ * The one wording of a resolution failure (§3.10). Activation raises it, and a surface that
+ * cannot reach the activation raises it too, so one missing runtime never arrives as two
+ * toasts that disagree.
+ */
+export function runtimePlaceholder(error: string): string {
+  return `${error}\n\n${PLACEHOLDER_HINT}`
 }

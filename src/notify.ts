@@ -1,22 +1,32 @@
 // One notice, two readings (ARCHITECTURE §3.11).
 //
-// A warning or an error says the same thing twice: a line in the host's log — what a
-// support report is read out of, and the only reading that survives a TUI that was not
-// running — and a toast on whichever surface can show one. `info` is a log line only: a
-// notice that nothing is wrong with must not interrupt a session.
+// A warning or an error says the same thing twice: a line in the host's log — what a support
+// report is read out of, and the only reading that survives a TUI that was not running — and a
+// toast on whichever surface can show one. `info` is a log line only: a notice that nothing is
+// wrong with must not interrupt a session.
 //
-// A repeat of the same notice at the same level is dropped. Discovery fails once per
-// activation and again on every refresh, and a session that kept re-raising the same
-// sentence would bury the first line that explained it.
+// A repeat of the same notice at the same level is dropped. Discovery fails once per activation
+// and again on every refresh, and a session that kept re-raising the same sentence would bury
+// the first line that explained it.
 //
-// The surface is the shape OpenCode's own toast takes (ARCHITECTURE §3.10,
-// `@opencode/plugin/dist/tui/context.d.ts`, `ToastOptions`): a title, the message, a
-// variant from that union, and a duration in milliseconds. Nothing here knows where the
-// toast goes, so a fake surface is the whole rig a test needs, and a host that grows a
-// second surface costs one adapter.
+// What this process accepts also goes to a sink, which is how the server part keeps its log and
+// tells the surfaces that are listening (§3.10). The notice the sink receives is the one §3.10
+// defines, so the line, the toast and the event describe one thing.
+//
+// The surface is the shape OpenCode's own toast takes (§3.10,
+// `@opencode/plugin/dist/tui/context.d.ts`, `ToastOptions`): a title, the message, a variant from
+// that union, and a duration in milliseconds. Nothing here knows where the toast goes, so a fake
+// surface is the whole rig a test needs.
 
-/** The three things a notice can be; the host's toast takes @opencode's four minus `success`. */
-export type NoticeLevel = "info" | "warning" | "error"
+import {
+  NOTICE_DURATION,
+  NOTICE_TITLE,
+  SURFACED,
+  notice,
+  noticeKey,
+  type Notice,
+  type NoticeLevel,
+} from "./notices.ts"
 
 /** What a surface that shows a notice takes, structurally OpenCode's own `ToastOptions`. */
 export interface ToastOptions {
@@ -31,64 +41,91 @@ export interface ToastSurface {
   show(options: ToastOptions): void
 }
 
-/** The title every toast this plugin shows carries, so one is recognisable at a glance. */
-export const NOTICE_TITLE = "Vibe Agent"
-
-/**
- * How long a toast stays up. An error is the one a user has to act on, so it holds for the
- * 20 s §3.10's startup notice used; a warning takes the 8 s OpenCode's own warnings use.
- */
-export const NOTICE_DURATION: Readonly<Record<NoticeLevel, number>> = {
-  info: 5_000,
-  warning: 8_000,
-  error: 20_000,
+/** What one notice says besides its level and message. */
+export interface NoticeOptions {
+  /**
+   * The log line, when it has to say more than the surfaced sentence does — the event code a
+   * report is grepped by, in front of the message a user reads. Absent is the message itself.
+   */
+  readonly line?: string
 }
-
-/** The levels worth interrupting a session for. */
-const TOASTED: ReadonlySet<NoticeLevel> = new Set<NoticeLevel>(["warning", "error"])
 
 export interface NotifierOptions {
   /** Absent where this process has no surface: the server part has none (§3.10). */
   readonly surface?: ToastSurface
   /** Where the log line goes; stderr by default, which the host's server log captures. */
   readonly write?: (line: string) => void
+  /** Called once per accepted notice, after the log line, and before the surface sees it. */
+  readonly sink?: (notice: Notice) => void
 }
 
 export class Notifier {
   readonly #surface: ToastSurface | undefined
   readonly #write: (line: string) => void
+  readonly #sink: ((notice: Notice) => void) | undefined
   readonly #seen = new Set<string>()
 
   constructor(options: NotifierOptions = {}) {
     this.#surface = options.surface
     this.#write = options.write ?? ((line) => console.error(line))
+    this.#sink = options.sink
   }
 
   /**
-   * Whether this notice was the first of its kind. A repeat is not written and not shown:
-   * the first one already said it, and §3.11 answers for exactly one line per reason.
+   * Whether this notice was the first of its kind. A repeat is not written, not sunk and not
+   * shown: the first one already said it, and §3.11 answers for exactly one line per reason.
    *
-   * This never throws. The surface belongs to another part of the host — a toast raised
-   * from a disposed TUI must cost the log line nothing, and never fail the turn that
-   * reported a real problem (§2.4).
+   * This never throws. The surface and the sink belong to other parts of the host — a toast
+   * raised from a disposed TUI, or an emit from an rpc that was torn down, must cost the log
+   * line nothing and never fail the turn that reported a real problem (§2.4).
    */
-  notify(level: NoticeLevel, message: string): boolean {
-    // The level is part of the key: the same sentence promoted from a warning to an error
-    // is a different notice, and a separator keeps `warning` + ` a` from colliding with
-    // `warning a`.
-    const key = `${level}\u0000${message}`
+  notify(level: NoticeLevel, message: string, options: NoticeOptions = {}): boolean {
+    if (!this.#accept(level, message)) return false
+    this.#write(`[vibe-agent] ${options.line ?? message}`)
+    this.#emit(notice(level, message))
+    this.#toast(NOTICE_TITLE, level, message)
+    return true
+  }
+
+  /**
+   * Shows a notice another process already wrote: its log line and its event were that
+   * process's, so only the surface is left. It shares the dedupe with `notify`, which is what
+   * keeps one problem from toasting twice in different words when a surface replays the
+   * server's log and also reads the same facts itself (§3.10).
+   */
+  show(entry: Notice): boolean {
+    if (!this.#accept(entry.level, entry.message)) return false
+    this.#toast(entry.title, entry.level, entry.message)
+    return true
+  }
+
+  /** Records the notice if it is news. The key is the level and the message (§3.11). */
+  #accept(level: NoticeLevel, message: string): boolean {
+    const key = noticeKey(level, message)
     if (this.#seen.has(key)) return false
     this.#seen.add(key)
-    this.#write(`[vibe-agent] ${message}`)
-    if (!TOASTED.has(level)) return true
-    const surface = this.#surface
-    if (surface === undefined) return true
-    try {
-      surface.show({ title: NOTICE_TITLE, message, variant: level, duration: NOTICE_DURATION[level] })
-    } catch {
-      // The line above is the reading that cannot fail; a surface that went away mid-notice
-      // is the surface's problem, not the notice's.
-    }
     return true
+  }
+
+  #emit(entry: Notice): void {
+    if (this.#sink === undefined) return
+    try {
+      this.#sink(entry)
+    } catch {
+      // The line above is written and cannot fail. A surface or an event that went away
+      // mid-notice is not the notice's problem.
+    }
+  }
+
+  /** A toast, for the levels worth interrupting a session for; a no-op without a surface. */
+  #toast(title: string, level: NoticeLevel, message: string): void {
+    if (!SURFACED.has(level)) return
+    const surface = this.#surface
+    if (surface === undefined) return
+    try {
+      surface.show({ title, message, variant: level, duration: NOTICE_DURATION[level] })
+    } catch {
+      // The line above is the reading that cannot fail.
+    }
   }
 }

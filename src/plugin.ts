@@ -63,6 +63,7 @@ import {
   type RuntimeResolution,
 } from "./runtime/locate.ts"
 import { register, retire } from "./runtime/router.ts"
+import { NOTICES_RPC, NoticeChannel, runtimePlaceholder } from "./notices.ts"
 import { Notifier } from "./notify.ts"
 import { readSettings, resolveOptions, settingsPath, settingsWarning } from "./settings.ts"
 
@@ -107,8 +108,27 @@ export default Plugin.define({
       const file = readSettings(settingsFile)
       // Every warning this part raises goes through one notifier: one log line each, a
       // repeat dropped, and a toast when this process has a surface for one. The server
-      // part has none (§3.10), which is why the TUI entrypoint exists.
-      const notifier = new Notifier()
+      // part has none itself (§3.10): what it accepts also goes to the notice log and, once
+      // the rpc below is registered, to the surfaces that are listening for it.
+      const notices = new NoticeChannel()
+      const notifier = new Notifier({ sink: (entry) => notices.accept(entry) })
+      // The channel itself is soft (§2.4): a host whose rpc domain refuses the registration
+      // costs a surface that channel, never the activation that serves every turn. A warning
+      // raised before it is still logged, and still replays from `pending`.
+      const registered = yield* Effect.exit(
+        ctx.rpc.register(NOTICES_RPC, { pending: () => Effect.sync(() => notices.pending()) }),
+      )
+      if (Exit.isSuccess(registered)) {
+        const registration = registered.value
+        const detach = notices.attach((entry) => {
+          // A fire-and-forget publish: the notice was already logged, and an event nobody
+          // received is not worth failing the code that raised a real problem.
+          Effect.runFork(registration.events.emit("notice", entry))
+        })
+        yield* Effect.addFinalizer(() => Effect.sync(detach))
+      } else {
+        notifier.notify("warning", `notices.unavailable ${sanitize(Cause.squash(registered.cause), 400)}`)
+      }
       const ignored = settingsWarning(settingsFile, file.warnings)
       if (ignored !== undefined) notifier.notify("warning", ignored)
       const merged = resolveOptions({ pluginOptions: options, file, path: settingsFile })
@@ -125,9 +145,12 @@ export default Plugin.define({
           : refused
       // One line per activation, before anything else can fail: which runtime this
       // process runs on, or why there is none. A support report starts with this line.
-      // The resolved line is a note; the placeholder is the one a user has to act on.
+      // The resolved line is a note; the placeholder is the one a user has to act on, and it
+      // is the same sentence the TUI toasts, so the two surfaces cannot disagree (§3.10).
       if (resolved.runtime === undefined) {
-        notifier.notify("error", `runtime.placeholder ${resolved.error}`)
+        notifier.notify("error", runtimePlaceholder(resolved.error), {
+          line: `runtime.placeholder ${resolved.error}`,
+        })
       } else {
         notifier.notify(
           "info",

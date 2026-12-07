@@ -14,7 +14,8 @@
 import type { Plugin } from "@opencode/plugin/tui"
 import type { PluginOptions } from "@opencode/plugin"
 import { PLUGIN_ID } from "./config.ts"
-import { NOTICE_TITLE, Notifier, type NoticeLevel } from "./notify.ts"
+import { NOTICE_TITLE, runtimePlaceholder, type NoticeLevel } from "./notices.ts"
+import { Notifier } from "./notify.ts"
 import { binarySetting, readSettings, resolveOptions, settingsPath, settingsWarning } from "./settings.ts"
 import { resolveRuntime, type LocateOptions, type RuntimeResolution, type VersionProbe } from "./runtime/locate.ts"
 
@@ -38,17 +39,14 @@ export interface StartupOptions extends LocateOptions {
   readonly probeTimeoutMs?: number
 }
 
-/** The sentence every resolution failure ends with, so the toast names the way out. */
-const PLACEHOLDER_HINT =
-  "The Vibe provider stays registered with one placeholder model; select it in a session for the full steps."
-
 /**
  * The runtime notice, or `undefined` when a usable runtime resolved. One function, so every
- * surface words the same failure the same way.
+ * surface words the same failure the same way: the wording itself is `runtimePlaceholder`, which
+ * the server part raises too (§3.10).
  */
 function runtimeNotice(resolved: RuntimeResolution): StartupNotice | undefined {
   if (resolved.runtime !== undefined) return undefined
-  return { level: "error", message: `${resolved.error}\n\n${PLACEHOLDER_HINT}` }
+  return { level: "error", message: runtimePlaceholder(resolved.error) }
 }
 
 /**

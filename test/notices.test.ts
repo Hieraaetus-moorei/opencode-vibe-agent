@@ -13,6 +13,7 @@ import {
   NOTICE_LOG_LIMIT,
   NOTICE_TITLE,
   NOTICES_RPC,
+  NoticeChannel,
   NoticeLog,
   isNotice,
   notice,
@@ -130,6 +131,47 @@ describe("the contract between the server and a surface", () => {
       issues: [{ message: "a notice's level is info, warning or error" }],
     })
     expect(schema["~standard"].validate("a notice")).toEqual({ issues: [{ message: "event must be an object" }] })
+  })
+})
+
+describe("the channel the server part keeps", () => {
+  test("a notice raised before a surface starts is kept, and replayed when it asks", () => {
+    // Activation raises the settings warnings and the runtime line before anything can be
+    // listening: no surface exists yet. The log is what makes the replay possible, and it is
+    // the only way a warning raised at startup reaches a window that opened a second later.
+    const channel = new NoticeChannel()
+    const published: Notice[] = []
+    channel.accept(at("warning", "vibe-agent: the plugin option \"containment\" is ignored", 1))
+    expect(published).toEqual([])
+    channel.attach((entry) => published.push(entry))
+    channel.accept(at("error", "vibe-agent: no runtime was found", 2))
+    expect(published.map((entry) => entry.message)).toEqual(["vibe-agent: no runtime was found"])
+    expect(channel.pending().notices.map((entry) => entry.message)).toEqual([
+      "vibe-agent: the plugin option \"containment\" is ignored",
+      "vibe-agent: no runtime was found",
+    ])
+  })
+
+  test("a repeat reaches the log and the channel once", () => {
+    const channel = new NoticeChannel()
+    const published: Notice[] = []
+    channel.attach((entry) => published.push(entry))
+    channel.accept(at("error", "discovery.failed stopped", 1))
+    channel.accept(at("error", "discovery.failed stopped", 2))
+    expect(channel.pending().notices).toHaveLength(1)
+    expect(published).toHaveLength(1)
+  })
+
+  test("a detached channel keeps logging and stops publishing", () => {
+    // Teardown clears the registration, and the notice that arrives during it must still be
+    // logged: the line is the record, the event is the convenience.
+    const channel = new NoticeChannel()
+    const published: Notice[] = []
+    const detach = channel.attach((entry) => published.push(entry))
+    detach()
+    channel.accept(at("error", "teardown.failed the child did not exit", 1))
+    expect(published).toEqual([])
+    expect(channel.pending().notices).toHaveLength(1)
   })
 })
 
