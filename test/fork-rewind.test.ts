@@ -64,6 +64,20 @@ async function fork(h: ReturnType<typeof harness>, boundary: { readonly type: "b
   return await waitFor(() => received(h, "session/fork")[0])
 }
 
+/**
+ * A boundary the plugin cannot cut natively, driven through the child it leaves
+ * behind: no `session/fork` is sent and that child opens a fresh seeded session.
+ */
+async function seedAfterFork(
+  h: ReturnType<typeof harness>,
+  boundary: { readonly type: "before" | "through"; readonly messageID: string },
+) {
+  await requestFork(h, boundary)
+  expect(received(h, "session/fork")).toHaveLength(0)
+  await say(h, "session-2", "one", "two", "three")
+  expect(received(h, "session/new")).toHaveLength(2)
+}
+
 /** A parent with a seed and one follow-up: two journal entries, two messages. */
 async function twoTurns(turns: number, extra: Record<string, unknown> = {}) {
   const h = scripted(turns, extra)
@@ -74,6 +88,13 @@ async function twoTurns(turns: number, extra: Record<string, unknown> = {}) {
 
 function noFreshSession(h: ReturnType<typeof harness>) {
   expect(received(h, "session/new")).toHaveLength(1)
+}
+
+/** What a branch that could not cut produces: a fresh seed carrying the visible history. */
+function seededInstead(h: ReturnType<typeof harness>, parts: Awaited<ReturnType<typeof say>>) {
+  expect(text(parts)).toContain("was restarted")
+  expect(h.prompts().at(-1)).toContain("one")
+  expect(h.prompts().at(-1)).toContain("two")
 }
 
 /** What both rewind paths must produce: the edit ran in the same Vibe session. */
@@ -262,11 +283,7 @@ describe("native branch", () => {
 
   test("a boundary the visible context does not hold falls back to the seed", async () => {
     const h = await twoTurns(3)
-    await requestFork(h, { type: "through", messageID: "m9" })
-    expect(received(h, "session/fork")).toHaveLength(0)
-
-    await say(h, "session-2", "one", "two", "three")
-    expect(received(h, "session/new")).toHaveLength(2)
+    await seedAfterFork(h, { type: "through", messageID: "m9" })
     await h.dispose()
   })
 
@@ -334,11 +351,7 @@ describe("native branch", () => {
 
   test("a runtime that does not advertise the fork capability falls back to the seed", async () => {
     const h = await twoTurns(3, { fork: false })
-    await requestFork(h, { type: "through", messageID: "m1" })
-    expect(received(h, "session/fork")).toHaveLength(0)
-
-    await say(h, "session-2", "one", "two", "three")
-    expect(received(h, "session/new")).toHaveLength(2)
+    await seedAfterFork(h, { type: "through", messageID: "m1" })
     await h.dispose()
   })
 
@@ -355,9 +368,7 @@ describe("native branch", () => {
     // Vibe session carrying the whole visible history.
     const parts = await say(h, "session-1", "one", "two")
     expect(received(h, "session/new")).toHaveLength(2)
-    expect(text(parts)).toContain("was restarted")
-    expect(h.prompts().at(-1)).toContain("one")
-    expect(h.prompts().at(-1)).toContain("two")
+    seededInstead(h, parts)
     await h.dispose()
   })
 
@@ -424,9 +435,7 @@ describe("native branch", () => {
     const parts = await say(h, "session-1", "one", "two")
     expect(received(h, "session/load")).toHaveLength(1)
     expect(received(h, "session/new")).toHaveLength(1)
-    expect(text(parts)).toContain("was restarted")
-    expect(h.prompts().at(-1)).toContain("one")
-    expect(h.prompts().at(-1)).toContain("two")
+    seededInstead(h, parts)
     await h.dispose()
   })
 
