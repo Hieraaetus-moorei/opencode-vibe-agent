@@ -198,6 +198,12 @@ export interface PermissionWatch {
 /** How long `session/cancel` gets before the tree is retired. */
 const CANCEL_SETTLE_MS = 5_000
 
+/** How long a fork event waits for the parent turn it raced to finish settling. */
+const FORK_SETTLE_MS = 5_000
+
+/** How long a fork child's first turn waits for the durable `session.forked` event. */
+const FORK_NOTICE_GRACE_MS = 2_000
+
 /**
  * The waits before each resend of a prompt a stale turn refused (§3.1). Cancelling that
  * turn is a notification, so its teardown answers the first resends with the same
@@ -620,6 +626,19 @@ function isCovers(value: unknown): value is number[] {
   return Array.isArray(value) && value.every((count) => typeof count === "number" && Number.isInteger(count) && count > 0)
 }
 
+/** Whether this prompt is a fork child's first request, which OpenCode marks with a notice. */
+function hasForkNotice(prompt: LanguageModelV3Prompt): boolean {
+  for (const message of prompt) {
+    const content = message.content
+    if (typeof content === "string" && content.includes("<fork-notice>")) return true
+    if (!Array.isArray(content)) continue
+    for (const part of content as ReadonlyArray<{ readonly type?: unknown; readonly text?: unknown }>) {
+      if (part.type === "text" && typeof part.text === "string" && part.text.includes("<fork-notice>")) return true
+    }
+  }
+  return false
+}
+
 /** Why a request was refused before it could act; every one is a fail-closed path. */
 export class Refused extends Error {
   constructor(message: string) {
@@ -1003,16 +1022,19 @@ export class Sessions {
    */
   async forked(input: { readonly sessionID: string; readonly parentID: string; readonly boundary: ForkBoundary }): Promise<void> {
     const parent = this.entries.get(input.parentID)
-    // A fork while the parent is mid-turn has no idle journal to read; the
-    // child's first request falls back to the seed rather than racing the turn.
-    if (parent === undefined || parent.live !== undefined) return
+    // A fork while the parent is mid-turn has no idle journal to read, but the event
+    // can arrive while the turn is still settling the reply the user already saw. The
+    // child's first request waits on `forking`, so this work waits for that turn's own
+    // end instead of dropping the only signal that makes the fork native.
+    if (parent === undefined) {
+      this.note("session.fork.skipped", { sessionID: input.sessionID, reason: "parent absent" })
+      return
+    }
     // A late event must not replace the Vibe session of a child that has already
     // run a turn: its own row and journal are what its next prompt extends.
     const child = this.entries.get(input.sessionID)
-    if (
-      child !== undefined &&
-      (child.live !== undefined || child.seen !== undefined || child.vibeSessionId !== undefined)
-    ) {
+    if (child !== undefined && (child.seen !== undefined || child.vibeSessionId !== undefined)) {
+      this.note("session.fork.skipped", { sessionID: input.sessionID, reason: "child already ran" })
       return
     }
     if (this.pendingForks.has(input.sessionID)) return
@@ -1020,22 +1042,49 @@ export class Sessions {
     // cannot point at a journal entry must not cost a restart and a full replay.
     const context = this.contexts.get(input.parentID) ?? []
     const index = context.findIndex((message) => message.id === input.boundary.messageID)
-    if (index < 0) return
+    if (index < 0) {
+      this.note("session.fork.skipped", { sessionID: input.sessionID, reason: "boundary absent" })
+      return
+    }
     const work = this.serialised(input.parentID, async () => {
       try {
+        const live = parent.live
+        if (live !== undefined) {
+          let timer: NodeJS.Timeout | undefined
+          await Promise.race([
+            live.done,
+            new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, FORK_SETTLE_MS)
+              timer.unref?.()
+            }),
+          ])
+          if (timer !== undefined) clearTimeout(timer)
+        }
         if (parent.live !== undefined || this.disposed || this.closed.has(input.parentID)) return
         await this.restore(parent)
         if (parent.vibeSessionId === undefined) return
         const at = this.branchAt(parent, index, input.boundary.type)
-        if (at === undefined) return
+        if (at === undefined) {
+          this.note("session.fork.skipped", { sessionID: input.sessionID, reason: "no journal edge" })
+          return
+        }
         const client = await this.ensureClient(parent)
-        if (!client.capabilities.fork) return
+        if (!client.capabilities.fork) {
+          this.note("session.fork.skipped", { sessionID: input.sessionID, reason: "runtime has no fork" })
+          return
+        }
         const reopened = await this.refreshReplay(parent, client)
         const ids = parent.replayedIds
         const covers = parent.covers
-        if (ids === undefined || covers === undefined || ids.length !== covers.length) return
+        if (ids === undefined || covers === undefined || ids.length !== covers.length) {
+          this.note("session.fork.skipped", { sessionID: input.sessionID, reason: "replay does not match coverage" })
+          return
+        }
         const messageId = ids[at]
-        if (typeof messageId !== "string") return
+        if (typeof messageId !== "string") {
+          this.note("session.fork.skipped", { sessionID: input.sessionID, reason: "no journal id" })
+          return
+        }
         const forked = await reopened.forkSession(
           parent.vibeSessionId,
           parent.cwd,
@@ -1276,6 +1325,19 @@ export class Sessions {
     const sources = (trust: WorkspaceTrust | undefined) =>
       instructionSources(this.options.launcher.env, cwd, trust)
     await this.restore(entry)
+    // A fork child's first request carries OpenCode's `<fork-notice>` and no copied
+    // messages: the parent's turn may still be settling when the durable
+    // `session.forked` event arrives. Give that event a moment to register `forking`
+    // before this turn plans a seed from the child's otherwise empty history.
+    if (entry.vibeSessionId === undefined && hasForkNotice(input.prompt)) {
+      const until = Date.now() + FORK_NOTICE_GRACE_MS
+      while (Date.now() < until && !this.forking.has(sessionID) && !this.pendingForks.has(sessionID)) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 25)
+          timer.unref?.()
+        })
+      }
+    }
     // A fork that completed before this child's first request replaces the
     // seeded copy: the forked Vibe session already holds the history through the
     // boundary, so only the visible keys up to it count as delivered. If the
