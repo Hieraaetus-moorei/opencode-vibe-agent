@@ -14,6 +14,8 @@ this file is wrong and should be fixed in the same commit.
 | Path | What lives there |
 | --- | --- |
 | `src/plugin.ts` | OpenCode plugin entry: registration, discovery, hooks, disposal |
+| `src/tui.ts` | TUI entrypoint: the startup notices, toasted where a plugin has a surface (§3.10) |
+| `src/notify.ts`, `src/settings.ts` | One sender for warnings and errors (§3.11); the plugin's own config file (§3.12) |
 | `src/acp/` | ACP client, the per-session child and Vibe session, permission relay |
 | `src/model/` | `LanguageModelV3` adapter, stream conversion, prompt rendering, context limits |
 | `src/runtime/` | locating `vibe-acp`, spawning and containing it, generation routing |

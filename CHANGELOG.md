@@ -8,7 +8,17 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
-- The `containment` plugin option, `"job"` by default. On Windows a Job Object still owns the child and a child that
+- The plugin's own configuration file, `vibe-agent.json`, in OpenCode's global config directory (`$OPENCODE_CONFIG_DIR`
+  when set, else `<XDG_CONFIG_HOME|~/.config>/opencode`). It is strictly validated: a key this build does not know, or a
+  value that does not fit its key, is ignored with one warning that names the file and lists every entry left out, and
+  the rest of the file still applies. A missing file is the defaults and says nothing. `containment` and the reserved
+  `allowPayg` are read from this file alone, because a cloned project's `opencode.json` can carry plugin options; the
+  same key there is ignored with a warning naming the file. Every other option works from either place, and the file
+  wins. `allowPayg` parses and changes no behaviour in this release.
+- One sender for every warning and error the plugin raises: one `[vibe-agent] <message>` line in OpenCode's log and one
+  toast on whichever surface the process has, with a repeat at the same level dropped so a failure that recurs leaves one
+  line per reason. The TUI entrypoint is the surface that exists today; an `error` stays up 20 s and a `warning` 8 s.
+- The `containment` setting, `"job"` by default, read from `vibe-agent.json`. On Windows a Job Object still owns the child and a child that
   cannot be contained is never started; `containment: "taskkill"` is the explicit job-less opt-in for a host without
   `bun:ffi`, where teardown runs `taskkill /PID <pid> /T /F` and reports the child gone only when its own exit was
   observed. The opt-in gives up kill-on-close, so a host crash can leave the child and its descendants running, and a
@@ -17,6 +27,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- The TUI entrypoint reads `vibe-agent.json` instead of the plugin options, so it judges the runtime the server judged.
+  The warnings it can raise at startup — a settings file it had to ignore, an option it cannot honour, a runtime that is
+  missing or too old — are notices, so each one is a log line whether or not a toast is shown.
 - A catalogue refresh that found nothing new still renews the cache row, so an activation past the six-hour mark no
   longer runs full discovery — and the runtime cold start in front of it — when nothing changed.
 - A cached catalogue is tied to the runtime that discovered it: repointing `binary`, or upgrading the runtime behind the
@@ -28,6 +41,14 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- The startup toast announced in 0.2.0 never appeared because the TUI entrypoint read `binary` from the plugin options,
+  and OpenCode hands a server-reported TUI plugin no options at all: the entry looked for a runtime of its own through
+  `VIBE_ACP_PATH` and `PATH`, and stayed silent whenever an unusable `binary` was the only thing wrong. The entry now
+  reads the same file the server reads, and the toast is a notice, so the same sentence reaches the log in either case.
+  A warning the server raises still reaches the log only: OpenCode 2.4.x gives a server plugin no UI surface and no way
+  to publish the host's own `tui.toast.show`, and the desktop GUI loads a plugin only as a prebuilt CommonJS bundle.
+- The log line's `[vibe-agent]` marker is composed in one place instead of by each helper that words a failure, so a line
+  cannot lose it; `hostTools.disabled`, `discovery.*` and `catalog.*` read the same as before.
 - A failed discovery no longer leaves a provider registered with an empty model list and no explanation. The refresh's
   catch printed `discovery.failed` only when the error's own message could be read, so a rejection with an unreadable
   shape — a null prototype, a throwing `cause` getter, an empty message — reached the silent catch around the refresh and
