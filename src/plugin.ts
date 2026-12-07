@@ -64,7 +64,7 @@ import {
   type RuntimeResolution,
 } from "./runtime/locate.ts"
 import { register, retire } from "./runtime/router.ts"
-import { NOTICES_RPC, NoticeChannel, runtimePlaceholder } from "./notices.ts"
+import { NOTICE_EVENT, NOTICES_RPC, NoticeChannel, runtimePlaceholder } from "./notices.ts"
 import { Notifier } from "./notify.ts"
 import { readSettings, resolveOptions, settingsPath, settingsWarning } from "./settings.ts"
 
@@ -113,24 +113,11 @@ export default Plugin.define({
       // the rpc below is registered, to the surfaces that are listening for it.
       const notices = new NoticeChannel()
       const notifier = new Notifier({ sink: (entry) => notices.accept(entry) })
-      // The channel itself is soft (§2.4): a host whose rpc domain refuses the registration
-      // costs a surface that channel, never the activation that serves every turn. A warning
-      // raised before it is still logged, and still replays from `pending`.
-      const registered = yield* Effect.exit(
-        ctx.rpc.register(NOTICES_RPC, { pending: () => Effect.sync(() => notices.pending()) }),
-      )
-      if (Exit.isSuccess(registered)) {
-        const registration = registered.value
-        const detach = notices.attach((entry) => {
-          // A fire-and-forget publish: the notice was already logged, and an event nobody
-          // received is not worth failing the code that raised a real problem.
-          Effect.runFork(registration.events.emit("notice", entry))
-        })
-        yield* Effect.addFinalizer(() => Effect.sync(detach))
-      } else {
-        notifier.notify("warning", `notices.unavailable ${sanitize(Cause.squash(registered.cause), 400)}`)
-      }
-      const ignored = settingsWarning(settingsFile, file.warnings)
+      // The channel itself is soft (§2.4): a host without an `rpc` group, or one whose domain
+      // refuses the definition, costs a surface that channel, never the activation that serves
+      // every turn. A warning raised before it is still logged, and still replays from `pending`.
+      yield* registerNotices(() => ctx.rpc, notices, notifier)
+      const ignored = settingsWarning(settingsFile, file)
       if (ignored !== undefined) notifier.notify("warning", ignored)
       const merged = resolveOptions({ pluginOptions: options, file, path: settingsFile })
       for (const warning of merged.warnings) notifier.notify("warning", warning)
@@ -166,7 +153,10 @@ export default Plugin.define({
       // The spare is on unless the option says otherwise; a value that is neither absent
       // nor a boolean fails activation here, before any child is started on its strength.
       const raw = merged.settings.prestart
-      if (!isPrestart(raw)) throw new Error(PRESTART_REFUSAL)
+      if (!isPrestart(raw)) {
+        notifier.notify("error", PRESTART_REFUSAL)
+        throw new Error(PRESTART_REFUSAL)
+      }
       const prestart = raw ?? true
       // Windows containment (ARCHITECTURE §3.5): absent is the Job Object, and a child
       // that cannot be assigned to one is refused. `"taskkill"` is the explicit opt-in
@@ -236,8 +226,8 @@ export default Plugin.define({
         store,
         // Every refusal this part raises that a user has to act on is a notice, not only a
         // stream error: the toast it earns is decided in one place (§3.11).
-        notify: (level, message) => {
-          notifier.notify(level, message)
+        notify: (level, message, options) => {
+          notifier.notify(level, message, options)
         },
         // Opt-in diagnostics: lifecycle notes (ids, reasons, outcomes; never content)
         // on stderr, which OpenCode's server log captures.
@@ -807,6 +797,48 @@ export function registerCommands(
       }
     })
     .pipe(Effect.asVoid)
+}
+
+/**
+ * The server part's end of §3.10: the log a surface replays and the event every notice
+ * accepted afterwards is published on.
+ *
+ * The domain is a thunk, not a value, because the host may publish no `rpc` group at all —
+ * an older build, or a stripped one. Reading `ctx.rpc.register` on such a host throws
+ * before an Effect exists, which is why the registration is built inside `Effect.sync` and
+ * run through `Effect.exit`: both that throw and a domain that refuses the definition are
+ * a Cause, and a Cause is a `notices.unavailable` line, never a failed activation (§2.4).
+ * The toasts are what is lost; the log line and this part's own `pending` are not.
+ */
+export function registerNotices(
+  domain: () => Plugin.Context["rpc"] | undefined,
+  notices: NoticeChannel,
+  notifier: Notifier,
+): Effect.Effect<void, never, Scope.Scope> {
+  return Effect.gen(function* () {
+    const registered = yield* Effect.exit(
+      Effect.sync(() => {
+        const rpc = domain()
+        if (rpc === undefined) return Effect.succeed(undefined)
+        return rpc.register(NOTICES_RPC, { pending: () => Effect.sync(() => notices.pending()) })
+      }).pipe(Effect.flatten),
+    )
+    if (Exit.isFailure(registered)) {
+      notifier.notify("warning", `notices.unavailable ${sanitize(Cause.squash(registered.cause), 400)}`)
+      return
+    }
+    const registration = registered.value
+    if (registration === undefined) {
+      notifier.notify("warning", "notices.unavailable this host publishes no rpc domain")
+      return
+    }
+    const detach = notices.attach((entry) => {
+      // A fire-and-forget publish: the notice was already logged, and an event nobody
+      // received is not worth failing the code that raised a real problem.
+      Effect.runFork(registration.events.emit(NOTICE_EVENT, entry))
+    })
+    yield* Effect.addFinalizer(() => Effect.sync(detach))
+  })
 }
 
 /** The fields of the public `model.request` hook this plugin reads. */

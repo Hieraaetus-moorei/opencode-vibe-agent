@@ -24,7 +24,8 @@ All notable changes to this project are documented here. The format follows
   than importing it.
 - The plugin's own RPC, which is how the server part tells a surface anything: `rpc.opencode-vibe-agent.notice` carries
   one notice per warning and error as it is accepted, and `pending` answers the bounded log of what was raised before a
-  surface started. A host whose rpc domain refuses the registration costs the toasts, not the activation.
+  surface started. A host without an `rpc` group, or one whose domain refuses the registration, costs the toasts,
+  not the activation.
 - The plugin's own configuration file, `vibe-agent.json`, in OpenCode's global config directory (`$OPENCODE_CONFIG_DIR`
   when set, else `<XDG_CONFIG_HOME|~/.config>/opencode`). It is strictly validated: a key this build does not know, or a
   value that does not fit its key, is ignored with one warning that names the file and lists every entry left out, and
@@ -49,9 +50,13 @@ All notable changes to this project are documented here. The format follows
   namespace: the desktop app refuses an id equal to it, or one that nests under it, and a refused id means the GUI
   entrypoint never runs — with no message, because a server-reported plugin is optional. The provider id `vibe-agent`
   and every model id are unchanged, so no session's model selection moves. The id is also what the host namespaces this
-  plugin's storage with, so a catalogue cache and the session mapping written under the old id are not read by this
-  release: the first activation rediscovers the models, and an existing OpenCode session continues by replaying its own
-  history (ARCHITECTURE §3.4), which is the same path a missing mapping has always taken.
+  plugin's storage with, so everything written under the old id is orphaned rather than migrated: the catalogue cache
+  (`models`), and one row per OpenCode session (`session/<id>`) holding the delivered count, the in-flight marker with
+  the wake ids it was carrying, and the pending message ids. Nothing reads or deletes the old namespace — the storage
+  domain prefixes its own onto every key it is handed — so the first activation rediscovers the models, and an existing
+  OpenCode session continues by replaying its own history (ARCHITECTURE §3.4), which is the same path a missing mapping
+  has always taken. What is not rebuilt is the wake bookkeeping: a notification a later request still carries is
+  published again instead of being dropped as a repeat (§3.9).
 - The TUI entrypoint reads `vibe-agent.json` instead of the plugin options, so it judges the runtime the server judged.
   The warnings it can raise at startup — a settings file it had to ignore, an option it cannot honour, a runtime that is
   missing or too old — are notices, so each one is a log line whether or not a toast is shown. It also shows what the
