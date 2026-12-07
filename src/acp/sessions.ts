@@ -1845,6 +1845,16 @@ export class Sessions {
           // time, including while the spare is still initializing.
           return target === undefined ? Promise.resolve<PermissionAnswer>("cancelled") : this.permission(target, request)
         },
+        onElicitation: (request, signal) => {
+          const target = spare?.target
+          // The same reading as the permission answer above, for the capability this
+          // child advertised in its own handshake: an ask before adoption has no entry
+          // to create a form for, so it is declined. After adoption it is the session's,
+          // and `entry.forms` travelled with the child that answered here.
+          return target === undefined
+            ? Promise.resolve<CreateElicitationResponse>({ action: "decline" })
+            : this.elicitation(target, request, signal)
+        },
       })
       // The spare's capability is settled while it boots, exactly as a session's is
       // (§4.7): the surface is asked for after the spawn, so its discovery never delays

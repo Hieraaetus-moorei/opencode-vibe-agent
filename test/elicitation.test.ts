@@ -352,6 +352,64 @@ describe("mapElicitation", () => {
 })
 
 describe("elicitation roundtrip", () => {
+  /**
+   * One question asked on this session's child, reported as what the fake heard back.
+   * `adopt` warms a spare first, so the turn runs on the child the pre-start started
+   * instead of one it spawned itself (§3.1).
+   */
+  async function questionOn(adopt: boolean, settle: (forms: MemoryForms, id: string) => void) {
+    const forms = new MemoryForms()
+    const h = harness({ turns: [[{ elicitation: {} }, { text: "asked" }]] }, { hostTools: [], forms })
+    if (adopt) {
+      h.sessions.warm(h.cwd)
+      await waitFor(() => h.entries("start")[0])
+    }
+    const turn = h.drive({ prompt: userPrompt("ask me"), tools: [QUESTION_TOOL, ...PASSED_TOOLS] })
+    const created = await waitFor(() => forms.created[0])
+    settle(forms, created.id)
+    await turn
+    const tools = await waitFor(() => toolsOf(h.entries("mcp-tools")[0]))
+    const facts = {
+      adopted: h.events.filter((event) => event.event === "child.adopted").length,
+      started: h.events.filter((event) => event.event === "child.started").length,
+      metadata: created.input.metadata,
+      answer: h.entries("elicitation-answer")[0]?.answer,
+      // An advertised capability is what drops the host's `question` from the bridge.
+      bridged: tools?.includes("question"),
+    }
+    await h.dispose()
+    return facts
+  }
+
+  test("an adopted spare answers the question it advertised, like a fresh child", async () => {
+    // The pre-start spare advertises `elicitation.form` in its own handshake, so the
+    // session that adopts it drops the host `question` from the bridge. A child whose
+    // callbacks were wired for a session it never had can only decline, which left that
+    // session advertising a native question tool that answered nothing.
+    const answer = (forms: MemoryForms, id: string) => forms.answer(id, { q0: "A" })
+    const adopted = await questionOn(true, answer)
+    const fresh = await questionOn(false, answer)
+
+    expect(adopted).toEqual({
+      adopted: 1,
+      started: 0,
+      metadata: { kind: "question" },
+      answer: { action: "accept", content: { q0: "A" } },
+      bridged: false,
+    })
+    // The same question on a child this session spawned itself: one answer either way.
+    expect(fresh).toEqual({ ...adopted, adopted: 0, started: 1 })
+  })
+
+  test("a dismissed question on an adopted spare cancels the form and the request", async () => {
+    const facts = await questionOn(true, (forms, id) => forms.dismiss(id))
+    expect(facts).toMatchObject({
+      adopted: 1,
+      started: 0,
+      answer: { action: "cancel" },
+    })
+  })
+
   test("advertises form elicitation and returns the answered content", async () => {
     const forms = new MemoryForms()
     const h = harness({ turns: [[{ elicitation: {} }, { text: "answered" }]] }, { forms })

@@ -82,8 +82,9 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   re-warms a spare on its own: one that exited or failed its handshake is replaced by the next real spawn, which is
   what keeps a runtime that keeps failing from being restarted in a loop. Containment is unchanged and owes the spare
   nothing new: it is inside its job or process group before the first ACP byte, its `session/update`,
-  `_session/retrying` and permission callbacks are routed through the entry that adopted it and dropped before that,
-  and dispose ends it with every other tree of that instance. It costs one idle process per activation (README).
+  `_session/retrying`, permission and form-elicitation callbacks are routed through the entry that adopted it and
+  dropped before that, and dispose ends it with every other tree of that instance. It costs one idle process per
+  activation (README).
 - One persistent ACP session per OpenCode session (`session/new`, `cwd` = the session directory).
   `clientCapabilities` advertises no fs or terminal, so Vibe keeps its native tools and reaches the workspace only
   through the tools it contains itself. The one capability this client can advertise is `elicitation.form`, and only
