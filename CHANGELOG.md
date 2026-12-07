@@ -15,10 +15,12 @@ All notable changes to this project are documented here. The format follows
   request — now gives its child up after `idleTimeout`, five minutes by default, through the same contained teardown
   every other end uses. The next message spawns a child, or adopts the spare, and reopens the same Vibe session with
   `session/load`, so a retirement costs one cold start and no re-seed, no lost lineage and no journal or
-  foreign-message state to rebuild. The setting is minutes in `vibe-agent.json` or the plugin options, and the file
-  wins; `0` or `false` never retires. It is a memory setting rather than one that relaxes containment or spends money,
-  so it is not file-only, and a value that is no setting is one warning rather than a silent default. The spare
-  `prestart` keeps is not a session's child and is untouched. Closes #15.
+  foreign-message state to rebuild. A session the runtime will not load again — its log removed, its Vibe home changed —
+  is seeded afresh with the history OpenCode still shows and one warning, instead of the refusal a crashed child's
+  unreadable session earns: the plugin is what ended that child. The setting is minutes in `vibe-agent.json` or the
+  plugin options, and the file wins; `0` or `false` never retires. It is a memory setting rather than one that relaxes
+  containment or spends money, so it is not file-only, and a value that is no setting is one warning rather than a
+  silent default. The spare `prestart` keeps is not a session's child and is untouched. Closes #15.
 - Native user questions: a session whose child can reach this host's own OpenCode form service advertises ACP
   `elicitation.form`, which enables Vibe's `ask_user_question`. The question is mapped to OpenCode's own question dock
   (`session.form.create`) and the answer travels back as ACP content — no bridged MCP call and no 60 s bound. The host's

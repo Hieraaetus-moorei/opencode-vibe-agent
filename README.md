@@ -133,6 +133,11 @@ the runtime's cold start — a second or two, the same wait a `prestart` of `fal
 warm across longer pauses at the price of the memory. The spare `prestart` keeps is separate: it is not a session's child
 and no `idleTimeout` reaches it.
 
+A reopen that fails — the log was removed, the Vibe home changed, another client holds the session — is not the error it
+is for a crashed child: the plugin is what ended that child, so the next message starts a new Vibe session and seeds it
+with the history OpenCode still shows, and one warning says what that cost. The messages survive; Vibe's own tool,
+approval and cache state starts over.
+
 `hostTools` is on by default and exposes whatever OpenCode passes this provider on each request, minus the tools Vibe
 already has natively: bridging `bash` or `read` would only give the model two ways to do one thing. What is left is
 reached through a private MCP server the plugin declares on every Vibe session, so Vibe can call an OpenCode native

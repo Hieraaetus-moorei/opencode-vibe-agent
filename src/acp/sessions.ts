@@ -481,6 +481,13 @@ interface Entry {
    */
   idle?: ReturnType<typeof setTimeout>
   /**
+   * Whether the last child this entry owned was ended for being idle (§3.1). A
+   * `session/load` that fails afterwards is the plugin's own doing rather than the user's,
+   * so that turn recovers on a seeded session instead of refusing; every other end of a
+   * child clears it, and a load that fails after one of those keeps its refusal.
+   */
+  idleRetired?: true
+  /**
    * A retirement whose tree could not be confirmed gone (§3.5). Nothing new starts
    * beside it: the next turn retries the teardown and refuses while it still cannot
    * be proven.
@@ -655,6 +662,13 @@ interface Plan {
   readonly catchUp: CatchUp | undefined
   /** The foreign assistant ids the seed carries, recorded once Vibe accepts it. */
   readonly foreign: ReadonlyArray<string>
+  /**
+   * The foreign assistant ids a seed of this request would carry, whether or not this turn
+   * ends up seeding. A reopen that fails after an idle retirement falls back to that seed
+   * inside the turn that has to start it (§3.1), and the history it renders is the one
+   * OpenCode still shows, so the ids it carries are read here.
+   */
+  readonly seedForeign: ReadonlyArray<string>
   /** Every user message of this request, which becomes the new `seen`. */
   readonly all: ReadonlyArray<string>
   /** The images those messages carry, parallel to `all`. */
@@ -1911,13 +1925,19 @@ export class Sessions {
       const id = (message as IdentifiedMessage).id
       if (id !== undefined) promptIds.add(id)
     }
-    const carried = seedSession ? seedCarried(history, promptIds) : (catchUp?.foreign ?? [])
+    // The foreign answers a seed of this request would carry, read whether or not this
+    // turn seeds: a reopen that fails after an idle retirement falls back to that seed
+    // later, inside `start`, and would otherwise record no foreign history at all and
+    // reseed on every turn after it.
+    const seedForeign = seedCarried(history, promptIds)
+    const carried = seedSession ? seedForeign : (catchUp?.foreign ?? [])
     const plan: Plan = {
       seedSession,
       restart,
       seed: () => transcript(input.prompt, sources(entry.trust), this.seedNote()).seed,
       catchUp,
       foreign: carried,
+      seedForeign,
       all: visible.users,
       images: visible.userImages,
       keys: visible.keys,
@@ -2360,7 +2380,10 @@ export class Sessions {
     }
   }
 
-  private async start(entry: Entry, live: Live, input: RunInput, plan: Plan): Promise<void> {
+  private async start(entry: Entry, live: Live, input: RunInput, planned: Plan): Promise<void> {
+    // What this turn sends, and the one thing that can still change it: a reopen the
+    // plugin's own idle retirement made necessary, which falls back to a seed below.
+    let plan = planned
     const onAbort = () => {
       void this.fence(live, "aborted")
     }
@@ -2376,8 +2399,28 @@ export class Sessions {
       // The abort may have arrived while that lineage teardown held the turn: an
       // aborted turn never spawns, so the wait is followed by a fresh check.
       if (live.fenced.value) throw cancelled()
-      const client = await this.connection(entry, live)
-      const opened = await this.open(client, entry, live)
+      let client = await this.connection(entry, live)
+      let opened: SessionResponse
+      try {
+        opened = await this.open(client, entry, live)
+      } catch (error) {
+        // A session Vibe will not reopen after this plugin ended its child for being idle
+        // is the plugin's own doing, so it is never the user's refusal (§3.1, §2.4): the
+        // turn restarts the lineage and sends the seed a first turn would have sent, which
+        // is the visible history and nothing else, and says what that cost. A row whose
+        // in-flight marker is still unproven keeps its refusal, because a seeded copy would
+        // run messages the reopened session may already hold.
+        const reopening = entry.vibeSessionId
+        const ours = reopening !== undefined && entry.idleRetired === true && entry.unverified === undefined
+        if (!ours || live.fenced.value) throw error
+        const reason = sanitize(error, 300)
+        this.note("session.reopen.failed", { sessionID: entry.sessionID, reason })
+        this.options.notify?.("warning", replacedNotice(reopening, reason))
+        await this.restart(entry, "reopen")
+        plan = { ...plan, seedSession: true, restart: false, catchUp: undefined, foreign: plan.seedForeign }
+        client = await this.connection(entry, live)
+        opened = await this.open(client, entry, live)
+      }
       // A row storage still marks in flight is reconciled against the replay this
       // very load carried, before any setting is written and before anything is sent.
       if (entry.unverified !== undefined) await this.confirm(entry, plan.all)
@@ -3124,10 +3167,12 @@ export class Sessions {
 
   /**
    * A lineage change: the stored mapping is dropped and the child that served it is
-   * retired, so the seeded session starts on a child that has seen nothing (§3.4).
+   * retired, so the seeded session starts on a child that has seen nothing (§3.4). A
+   * `reopen` reason is the same drop for a Vibe session the runtime will not load again:
+   * the seeded session starts over from the history OpenCode still shows (§3.1).
    */
-  private async restart(entry: Entry): Promise<void> {
-    this.note("session.restarted", { sessionID: entry.sessionID, reason: "lineage" })
+  private async restart(entry: Entry, reason: "lineage" | "reopen" = "lineage"): Promise<void> {
+    this.note("session.restarted", { sessionID: entry.sessionID, reason })
     entry.vibeSessionId = undefined
     entry.seen = undefined
     entry.messages = undefined
@@ -4559,7 +4604,7 @@ export class Sessions {
   private retireIdle(entry: Entry): void {
     if (this.disposed || this.entries.get(entry.sessionID) !== entry || !this.idle(entry)) return
     this.note("child.idle_retired", { sessionID: entry.sessionID })
-    void this.retire(entry, "graceful")
+    void this.retire(entry, "graceful", true)
   }
 
   /** A child that exited on its own is retired like any other: its tree is ended. */
@@ -4575,12 +4620,15 @@ export class Sessions {
    * Terminates one child's tree and forgets it, keeping the Vibe session id so the
    * next turn `session/load`s it. `immediate` skips the stdin grace and kills the
    * tree now. Single-flight: every caller for the same child joins one teardown,
-   * and the next spawn awaits it before it starts.
+   * and the next spawn awaits it before it starts. `idle` records that this end was
+   * the idle clock's, which is what lets the load that follows recover with a seed
+   * instead of refusing (§3.1).
    */
-  private retire(entry: Entry, mode: Mode): Promise<void> {
+  private retire(entry: Entry, mode: Mode, idle = false): Promise<void> {
     // Whatever ends the child, no clock outlives it: a timer left behind would fire on a
     // session whose child is already gone, and dispose must leave nothing scheduled.
     this.stopIdle(entry)
+    entry.idleRetired = idle ? true : undefined
     const client = entry.child
     if (!client) return entry.closing ?? Promise.resolve()
     entry.child = undefined
@@ -4699,6 +4747,19 @@ function loadFailure(sessionId: string, error: unknown): Refused {
   return new Refused(
     `vibe-agent: the saved Vibe session ${sessionId} could not be reopened (${text}). Its log may have been ` +
       "removed or its Vibe home changed. Start a new OpenCode session to begin a fresh Vibe session.",
+  )
+}
+
+/**
+ * What a reopen that failed after an idle retirement costs, said where the user reads it
+ * (§3.1, §3.11). The turn itself recovers, so this is a warning and not an error: what
+ * starts over is Vibe's own state, never the conversation, which OpenCode still holds.
+ */
+function replacedNotice(sessionId: string, reason: string): string {
+  return (
+    `The Vibe session ${sessionId} could not be reopened after its child was retired for being idle (${reason}), ` +
+    "so this conversation continues in a new Vibe session seeded with the history OpenCode still shows. The " +
+    "messages are intact; Vibe's own tool, approval and cache state starts over."
   )
 }
 

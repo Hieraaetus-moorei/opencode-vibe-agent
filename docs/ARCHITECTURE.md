@@ -74,7 +74,11 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   command finishes its turn and exits without deleting its session; without it, nothing the plugin controls bounds how
   many such children stay resident. The clock is read again when it fires, so a session that picked up work in the
   meantime keeps its child, and a park keeps it off for as long as the call waits: no deadline in this plugin bounds a
-  parked call, and this one is not the exception that ends one.
+  parked call, and this one is not the exception that ends one. A `session/load` that fails after that retirement is not
+  the refusal this section gives a session that cannot be read: the plugin is what ended that child, so the turn starts a
+  new Vibe session and sends the seed a first turn would have sent, and one warning says what the re-seed cost. A row
+  whose last request is still unproven keeps the refusal, because a seeded copy would run messages the reopened session
+  may already hold.
 - One spare `vibe-acp` is kept ahead of the sessions it serves, unless the `prestart` option is `false`: at
   activation, once the runtime resolves and any catalogue refresh has finished, one child is started for the location's
   directory — or, when that ask only runs after a child was already spawned here, for the directory of that spawn — and

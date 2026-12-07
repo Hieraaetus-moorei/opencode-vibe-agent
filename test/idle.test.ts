@@ -270,4 +270,30 @@ describe("the turn after a retirement", () => {
     expect(started(h)).toBe(2)
     await h.dispose()
   })
+
+  test("a reopen that fails is seeded afresh with one warning, never refused", async () => {
+    const h = harness(
+      { load: { error: "session not found" }, turns: [[{ text: "one" }], [{ text: "two" }]] },
+      { idleTimeoutMs: 200 },
+    )
+    const second = await afterRetirement(h)
+    // The user did nothing to earn a refusal: the plugin is the one that ended that child,
+    // so a Vibe session the runtime can no longer serve is replaced by a fresh one seeded
+    // with the history OpenCode still shows, which is the path a lineage restart uses.
+    expect(second.error).toBeUndefined()
+    expect(text(second.parts)).toBe("two")
+    expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(2)
+    // The whole visible history was seeded into it, not the one message this request
+    // carries: a session that started empty would answer out of nothing.
+    expect(h.prompts()).toEqual([
+      "<opencode-transcript>\n<user>\none\n</user>\n</opencode-transcript>",
+      "<opencode-transcript>\n<user>\none\n</user>\n<user>\ntwo\n</user>\n</opencode-transcript>",
+    ])
+    // What the fallback cost is said once, where the user reads it, and it is not an error:
+    // the turn ran and the conversation is intact.
+    expect(h.notified).toHaveLength(1)
+    expect(h.notified[0]?.level).toBe("warning")
+    expect(h.notified[0]?.message).toContain("could not be reopened")
+    await h.dispose()
+  })
 })
