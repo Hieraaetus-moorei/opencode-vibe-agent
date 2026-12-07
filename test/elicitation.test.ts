@@ -327,6 +327,28 @@ describe("mapElicitation", () => {
     expect(answerOf(form.fields, { q0: "A" })).toEqual({ q0: "A" })
     expect(answerOf(form.fields, {})).toBeUndefined()
   })
+
+  test("reads an empty required multiselect as no answer", () => {
+    // The mapping declares `minItems: 1` for a required multi choice, so an empty list
+    // answers nothing: sending it as `accept` would tell Vibe the user picked a blank
+    // for a question the schema says has at least one answer.
+    const form = formOf(
+      mapElicitation(
+        formRequest({
+          type: "object",
+          properties: {
+            q0: { type: "array", title: "Pick", items: { enum: ["A", "B"] } },
+            q1: { type: "array", title: "Optional", items: { enum: ["C"] } },
+          },
+          required: ["q0"],
+        }),
+      ),
+    )
+    expect(form.fields[0]).toMatchObject({ type: "multiselect", required: true, minItems: 1 })
+    expect(answerOf(form.fields, { q0: [] })).toBeUndefined()
+    // The same empty list on a field that asks for nothing is a real answer.
+    expect(answerOf(form.fields, { q0: ["A"], q1: [] })).toEqual({ q0: ["A"], q1: [] })
+  })
 })
 
 describe("elicitation roundtrip", () => {

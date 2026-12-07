@@ -588,6 +588,10 @@ unavailable costs reads rather than a busy loop. A read that fails or times out 
 session's own wait: one slow read is not an answer, and it must not become a denial the user never saw. `answered`
 returns an ACP `accept` with exactly the form's answer; `cancelled` returns `cancel`; an aborted ACP request cancels
 the form and returns `cancel`; a form the host no longer knows returns `decline`, because nobody is left to answer it.
+An answer that leaves out a required field is a `decline`, and an empty selection on a multiselect that declares
+`minItems: 1` counts as leaving it out: that bound is how the mapping says a required multi choice needs a pick, `[]`
+is not one, and OpenCode's own docks omit an empty selection rather than send it
+(`packages/app/src/session/requests/elicitation-machine.ts:253-257`, `question-machine.ts:275-285`).
 
 The wait is bounded at thirty minutes (`elicitationTimeoutMs` for tests). That is a bound a person can answer a
 question within, not a deadline: no shorter timer in this plugin may end a parked question, the same rule §4.6 states

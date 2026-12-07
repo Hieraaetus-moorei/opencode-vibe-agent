@@ -94,7 +94,17 @@ export function mapElicitation(request: CreateElicitationRequest): MappedElicita
   }
 }
 
-/** The answer OpenCode stored, or `undefined` when a required field is absent. */
+/**
+ * The answer OpenCode stored, or `undefined` when a required field is absent.
+ *
+ * An empty selection on a field that asks for at least one option is read exactly like
+ * an absent value: `minItems: 1` is how this mapping says "pick something", and `[]` is
+ * not a pick. OpenCode's own docks never send one — each omits an empty multiselect
+ * instead (`packages/app/src/session/requests/elicitation-machine.ts:253-257` and
+ * `question-machine.ts:275-285`, v2.4.3) — so a reply carrying `[]` came from something
+ * that did not read the field, and accepting it would answer a required question with a
+ * blank the model reads as chosen.
+ */
 export function answerOf(
   fields: readonly Form.Field[],
   answer: Form.Answer,
@@ -102,13 +112,19 @@ export function answerOf(
   const content: Record<string, Form.Value> = {}
   for (const field of fields) {
     const value = answer[field.key]
-    if (value === undefined) {
+    if (value === undefined || isEmptySelection(field, value)) {
       if (field.type !== "external" && field.required === true) return undefined
       continue
     }
     content[field.key] = value
   }
   return content
+}
+
+/** An empty selection where the field declares that at least one option is needed. */
+function isEmptySelection(field: Form.Field, value: Form.Value): boolean {
+  if (field.type !== "multiselect" || !Array.isArray(value)) return false
+  return value.length === 0 && (field.minItems ?? 0) >= 1
 }
 
 function mapField(
