@@ -103,6 +103,29 @@ describe("A3 the gate runs before any prompt", () => {
     await h.dispose()
   })
 
+  // The two shapes a §5 refusal travels in: a read that threw, and a gate that decided. Both are
+  // the stream error the turn dies on, and both are one line in the log — with the marker
+  // `Notifier` composes, not the one the sentence already carries.
+  for (const [name, script] of [
+    ["a read that threw", { failIdentity: true }],
+    ["a gate that decided", { account: { ...CHAT, status: "unavailable" } }],
+  ] as const) {
+    test(`${name} reports one line without repeating the sentence's marker`, async () => {
+      const h = harness({ ...script, turns: [[{ text: "no" }]] })
+      const result = await h.settle({ prompt: userPrompt("go") })
+
+      expect(h.notified).toHaveLength(1)
+      const [reported] = h.notified
+      expect(reported?.level).toBe("error")
+      // The stream error is unchanged: exactly the sentence the refusal threw.
+      expect(reported?.message).toBe(String((result.error as Error).message))
+      expect(reported?.message.startsWith("vibe-agent: ")).toBe(true)
+      // And the line is that sentence minus the marker, so `[vibe-agent]` carries it once.
+      expect(reported?.options).toEqual({ line: reported?.message.slice("vibe-agent: ".length) })
+      await h.dispose()
+    })
+  }
+
   test("an identity read that fails is a refusal, not a default", async () => {
     const h = harness({ failIdentity: true, turns: [[{ text: "no" }]] })
     const result = await h.settle({ prompt: userPrompt("go") })
