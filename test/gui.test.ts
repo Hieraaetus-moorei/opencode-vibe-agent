@@ -8,6 +8,7 @@
 
 import { describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
+import { PLUGIN_ID } from "../src/config.ts"
 import type { Notice } from "../src/notices.ts"
 
 const SOURCE = readFileSync(new URL("../src/gui-experimental.cjs", import.meta.url), "utf8")
@@ -52,15 +53,28 @@ interface NotificationAsk {
   readonly variant: "default" | "error"
 }
 
+/** One client the window was handed, and everything the bundle did with it. */
+interface FakeClient {
+  readonly rpc: (definition: NoticesDefinition) => {
+    readonly pending: () => Promise<{ notices: readonly Notice[] }>
+    readonly events: { readonly on: (name: string, handler: () => void) => () => void }
+  }
+  /** Every definition the bundle asked this client for. */
+  readonly definitions: NoticesDefinition[]
+  /** Every event name it subscribed to, in order. */
+  readonly subscribed: string[]
+  /** Every `pending` call this client answered, in order. */
+  readonly asked: number
+  /** How many times the subscription this client handed out was dropped. */
+  readonly dropped: number
+  /** Delivers one event on this client's stream, as the bus would. */
+  readonly deliver: (data: BundlePayload) => void
+}
+
 /** What one window's context is made of, as the bundle touches it. */
 interface WindowContext {
   readonly signal: AbortSignal
-  readonly client: {
-    rpc: (definition: NoticesDefinition) => {
-      pending: () => Promise<{ notices: readonly Notice[] }>
-      events: { on: (name: string, handler: (event: { data?: unknown }) => void) => () => void }
-    }
-  }
+  readonly client: FakeClient
   readonly toast: { show: (ask: ToastAsk) => { dismiss(): void } }
   readonly attention: { notify: (ask: NotificationAsk) => Promise<{ notification: boolean; sound: boolean }> }
 }
@@ -75,9 +89,15 @@ type BundlePayload = { readonly [K in keyof Notice]?: Notice[K] | string } | rea
 
 /**
  * The bundle as the app sees it: evaluated as text with `require` unavailable, then its `setup`
- * handed a window. `pending` is whatever the case wants the server to answer.
+ * handed a window. `pending` is what the case wants the server to answer, per client it is asked
+ * on, and `swap` is the host restarting that server under a new client.
  */
-function window(options: { pending?: () => Promise<{ notices: readonly Notice[] }>; focused?: boolean } = {}) {
+function window(
+  options: {
+    pending?: (call: number) => Promise<{ notices: readonly Notice[] }>
+    focused?: boolean
+  } = {},
+) {
   const module: BundleModule = { exports: {} }
   // The app's contract with a bundle: the text is evaluated with these three names in scope, and
   // `module.exports` is what it assigned. The `require` handed over throws, so a bundle that
@@ -91,10 +111,10 @@ function window(options: { pending?: () => Promise<{ notices: readonly Notice[] 
   )
   const toasts: ToastAsk[] = []
   const notifications: NotificationAsk[] = []
-  const subscriptions: string[] = []
-  const definitions: NoticesDefinition[] = []
-  const handlers = new Map<string, (event: { data?: unknown }) => void>()
-  let unsubscribed = 0
+  const clients: FakeClient[] = []
+  // What the case answers per `pending` call across every client, so a restart's replay is the
+  // next answer rather than the same first one.
+  let calls = 0
   const controller = new AbortController()
   // SAFETY: a test process has no DOM, and the bundle reads `document.hasFocus()` only; the stub
   // is installed for the window's lifetime and put back by `close`.
@@ -102,24 +122,56 @@ function window(options: { pending?: () => Promise<{ notices: readonly Notice[] 
   const previous = globals.document
   globals.document = { hasFocus: () => options.focused ?? true }
 
-  const ctx: WindowContext = {
-    signal: controller.signal,
-    client: {
+  /** One client, and the record of what the bundle did with it. */
+  function make(): FakeClient {
+    const definitions: NoticesDefinition[] = []
+    const subscribed: string[] = []
+    const handlers = new Map<string, (event: { data?: unknown }) => void>()
+    let asked = 0
+    let dropped = 0
+    const client: FakeClient = {
       rpc: (definition) => {
         definitions.push(definition)
         return {
-          pending: options.pending ?? (async () => ({ notices: [] })),
+          pending: () => {
+            asked += 1
+            calls += 1
+            return options.pending?.(calls) ?? Promise.resolve({ notices: [] })
+          },
           events: {
             on: (name, handler) => {
-              subscriptions.push(name)
+              subscribed.push(name)
               handlers.set(name, handler)
               return () => {
-                unsubscribed += 1
+                dropped += 1
               }
             },
           },
         }
       },
+      definitions,
+      subscribed,
+      get asked() {
+        return asked
+      },
+      get dropped() {
+        return dropped
+      },
+      deliver(data) {
+        for (const handler of handlers.values()) handler({ data })
+      },
+    }
+    clients.push(client)
+    return client
+  }
+
+  let client = make()
+  // The client is a getter, as the host's own is: the window reads it per call, and a server
+  // restart replaces what that read answers.
+  const ctx: WindowContext = {
+    signal: controller.signal,
+    get client() {
+      return client
     },
     toast: {
       show: (toast) => {
@@ -143,18 +195,31 @@ function window(options: { pending?: () => Promise<{ notices: readonly Notice[] 
     exports: module.exports,
     toasts,
     notifications,
-    subscriptions,
-    definitions,
+    clients,
+    get client() {
+      return client
+    },
+    get definitions() {
+      return clients[0]?.definitions ?? []
+    },
+    get subscriptions() {
+      return clients[0]?.subscribed ?? []
+    },
     get unsubscribed() {
-      return unsubscribed
+      return clients.reduce((total, entry) => total + entry.dropped, 0)
     },
     /** The host disabling or reloading the plugin: the signal aborts before any cleanup runs. */
     abort() {
       controller.abort()
     },
-    /** What the bus delivers: an event as the host shapes it, with unvalidated data. */
+    /** The server restarted: this window gets a new client, and the old one stops delivering. */
+    swap() {
+      client = make()
+      return client
+    },
+    /** What the bus delivers on the window's live client. */
     deliver(data: BundlePayload) {
-      for (const handler of handlers.values()) handler({ data })
+      client.deliver(data)
     },
     /** The window goes away: the cleanup runs and the case's document stub leaves with it. */
     close() {
@@ -176,7 +241,9 @@ describe("the GUI bundle", () => {
   test("it asks for the plugin's own rpc, with the contract the server registered", () => {
     const rig = window()
     const definition = rig.definitions[0]
-    expect(definition?.id).toBe("opencode-vibe-agent")
+    // The id is inlined (the bundle cannot import it), so this is what keeps the two spellings
+    // from drifting: the server's rpc namespace is `PLUGIN_ID` and nothing else.
+    expect(definition?.id).toBe(PLUGIN_ID)
     expect(Object.keys(definition?.methods ?? {})).toEqual(["pending"])
     expect(Object.keys(definition?.events ?? {})).toEqual(["notice"])
     expect(rig.subscriptions).toEqual(["notice"])
@@ -287,6 +354,93 @@ describe("what the window shows", () => {
     rig.abort()
     await settled()
     expect(rig.toasts).toEqual([])
+    rig.close()
+  })
+})
+
+describe("a server restart", () => {
+  test("the next delivery re-subscribes on the new client and replays its log", async () => {
+    // The host replaces `ctx.client` when the server that runs the plugin restarts (gui/core.d.ts,
+    // `BaseContext.client`), and the subscription belongs to the client it was made on. Nothing in
+    // a window announces the change, so the stream the window is still holding is what notices it:
+    // the last frame of the old client moves the subscription, and the replay covers the gap.
+    const rig = window({
+      pending: async (call) =>
+        call === 1 ? { notices: [] } : { notices: [notice({ id: "error-2", message: "discovery.failed stopped" })] },
+    })
+    await settled()
+    const first = rig.client
+    expect(first.subscribed).toEqual(["notice"])
+    expect(first.asked).toBe(1)
+
+    const second = rig.swap()
+    // The stale stream is still the one this window holds, and it is what the restart surfaces:
+    // the old client delivers once more, and the bundle moves to the live one.
+    first.deliver(notice({ id: "warning-1", level: "warning", message: "containment.taskkill kill-on-close is not available" }))
+    await settled()
+
+    expect(first.dropped).toBe(1)
+    expect(second.subscribed).toEqual(["notice"])
+    expect(second.asked).toBe(1)
+    expect(rig.toasts).toEqual([
+      {
+        title: "Vibe Agent",
+        description: "containment.taskkill kill-on-close is not available",
+        variant: "default",
+        duration: 8_000,
+      },
+      { title: "Vibe Agent", description: "discovery.failed stopped", variant: "error", duration: 20_000 },
+    ])
+
+    // And the live client's stream is what carries a notice from then on.
+    second.deliver(notice({ id: "error-3", message: "catalog.empty no models were named" }))
+    expect(rig.toasts).toHaveLength(3)
+    expect(rig.toasts[2]).toEqual({
+      title: "Vibe Agent",
+      description: "catalog.empty no models were named",
+      variant: "error",
+      duration: 20_000,
+    })
+    rig.close()
+    // The cleanup drops the live subscription, not the one it already dropped.
+    expect(first.dropped).toBe(1)
+    expect(second.dropped).toBe(1)
+  })
+
+  test("a replay that repeats across the restart is still shown once", async () => {
+    // Both servers replay the same log entry: the id is what the window dedupes by, so the notice
+    // it already showed is not shown again in the new client's replay.
+    const same = notice({ id: "error-1", message: "discovery.failed stopped" })
+    const rig = window({ pending: async () => ({ notices: [same] }) })
+    await settled()
+    expect(rig.toasts).toHaveLength(1)
+
+    const first = rig.client
+    const second = rig.swap()
+    // The stale stream's last frame is what moves the subscription to the new client.
+    first.deliver(same)
+    await settled()
+    expect(second.asked).toBe(1)
+    expect(rig.toasts).toHaveLength(1)
+    rig.close()
+  })
+
+  test("a client whose calls reject costs the replay and nothing else", async () => {
+    // While the server is unreachable the host hands out a client whose calls all reject. The
+    // window keeps the stream it has and asks the next one for the log when it reads a new client.
+    const rig = window({
+      pending: async (call) => {
+        if (call === 2) throw new Error("the server is restarting")
+        return { notices: [] }
+      },
+    })
+    const first = rig.client
+    const second = rig.swap()
+    first.deliver(undefined)
+    await settled()
+    expect(second.asked).toBe(1)
+    rig.deliver(notice())
+    expect(rig.toasts).toHaveLength(1)
     rig.close()
   })
 })

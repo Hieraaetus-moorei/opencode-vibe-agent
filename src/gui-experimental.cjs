@@ -131,15 +131,19 @@ function notificationFor(notice) {
  * the surface this window has: a toast while it has focus, a system notification while it does
  * not. The same notice is shown once, however many times it arrives.
  *
+ * The client is read from `ctx` at every use, never captured: the host hands this window a new
+ * one after its server restarts (`@opencode/plugin/dist/gui/core.d.ts`, `BaseContext.client`,
+ * "read it where you call it"), and a captured client keeps rejecting. A subscription belongs to
+ * the client it was made on, so a changed one is a subscription that stopped delivering.
+ *
  * @param {object} ctx - The window's context.
- * @param {object} ctx.client - The client of the server that runs the plugin.
+ * @param {object} ctx.client - The client of the server that runs the plugin, re-read per call.
  * @param {object} ctx.toast - The window's toasts.
  * @param {object} ctx.attention - System notifications.
  * @param {AbortSignal} [ctx.signal] - Aborts when the plugin or the window goes away.
  * @returns {() => void} The cleanup: the subscription is dropped and nothing more is shown.
  */
 function setup(ctx) {
-  const rpc = ctx.client.rpc(RPC);
   const shown = new Set();
   let stopped = false;
   const stoppedNow = () => stopped || (ctx.signal !== undefined && ctx.signal.aborted === true);
@@ -158,21 +162,62 @@ function setup(ctx) {
     if (pendingNotification !== null) void ctx.attention.notify(pendingNotification);
   };
 
-  const unsubscribe = rpc.events.on("notice", (event) => present(event === undefined ? undefined : event.data));
+  /**
+   * Shows what the server holds, for the client it is asked on. Not awaited: a window's setup
+   * is synchronous, and the host shows what resolves whenever it resolves. A server that cannot
+   * answer costs the replay, not the subscription — and one that answered late for a client the
+   * window has since replaced is not the client to answer from next time.
+   */
+  const replay = (rpc) => {
+    Promise.resolve()
+      .then(() => rpc.pending())
+      .then((answered) => {
+        if (!isObject(answered) || !Array.isArray(answered.notices)) return;
+        for (const notice of answered.notices) present(notice);
+        attach();
+      })
+      .catch(() => {});
+  };
 
-  // The replay is not awaited: a window's setup is synchronous, and the host shows what resolves
-  // whenever it resolves. A server that cannot answer costs the replay, not the subscription.
-  Promise.resolve()
-    .then(() => rpc.pending())
-    .then((answered) => {
-      if (!isObject(answered) || !Array.isArray(answered.notices)) return;
-      for (const notice of answered.notices) present(notice);
-    })
-    .catch(() => {});
+  /** The client this window is listening on, and the way to stop listening on it. */
+  let subscribed;
+  let drop = () => {};
+
+  /**
+   * Listens on the client the window has now, and replays its log, whenever that is not the
+   * client we are already listening on. Nothing in a window announces the change — `ctx.servers`
+   * is the reactive reading, and a bundle with no owner of its own cannot subscribe to one — so
+   * this runs wherever the window touches the stream: at setup, on every event that still
+   * arrives, and once a replay resolves. `shown` is what keeps the overlap from showing twice.
+   */
+  const attach = () => {
+    if (stoppedNow()) return;
+    const client = ctx.client;
+    if (client === subscribed) return;
+    drop();
+    subscribed = client;
+    let rpc;
+    try {
+      rpc = client.rpc(RPC);
+      drop = rpc.events.on("notice", (event) => {
+        attach();
+        present(event === undefined ? undefined : event.data);
+      });
+    } catch {
+      // An unreachable server still hands out a client, one whose calls reject: there is
+      // nothing to listen on yet, and the next touch asks again.
+      subscribed = undefined;
+      drop = () => {};
+      return;
+    }
+    replay(rpc);
+  };
+
+  attach();
 
   return () => {
     stopped = true;
-    unsubscribe();
+    drop();
   };
 }
 
