@@ -100,8 +100,17 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   what keeps a runtime that keeps failing from being restarted in a loop. Containment is unchanged and owes the spare
   nothing new: it is inside its job or process group before the first ACP byte, its `session/update`,
   `_session/retrying`, permission and form-elicitation callbacks are routed through the entry that adopted it and
-  dropped before that, and dispose ends it with every other tree of that instance. It costs one idle process per
-  activation (README).
+  dropped before that, and dispose ends it with every other tree of that instance.
+
+  The spare sits on the same `idleTimeout` a session's child does, and for the same reason: one is kept per activated
+  location, so an app that opens many folders would otherwise hold one idle `vibe-acp` per folder for as long as it
+  runs. The clock starts with the slot a spare stands in, not with its handshake, and it is cleared the moment the slot
+  stops being a spare's — adopted by a session, displaced to another directory, exited, or disposed. A spare whose
+  clock runs out is ended through that same teardown and reported as `child.spare-idle-retired`; nothing is warmed
+  behind it, because a retirement that armed its own replacement would rebuild the pile the clock exists to end. The
+  next request in that location spawns a child or asks for a spare exactly as it does after a spare that exited, so
+  what the retirement costs is one cold start there and nothing else. It is one idle process per activation until then
+  (README).
 - One persistent ACP session per OpenCode session (`session/new`, `cwd` = the session directory).
   `clientCapabilities` advertises no fs or terminal, so Vibe keeps its native tools and reaches the workspace only
   through the tools it contains itself. The one capability this client can advertise is `elicitation.form`, and only

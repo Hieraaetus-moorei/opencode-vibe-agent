@@ -590,6 +590,12 @@ interface Spare {
   readonly cwd: string
   /** The handshake, awaited by the adopter instead of a second process being started. */
   readonly ready: Promise<void>
+  /**
+   * The clock this spare sits on while it waits (§3.1), cleared the moment the slot stops being
+   * a spare's — adopted, displaced, exited or disposed. An idle spare is one process per
+   * activated location, and nothing would ever end it without this.
+   */
+  idle?: ReturnType<typeof setTimeout>
   target?: Entry
   /** The form surface its handshake advertises, handed to the entry that adopts it. */
   forms?: FormBridge
@@ -1793,8 +1799,11 @@ export class Sessions {
     await Promise.all(entries.map((entry) => this.retire(entry, "graceful")))
     this.entries.clear()
     // No session owns the spare, so it is not in `entries`: `stopAll` below ends it with
-    // every other tree of this owner (§3.5), and the reference goes with them.
+    // every other tree of this owner (§3.5), and the reference goes with them — and its clock
+    // with the reference, so dispose leaves nothing scheduled.
+    const spare = this.spare
     this.spare = undefined
+    if (spare !== undefined) this.stopSpareIdle(spare)
     this.contexts.clear()
     this.pendingForks.clear()
     this.forking.clear()
@@ -2916,6 +2925,7 @@ export class Sessions {
     if (!this.spareWanted) return
     const spare = this.spare
     if (spare !== undefined && !sameDirectory(spare.cwd, cwd)) {
+      this.stopSpareIdle(spare)
       this.spare = undefined
       this.note("child.spare-retired", { cwd: spare.cwd, for: cwd })
       this.displace(spare, cwd)
@@ -3034,6 +3044,7 @@ export class Sessions {
       void ready.catch(() => {})
       spare = { client, cwd: place, ready }
       this.spare = spare
+      this.armSpareIdle(spare)
       this.note("child.warmed", { cwd: place })
       client.onExit(() => this.spareExited(client))
     } catch (error) {
@@ -3102,7 +3113,9 @@ export class Sessions {
     const spare = this.spare
     if (spare === undefined || !sameDirectory(spare.cwd, entry.cwd)) return undefined
     // It is this entry's child from here: a fence during the handshake retires it with
-    // `entry.child`, exactly as it retires a freshly spawned one.
+    // `entry.child`, exactly as it retires a freshly spawned one. The child is a session's from
+    // here too, so the spare's clock stops before the handshake is awaited.
+    this.stopSpareIdle(spare)
     this.spare = undefined
     spare.target = entry
     entry.child = spare.client
@@ -3136,6 +3149,7 @@ export class Sessions {
   private spareExited(client: AcpClient): void {
     const spare = this.spare
     if (spare?.client !== client) return
+    this.stopSpareIdle(spare)
     this.spare = undefined
     this.note("child.spare-exited", { cwd: spare.cwd })
     void this.endSpare(spare)
@@ -3159,6 +3173,48 @@ export class Sessions {
       },
       () => this.note("teardown.unconfirmed", { cwd: spare.cwd, note: "the close call threw" }),
     )
+  }
+
+  /**
+   * Puts a spare on the clock a session's child already sits on (§3.1): the same `idleTimeout`,
+   * off when it is unset or `0`. A spare nobody adopts is the most idle child there is, and one
+   * is kept per activated location, so without this an app with many locations holds a
+   * `vibe-acp` per location for as long as it runs.
+   */
+  private armSpareIdle(spare: Spare): void {
+    const timeout = this.options.idleTimeoutMs
+    if (timeout === undefined || timeout <= 0) return
+    const timer = setTimeout(() => {
+      spare.idle = undefined
+      this.retireSpareIdle(spare)
+    }, timeout)
+    // A clock is never a reason for the host to stay up, exactly as a session's is not.
+    timer.unref?.()
+    spare.idle = timer
+  }
+
+  /** Clears a spare's clock. Safe on one that has none, so every end of the slot may call it. */
+  private stopSpareIdle(spare: Spare): void {
+    if (spare.idle === undefined) return
+    clearTimeout(spare.idle)
+    spare.idle = undefined
+  }
+
+  /**
+   * Ends a spare whose clock ran out, through the same contained teardown a session's child gets
+   * (§3.1, §3.5). The slot is read again here, because the clock fires on its own schedule: a
+   * spare a turn adopted in the meantime is that session's child, and one already displaced is
+   * being closed by its own continuation.
+   *
+   * Nothing is warmed behind it. The next request in that location spawns a child, or asks for a
+   * spare again, exactly as it does after a spare that exited: one that armed a replacement here
+   * would rebuild the pile this clock exists to end.
+   */
+  private retireSpareIdle(spare: Spare): void {
+    if (this.disposed || this.spare !== spare) return
+    this.spare = undefined
+    this.note("child.spare-idle-retired", { cwd: spare.cwd })
+    void this.endSpare(spare)
   }
 
   /**
