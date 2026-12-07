@@ -186,9 +186,11 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   because its out-of-bounds refusal is raised while it prepares the prompt but shares its code with an in-turn image
   failure, so a session could not tell afterwards whether a prompt ran; the placeholder stands in for the rest, exactly
   as it does for a runtime without image support. Images travel with exactly the messages
-  the prompt delivers, because the slice is the one `followUp` uses: a follow-up carries only its own, and a lineage
-  restart starts from a cleared count, so its seed carries the images still visible in the history it re-sends — never
-  one the host has already dropped from that history. A command prompt carries none (below).
+  a prompt delivers after its first undelivered one, because the slice is the one `followUp` uses: a follow-up carries
+  only its own, a catch-up carries the tail it appends to its delta and not the delta's own attachments, which travel as
+  the labels the delta renders, and a lineage restart starts from a cleared count, so its seed carries the images still
+  visible in the history it re-sends — never one the host has already dropped from that history. A command prompt carries
+  none (below).
 - A lone user message that is one of Vibe's commands is sent as the command line alone. Vibe runs a command only when
   the prompt opens with one: it strips the text, takes the first whitespace-separated token, requires the `/` and
   resolves the name against its own registry, lowercasing it first (vibe/acp/commands/controller.py:123-135). A rendered
@@ -229,17 +231,27 @@ follows it in that same prompt. One prompt, so a catch-up costs one round trip a
 were written.
 
 The boundary is proven, never guessed: every user message the visible history holds must render as the request renders
-it, in order, and the delivered-th user message must still be in that history. An edit, a revert, a fork, a host
-compaction that dropped messages, or a history shorter than the delivered count breaks that, and the seed above runs
-instead. Answers Vibe wrote itself (`model.providerID === "vibe-agent"`) are already in its session and are skipped, so
-a Vibe-only conversation neither catches up nor re-seeds. An answer with nothing to read — a reasoning part alone — is
-not history to deliver, and counting it would re-seed the session on every turn over a turn Vibe could never take.
+it, in order, and the delivered-th user message must still be in that history. A message the host sends as plain user
+text renders as that same `<user>` block whichever row it stores — the user's own, a body it loaded for a skill, the text
+it injected — so a session holding those still lines up. A row the host composes into a message of its own does not: a
+shell result, an unrun location switch and a compaction checkpoint carry nothing the delta can reproduce, and a history
+holding one seeds instead. An edit, a revert, a fork, a host compaction that dropped messages, or a history shorter than
+the delivered count breaks the boundary the same way, and the seed above runs instead. Answers Vibe wrote itself
+(`model.providerID === "vibe-agent"`) are already in its session and are skipped, so a Vibe-only conversation neither
+catches up nor re-seeds. An answer with nothing to read — a reasoning part alone — is not history to deliver, and
+counting it would re-seed the session on every turn over a turn Vibe could never take.
+
+Nothing is truncated: the delta is the smallest prompt that carries what Vibe missed, and a stretch longer than the
+runtime takes is refused as any other prompt is — the record stays where it was and the next request sends the same
+delta, until the runtime takes it or the user starts a new OpenCode session. Sending the seed instead would not be
+smaller: it renders the whole visible history.
 
 Only what the prompt carried is recorded. A catch-up records the assistant ids it rendered; a seed records the ids of
-the answers that sit in the prompt it sent — before its last user message and, when the request carries message ids,
-only those it still lists. Recording is gated on Vibe taking the prompt: a refused prompt, a fence or a crash records
-neither `seen` nor `foreign`, so the next turn renders and sends the same delta rather than skipping history. Both are
-counts and ids, never the text those messages carried (§3.1, README).
+the answers that sit in the prompt it sent — before its last user message and, when a host stamps the stored ids onto
+the provider prompt, only those it still lists. The provider prompt type carries no id, so that filter is a host
+courtesy rather than a contract, and the rule above holds without it. Recording is gated on Vibe taking the prompt: a
+refused prompt, a fence or a crash records neither `seen` nor `foreign`, so the next turn renders and sends the same
+delta rather than skipping history. Both are counts and ids, never the text those messages carried (§3.1, README).
 
 A delta cannot precede a command: Vibe runs one only when the prompt opens with it (§3.2), so a command request is
 answered alone. A command adds no message to Vibe's history, so the delta is still undelivered there; a later request,
@@ -780,7 +792,8 @@ written. Nothing here runs a tool, reads a file or opens a terminal.
 migrations and session logs to its own home, so starting or changing an adapter session can change the user's Vibe CLI
 defaults; the user's Vibe skills, MCP servers and hooks apply to every Vibe-backed agent; lineage changes restart the
 Vibe session (§3.4), and an edit of an assistant answer in place is not replayed at all — the user sequence is
-unchanged, so nothing tells the plugin that Vibe's copy of that answer is stale; a forced cancel restarts the child
+unchanged, so nothing tells the plugin that Vibe's copy of that answer is stale; a delta is never truncated, so history
+too long for the runtime is refused on every request rather than shortened (§3.4); a forced cancel restarts the child
 (§3.5); title/compaction need a non-Vibe model (§3.3); local non-managed deployments only. The context window is
 catalogue-derived, not protocol-derived (§3.7), so a model Vibe does not list keeps OpenCode's 200 000 default.
 

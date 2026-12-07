@@ -2120,6 +2120,60 @@ describe("A7 foreign provider history", () => {
     expect(blocks?.[1]?.mimeType).toBe("image/png")
     await h.dispose()
   })
+
+  test("every row the host sends as user text is carried as the block it sends", async () => {
+    // The foreign answer the delta carries after those rows, and the message being sent.
+    const after = "<assistant>\nThe number is 4729.\n</assistant>\n\n<user>\nthree\n</user>"
+    const cases: ReadonlyArray<{
+      readonly between: ReadonlyArray<HistoryMessage>
+      readonly asked: LanguageModelV3Prompt
+      readonly carried: string
+    }> = [
+      {
+        // A skill's body is a row of its own and a user message of its own.
+        between: [{ type: "skill", id: "s1", text: "the skill body" }],
+        asked: userPrompt("the skill body"),
+        carried: "<user>\nthe skill body\n</user>",
+      },
+      {
+        // Text the host injected is stored as `synthetic` and sent as user text.
+        between: [{ type: "synthetic", id: "y1", text: "Continue." }],
+        asked: userPrompt("Continue."),
+        carried: "<user>\nContinue.\n</user>",
+      },
+      {
+        // The user's own message: a skill body travels ahead of its text, in one message.
+        between: [{ type: "user", id: "u2", text: "two", skills: [{ text: "the skill body" }] }],
+        asked: [{ role: "user", content: [{ type: "text", text: "the skill body" }, { type: "text", text: "two" }] }],
+        carried: "<user>\nthe skill body\ntwo\n</user>",
+      },
+    ]
+    for (const item of cases) {
+      const { history, h } = opening(["first", "second"])
+      await driveTurn(h.sessions, { prompt: userPrompt("one") })
+
+      history.push(
+        storedAssistant("a1", spoken("OK"), "vibe-agent"),
+        ...item.between,
+        storedAssistant("a2", spoken("The number is 4729.")),
+      )
+      const next = request([
+        ...userPrompt("one"),
+        { role: "assistant", content: spoken("OK") },
+        ...item.asked,
+        { role: "assistant", content: spoken("The number is 4729.") },
+        ...userPrompt("three"),
+      ])
+      await driveTurn(h.sessions, { prompt: next })
+
+      // The row lines up with the request it is compared against, so the delta carries it
+      // instead of the whole history being seeded again.
+      expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(1)
+      expect(h.prompts()[1]).toBe(`${item.carried}\n\n${after}`)
+      expect(row(h)).toEqual({ vibeSessionId: FIRST, seen: seenOf(next, 3), foreign: ["a2"], messages: 2 })
+      await h.dispose()
+    }
+  })
 })
 
 describe("A9 streaming and usage", () => {

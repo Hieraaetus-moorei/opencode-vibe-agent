@@ -71,6 +71,7 @@ import {
   renderBranchHistory,
   renderUser,
   seedEndsWith,
+  storedUser,
   transcript,
   type BranchHistoryMessage,
   type ImageBlock,
@@ -665,7 +666,7 @@ interface CatchUp {
 function renderedUsersOf(history: ReadonlyArray<HistoryMessage>): Array<string | undefined> {
   const users: Array<string | undefined> = []
   for (const message of history) {
-    if (message.type === "user") users.push(renderUser(message))
+    if (storedUser(message)) users.push(renderUser(message))
   }
   return users
 }
@@ -674,7 +675,7 @@ function renderedUsersOf(history: ReadonlyArray<HistoryMessage>): Array<string |
 function deliveredUserAt(history: ReadonlyArray<HistoryMessage>, delivered: number): number {
   let users = 0
   for (let index = 0; index < history.length; index += 1) {
-    if (history[index]!.type !== "user") continue
+    if (!storedUser(history[index]!)) continue
     users += 1
     if (users === delivered) return index
   }
@@ -713,7 +714,11 @@ function catchUpOf(
   while (start < history.length && isOwnAnswer(history[start]!)) start += 1
   // The request's new message is the prompt's tail: the delta ends before it. A history
   // that has not stored it yet already ends before it.
-  const trailing = rendered.length === visibleUsers.length && history[history.length - 1]?.type === "user" ? 1 : 0
+  const trailing =
+    rendered.length === visibleUsers.length && history[history.length - 1] !== undefined &&
+    storedUser(history[history.length - 1]!)
+      ? 1
+      : 0
   const segment = history.slice(start, history.length - trailing)
   const foreign = foreignOf(segment)
   if (foreign.length === 0) return undefined
@@ -752,7 +757,7 @@ function promptText(plan: Plan, undelivered: ReadonlyArray<string>, tail: Readon
 /** The index of the last user message of a history, or `-1`. */
 function lastUserAt(history: ReadonlyArray<HistoryMessage>): number {
   for (let index = history.length - 1; index >= 0; index -= 1) {
-    if (history[index]!.type === "user") return index
+    if (storedUser(history[index]!)) return index
   }
   return -1
 }
@@ -1207,8 +1212,9 @@ export class Sessions {
     // renders what the request holds, a catch-up renders the segment it measured.
     const promptIds = new Set<string>()
     for (const message of input.prompt) {
-      // SAFETY: a request message is the stored message plus metadata, so it carries the
-      // id OpenCode read it from whenever it carries one at all.
+      // SAFETY: the provider prompt type carries no id, so this reads a field a host may
+      // stamp and a host that does not leaves absent — the read is optional, and the
+      // filter below falls back to the history's own boundary when nothing is stamped.
       const id = (message as IdentifiedMessage).id
       if (id !== undefined) promptIds.add(id)
     }
