@@ -6,19 +6,6 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-### Fixed
-
-- Native session branching fired on reloaded sessions only. Every turn delivers each OpenCode message since the last
-  one, and a host that stores injected text before a user message — OpenCode 2.4.x writes a `synthetic` notice, such as
-  a memory or refresh block — makes that prompt carry two messages, so one Vibe journal entry covered both and the
-  boundary a fork or a revert named fell inside the entry instead of on its edge. The anchor now cuts at the nearest
-  entry edge at or below the boundary and the next request delivers the messages between that cut and the boundary
-  again, so a fork issues `session/fork` and a revert `_rewind/to` in place of the lineage seed; a boundary no entry
-  reaches, such as a fork before the first prompt, still falls back to the seed.
-- The refusal that reports no usable runtime names the path this plugin tried and the setting that carried it: the path
-  from the plugin option `binary`, or from `VIBE_ACP_PATH`, and whether it does not exist, is not a file, is not an
-  absolute path, or cannot be resolved. A mistyped `binary` used to read exactly like a machine with no runtime.
-
 ## [0.4.0] — 2026-12-07
 
 ### Upgrade notes
@@ -52,16 +39,20 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
-- Native session branching. An OpenCode fork or revert at a Vibe prompt edge now uses `session/fork`, or Vibe's
-  `rewind/to` extension, instead of re-seeding a fresh session as text, so the retained session keeps its tool,
-  approval and cache state. The boundary is matched by position: OpenCode message ids come from the `context` hook and
-  Vibe journal ids from a `session/load` replay, so three identical "go" messages name three entries. Each session row
+- Native session branching. An OpenCode fork or revert uses `session/fork`, or Vibe's `rewind/to` extension, instead
+  of re-seeding a fresh session as text, so the retained session keeps its tool, approval and cache state. The cut is
+  always a Vibe prompt edge. A boundary that falls inside a prompt carrying several messages — a seed packing the
+  visible history, a catch-up, the `synthetic` notice OpenCode 2.4.x stores in front of each user message, which makes
+  one prompt carry two — cuts at the nearest edge at or below it, and the next request delivers the messages between
+  that cut and the boundary again rather than dropping them, so such a branch costs one prompt more than an exact edge
+  would. The boundary is matched by position: OpenCode message ids come from the `context` hook and Vibe journal ids
+  from a `session/load` replay, so three identical "go" messages name three entries. Each session row
   keeps `journal: [{ id, covers }, …]`, one pair per Vibe entry — the id the last replay named it by and the number of
   OpenCode user messages it carries — and no message text or per-message hash is written. `session/fork` is unstable in
-  ACP and `_rewind/to` has no capability flag, so either method may be absent or rejected: a boundary inside a
-  multi-message entry, a runtime without the capability, a `-32601`/`-32602` or any other failed call, and a row
-  written before `journal` existed all fall back to the lineage seed with no refusal. The workspace stays OpenCode's:
-  it restores the files a revert touches, and the plugin asks Vibe not to.
+  ACP and `_rewind/to` has no capability flag, so either method may be absent or rejected: a boundary no entry reaches
+  (a fork before the first prompt), a runtime without the capability, a `-32601`/`-32602` or any other failed call, and
+  a row written before `journal` existed all fall back to the lineage seed with no refusal. The workspace stays
+  OpenCode's: it restores the files a revert touches, and the plugin asks Vibe not to.
 - Native user questions. A session whose child can reach this host's own OpenCode form service advertises ACP
   `elicitation.form`, which enables Vibe's `ask_user_question`: the question is mapped to OpenCode's question dock
   (`session.form.create`) and the answer travels back as ACP content, with no bridged MCP call and no 60 s bound. The
@@ -198,6 +189,9 @@ All notable changes to this project are documented here. The format follows
   with a message naming the option. It used to be ignored, and `VIBE_ACP_PATH` or `PATH` decided which runtime ran. A
   setup that ran only because of that fallback shows the placeholder after upgrading, until the option is corrected or
   removed.
+- The refusal that reports no usable runtime names the path this plugin tried and the setting that carried it — the
+  plugin option `binary` or the `VIBE_ACP_PATH` variable — with the reason: not an absolute path, absent, not a file, or
+  one the filesystem will not resolve. A mistyped `binary` used to read exactly like a machine with no runtime at all.
 - A turn whose reopened session replayed no usage counters reports the output its own reply measured. It used to report
   the whole session's output as that one message's, and a turn's output is no longer counted twice when its reply,
   rather than a snapshot, supplied it.
