@@ -9,11 +9,12 @@
 //    the file alone, because a cloned project's `opencode.json` can set plugin options.
 
 import { describe, expect, test } from "bun:test"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
   configDirectory,
+  idleTimeoutMs,
   parseSettings,
   readSettings,
   resolveOptions,
@@ -62,6 +63,7 @@ describe("a settings file", () => {
       hostTools: ["subagent"],
       bridgeBinary: "/usr/local/bin/node",
       allowPayg: true,
+      idleTimeout: 5,
     })
     const parsed = parseSettings(text)
     expect(parsed.settings.binary).toBe("/opt/vibe/bin/vibe-acp")
@@ -72,7 +74,15 @@ describe("a settings file", () => {
     expect(parsed.settings.bridgeBinary).toBe("/usr/local/bin/node")
     // The billing switch (§5) is a setting like the rest now that it has a meaning.
     expect(parsed.settings.allowPayg).toBe(true)
+    // Minutes, kept as written: `0` and `false` are the off switch (§3.1).
+    expect(parsed.settings.idleTimeout).toBe(5)
     expect(parsed.warnings).toEqual([])
+  })
+
+  test("`idleTimeout: false` and `idleTimeout: 0` are the off switch, not bad values", () => {
+    expect(parseSettings('{ "idleTimeout": false }').settings.idleTimeout).toBe(false)
+    expect(parseSettings('{ "idleTimeout": 0 }').settings.idleTimeout).toBe(0)
+    expect(parseSettings('{ "idleTimeout": 0 }').warnings).toEqual([])
   })
 
   test("`hostTools: null` turns the bridge off and is not a bad value", () => {
@@ -103,6 +113,9 @@ describe("a settings file", () => {
     ['{ "bridgeBinary": false }', '"bridgeBinary" must be a non-empty string, so it is ignored'],
     ['{ "hostTools": ["bash"] }', '"hostTools" is not usable: "bash"'],
     ['{ "hostTools": "subagent" }', '"hostTools" must be null or an array of host tool names, so it is ignored'],
+    ['{ "idleTimeout": -1 }', '"idleTimeout" must be a number of minutes or false, so it is ignored'],
+    ['{ "idleTimeout": "5" }', '"idleTimeout" must be a number of minutes or false, so it is ignored'],
+    ['{ "idleTimeout": null }', '"idleTimeout" must be a number of minutes or false, so it is ignored'],
   ])("%p is ignored with one warning", (text, expected) => {
     const parsed = parseSettings(text)
     expect(parsed.warnings).toHaveLength(1)
@@ -223,5 +236,58 @@ describe("what outranks what", () => {
 
   test("an absent file-only option says nothing", () => {
     expect(resolveOptions({ pluginOptions: {}, file: parseSettings("{}"), path }).warnings).toEqual([])
+  })
+
+  test("`idleTimeout` works from either place, and the file wins", () => {
+    const option = resolveOptions({ pluginOptions: { idleTimeout: 9 }, file: parseSettings("{}"), path })
+    expect(option.settings.idleTimeout).toBe(9)
+    expect(option.warnings).toEqual([])
+    const both = resolveOptions({
+      pluginOptions: { idleTimeout: 9 },
+      file: parseSettings('{ "idleTimeout": 2 }'),
+      path,
+    })
+    expect(both.settings.idleTimeout).toBe(2)
+  })
+
+  test("an `idleTimeout` option that is no setting is one warning, and sets nothing", () => {
+    // The file's own bad values are the file's warning; an option has to earn its own, or
+    // an operator who typed minutes into `opencode.json` would silently get the default.
+    const resolved = resolveOptions({ pluginOptions: { idleTimeout: "5" }, file: parseSettings("{}"), path })
+    expect(resolved.settings.idleTimeout).toBeUndefined()
+    expect(resolved.warnings).toEqual([
+      'vibe-agent: the plugin option "idleTimeout" must be a number of minutes or false, so it is ignored',
+    ])
+  })
+
+  test("a null `idleTimeout` option is no value, not a bad one", () => {
+    const resolved = resolveOptions({ pluginOptions: { idleTimeout: null }, file: parseSettings("{}"), path })
+    expect(resolved.settings.idleTimeout).toBeUndefined()
+    expect(resolved.warnings).toEqual([])
+  })
+})
+
+describe("the idle timeout in milliseconds", () => {
+  test("an absent setting is five minutes, and a value is that many minutes", () => {
+    expect(idleTimeoutMs(undefined)).toBe(300_000)
+    expect(idleTimeoutMs(5)).toBe(300_000)
+    expect(idleTimeoutMs(0.5)).toBe(30_000)
+  })
+
+  test("`0` and `false` mean never retire, not a timeout that fires at once", () => {
+    expect(idleTimeoutMs(0)).toBeUndefined()
+    expect(idleTimeoutMs(false)).toBeUndefined()
+  })
+
+  test("activation reads the setting in minutes and hands the registry milliseconds", () => {
+    // `idleTimeoutMs` obeying its argument is only half the rule; the other half is the two
+    // lines in `plugin.ts` that connect it, and those sit inside an activation effect no unit
+    // test runs without a runtime and a host context. Minutes passed through as milliseconds
+    // is the regression that matters — a five-minute bound becomes five thousand — and a
+    // registry handed nothing at all never retires whatever the operator wrote. Both are read
+    // here, normalized, so how the two statements are formatted is not what a case depends on.
+    const source = readFileSync(new URL("../src/plugin.ts", import.meta.url), "utf8").replace(/\s+/g, " ")
+    expect(source).toContain("const idleMs = idleTimeoutMs(merged.settings.idleTimeout)")
+    expect(source).toContain("idleTimeoutMs: idleMs,")
   })
 })

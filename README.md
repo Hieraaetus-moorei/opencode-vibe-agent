@@ -88,6 +88,7 @@ restart. The provider appears as **Vibe Agent** (`vibe-agent`).
 | `hostTools` | string array, or `null` | On by default, and by default it exposes whatever tools OpenCode passes the provider, minus the ones Vibe already has (`bash`, `shell`, `read`, `write`, `edit`, `patch`, `multiedit`, `apply_patch`, `grep`, `glob`, `list`, `webfetch`, `websearch`, `task`). An explicit array is an allowlist by name. `[]` or `null` turns off the bridge and only the bridge: no bridge process, no MCP server, no host-tool hooks. The AGENTS.md de-dup, the 3.2.0 floor and the `thought_level` lookup apply either way. See below. |
 | `bridgeBinary` | absolute path | The JavaScript runtime that runs the private host-tool bridge. Must be an absolute path to an existing file — anything else fails activation. Defaults to `node` on `PATH`; with no runtime at all the bridge is disabled with a `hostTools.disabled` log line and everything else keeps working. |
 | `containment` | `"job"`, or `"taskkill"` | Read from [`vibe-agent.json`](#the-configuration-file) only. `"job"` by default. On Windows the child is assigned to a Job Object before the first ACP byte, and a child that cannot be contained is never started. `"taskkill"` opts into a job-less spawn on Windows, for a host without `bun:ffi`: teardown then runs `taskkill /PID <pid> /T /F` and the child's own exit is the only confirmation. That gives up kill-on-close, so a host that crashes leaves the child and its descendants running. POSIX ignores the option. Any value other than `"job"` or `"taskkill"` fails activation. |
+| `idleTimeout` | number of minutes, or `false` | Five by default. How long a session may have nothing to do — no turn running or queued, no tool call OpenCode is executing for Vibe, no question waiting for an answer, no background result waiting for the next message — before its `vibe-acp` child is ended. The next message spawns one and reopens the same Vibe session, so the cost is the runtime's cold start, never the conversation. `0` or `false` keeps every child for as long as OpenCode runs. See below, including what each choice costs. |
 
 `containment` keeps the default fail-closed: on a Windows host without `bun:ffi` a Vibe child is refused unless
 `containment: "taskkill"` is set. The option changes only how Windows owns and ends the tree; it never relaxes a
@@ -119,6 +120,23 @@ failing is never restarted in a loop. The pre-start is a head start, never a dep
 `vibe-acp` per activation — one per OpenCode location — for as long as the plugin runs, even when every message goes
 to another provider, because the plugin cannot know at activation whether any message will use Vibe. `false` turns it
 off and starts nothing.
+
+`idleTimeout` decides when a quiet session gives its process back, and it is the one end a headless run reaches:
+`opencode run` finishes its turn and exits without deleting its session, so before this setting one `vibe-acp` stayed
+resident per run, with nothing bounding how many. Five minutes is the default. A session is only retired when it has
+genuinely nothing to do — no turn running or queued, no bridged tool call OpenCode is still executing, no question on
+the dock, no background result waiting for the next message — and the check is repeated when the timer fires, so a
+session that picks up work keeps its child. The next message then spawns a child and `session/load`s the same Vibe
+session: the conversation, its journal and its native state are exactly as they were, and what the retirement costs is
+the runtime's cold start — a second or two, the same wait a `prestart` of `false` leaves on the first message. `0` or
+`false` never retires, for a machine with memory to spare and no patience for that wait; a larger number keeps sessions
+warm across longer pauses at the price of the memory. The spare `prestart` keeps is separate: it is not a session's child
+and no `idleTimeout` reaches it.
+
+A reopen that fails — the log was removed, the Vibe home changed, another client holds the session — is not the error it
+is for a crashed child: the plugin is what ended that child, so the next message starts a new Vibe session and seeds it
+with the history OpenCode still shows, and one warning says what that cost. The messages survive; Vibe's own tool,
+approval and cache state starts over.
 
 `hostTools` is on by default and exposes whatever OpenCode passes this provider on each request, minus the tools Vibe
 already has natively: bridging `bash` or `read` would only give the model two ways to do one thing. What is left is
@@ -189,6 +207,7 @@ activation.
 | `hostTools` | `null`, or an array of names | As the `hostTools` option; `null` turns the bridge off. |
 | `containment` | `"job"` or `"taskkill"` | The Windows containment mode ([Options](#options)). **Read from this file only.** |
 | `allowPayg` | boolean | `false` refuses a turn before it is sent while the account's Vibe allowance is spent, naming this setting and the reset day; absent follows the account, which is what Mistral does anyway. At most one turn per allowance period can still cross 100%, because the reading that shows it arrives after the turn that spent it. **Read from this file only.** |
+| `idleTimeout` | number of minutes, or `false` | How long a session may have nothing to do before its child is ended, as the option of the same name. Five when absent; `0` or `false` never retires. |
 
 Two rules decide where a setting may come from. `containment` and `allowPayg` are read from this file **only**, because a
 cloned project's `opencode.json` can carry plugin options and neither a relaxed containment nor a spending switch may be
@@ -676,9 +695,9 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
 
 ## Sessions, reloads and recovery
 
-- **One persistent Vibe session per OpenCode session.** A plugin restart, a cancelled turn or a crashed child respawns
-  `vibe-acp` and `session/load`s the same Vibe session, so context survives host reloads. A steer is the exception: it
-  keeps the child it cancelled.
+- **One persistent Vibe session per OpenCode session.** A plugin restart, a cancelled turn, a crashed child and an idle
+  retirement all respawn `vibe-acp` and `session/load` the same Vibe session, so context survives host reloads. A steer
+  is the exception: it keeps the child it cancelled.
 - **A message sent while a turn runs steers it.** OpenCode delivers a message typed mid-turn as a steer: the plugin
   cancels the running Vibe turn with `session/cancel`, and the host's next request carries the message to the same
   session, so neither the child nor the conversation is lost. The cancelled turn ends as a normal stop, keeps what it
