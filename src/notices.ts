@@ -11,6 +11,7 @@
 // objects a surface validates with — so a host can carry it without this package, and a fake
 // surface is the whole rig a test needs.
 
+import { Schema } from "effect"
 import type { Rpc } from "@opencode/plugin/rpc"
 import { PLUGIN_ID } from "./config.ts"
 
@@ -130,65 +131,20 @@ export class NoticeLog {
 export type PendingOutput = { readonly notices: readonly Notice[] }
 
 /**
- * A Standard Schema that runs `check` and passes the value through unchanged. The host
- * validates every input and output with it; `types` only carries T for TypeScript.
+ * One notice, decoded rather than probed: the same schema validates the event and answers the
+ * guard a surface reads an event with, so the wire and the surface cannot disagree about what a
+ * notice is.
  */
-type PortableSchema<T> = {
-  readonly "~standard": {
-    readonly version: 1
-    readonly vendor: string
-    readonly validate: (
-      value: unknown,
-    ) => { readonly value: T } | { readonly issues: readonly { readonly message: string }[] }
-    readonly types?: { readonly input: T; readonly output: T }
-  }
-}
-
-const VENDOR = PLUGIN_ID
-
-function schema<T>(check: (value: unknown) => string | null): PortableSchema<T> {
-  return {
-    "~standard": {
-      version: 1,
-      vendor: VENDOR,
-      validate: (value) => {
-        const issue = check(value)
-        if (issue !== null) return { issues: [{ message: issue }] }
-        // SAFETY: `check` accepts only values of this schema's own shape, which is the whole
-        // of what it validates before the value travels.
-        return { value: value as T }
-      },
-    },
-  }
-}
-
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-}
-
-const LEVELS: readonly NoticeLevel[] = ["info", "warning", "error"]
-
-function checkLevel(value: unknown): string | null {
-  return typeof value === "string" && (LEVELS as readonly string[]).includes(value)
-    ? null
-    : "a notice's level is info, warning or error"
-}
+const NOTICE = Schema.Struct({
+  id: Schema.String,
+  level: Schema.Literals(["info", "warning", "error"]),
+  title: Schema.String,
+  message: Schema.String,
+  at: Schema.Finite,
+})
 
 /** Whether a value is a whole notice, as a surface receives one off the bus. */
-export function isNotice(value: unknown): value is Notice {
-  if (!isObject(value)) return false
-  if (typeof value.id !== "string" || value.id.length === 0) return false
-  if (checkLevel(value.level) !== null) return false
-  if (typeof value.title !== "string" || typeof value.message !== "string") return false
-  return typeof value.at === "number" && Number.isFinite(value.at)
-}
-
-function checkNotice(value: unknown): string | null {
-  if (!isObject(value)) return "event must be an object"
-  const level = checkLevel(value.level)
-  if (level !== null) return level
-  return isNotice(value) ? null : "each notice must be a complete notice"
-}
+export const isNotice: (value: unknown) => value is Notice = Schema.is(NOTICE)
 
 /**
  * The contract between the server part and a surface (ARCHITECTURE §3.10).
@@ -202,17 +158,13 @@ export const NOTICES_RPC = {
   id: PLUGIN_ID,
   methods: {
     pending: {
-      input: schema<undefined>((value) => (value === undefined ? null : "the pending method takes no input")),
-      output: schema<PendingOutput>((value) => {
-        if (!isObject(value)) return "output must be an object"
-        const notices = value.notices
-        if (!Array.isArray(notices)) return "output must be an object"
-        return notices.every((entry) => isNotice(entry)) ? null : "each notice must be a complete notice"
-      }),
+      // No input at all: a surface asks for the log, and a caller cannot narrow it.
+      input: Schema.toStandardSchemaV1(Schema.Undefined),
+      output: Schema.toStandardSchemaV1(Schema.Struct({ notices: Schema.Array(NOTICE) })),
     },
   },
   events: {
-    notice: { schema: schema<Notice>(checkNotice) },
+    notice: { schema: Schema.toStandardSchemaV1(NOTICE) },
   },
 } satisfies Rpc.PortableDefinition
 

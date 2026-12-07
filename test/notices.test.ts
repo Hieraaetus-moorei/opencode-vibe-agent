@@ -22,6 +22,15 @@ import {
   type Notice,
 } from "../src/notices.ts"
 
+/**
+ * Whether a Standard Schema refused a value. What a case asserts is the decision, not the
+ * wording: the schema library owns its messages, and a test that pinned them would fail on an
+ * upgrade that changed nothing about the contract.
+ */
+async function refused(answer: { readonly issues?: unknown } | Promise<{ readonly issues?: unknown }>): Promise<boolean> {
+  return (await answer).issues !== undefined
+}
+
 /** A notice with only the fields a case cares about spelled out. */
 function at(level: Notice["level"], message: string, at = 1): Notice {
   return notice(level, message, at)
@@ -105,32 +114,30 @@ describe("the contract between the server and a surface", () => {
     expect(Object.keys(NOTICES_RPC.events)).toEqual(["notice"])
   })
 
-  test("`pending` takes no input", () => {
+  test("`pending` takes no input", async () => {
     const input = NOTICES_RPC.methods.pending.input
-    expect(input["~standard"].validate(undefined)).toEqual({ value: undefined })
-    expect(input["~standard"].validate({})).toEqual({ issues: [{ message: "the pending method takes no input" }] })
+    expect(await refused(input["~standard"].validate(undefined))).toBe(false)
+    // A caller that sent something would be asking a question the method does not answer, so
+    // the contract refuses it instead of ignoring it.
+    expect(await refused(input["~standard"].validate({}))).toBe(true)
   })
 
-  test("`pending` answers the log, and nothing else", () => {
+  test("`pending` answers the log, and nothing else", async () => {
     const output = NOTICES_RPC.methods.pending.output
     const logged = [at("warning", "one"), at("error", "two")]
-    expect(output["~standard"].validate({ notices: logged })).toEqual({ value: { notices: logged } })
+    expect(await refused(output["~standard"].validate({ notices: logged }))).toBe(false)
     // A bare array is not the contract: a surface reading `value.notices` would read
     // `undefined` and show nothing, which is the failure this test exists to prevent.
-    expect(output["~standard"].validate(logged)).toEqual({ issues: [{ message: "output must be an object" }] })
-    expect(output["~standard"].validate({ notices: [{ level: "warning" }] })).toEqual({
-      issues: [{ message: "each notice must be a complete notice" }],
-    })
+    expect(await refused(output["~standard"].validate(logged))).toBe(true)
+    expect(await refused(output["~standard"].validate({ notices: [{ level: "warning" }] }))).toBe(true)
   })
 
-  test("the event payload is one notice, and an unknown level is refused", () => {
+  test("the event payload is one notice, and an unknown level is refused", async () => {
     const schema = NOTICES_RPC.events.notice.schema
     const accepted = at("error", "runtime.placeholder no runtime found")
-    expect(schema["~standard"].validate(accepted)).toEqual({ value: accepted })
-    expect(schema["~standard"].validate({ ...accepted, level: "fatal" })).toEqual({
-      issues: [{ message: "a notice's level is info, warning or error" }],
-    })
-    expect(schema["~standard"].validate("a notice")).toEqual({ issues: [{ message: "event must be an object" }] })
+    expect(await refused(schema["~standard"].validate(accepted))).toBe(false)
+    expect(await refused(schema["~standard"].validate({ ...accepted, level: "fatal" }))).toBe(true)
+    expect(await refused(schema["~standard"].validate("a notice"))).toBe(true)
   })
 })
 
