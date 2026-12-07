@@ -76,6 +76,13 @@ interface Registration {
   teardown?: Promise<Teardown>
 }
 
+// Both keys keep the spelling they were introduced with — `opencode.vibe-agent.…`, from before
+// the plugin id became `opencode-vibe-agent` — because they name globals, not this package. A
+// hot re-import loads this module again in the same process and must find the registry the
+// previous activation wrote: renaming a key would leave it with an empty map and every live
+// child unowned — the exit hook, a second `Sessions` and `stopAll` all read these. A key is not
+// a name anyone resolves; it is the identity a re-import has to land on, so it does not move
+// with the plugin id.
 const REGISTRY = Symbol.for("opencode.vibe-agent.children")
 type Registry = Map<ChildProcess, Registration>
 const registry: Registry = ((Object(globalThis) as Record<symbol, unknown>)[REGISTRY] ??= new Map()) as Registry

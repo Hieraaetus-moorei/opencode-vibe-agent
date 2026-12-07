@@ -384,11 +384,14 @@ The id a server plugin declares is a name it shares with the host, and `opencode
 refuses an id equal to `opencode` or nested under it (`packages/plugin/src/gui/host.ts`, `pluginIdAvailable`, v2.4.3), so
 an id of `opencode.vibe-agent` was a GUI bundle that never ran — silently, because the plugin it belongs to is optional.
 This plugin declares `opencode-vibe-agent`. The id is also the namespace of the plugin's own storage
-(`plugin:<char codes of the id>:<key>`, `packages/core/src/plugin/host.ts`, `storage()`), which is why moving it moves the
-rows described in §3.1 and §3.7: a cache and a session mapping written under an older id are not read, and the plugin
-cannot read the other namespace to migrate them, because the domain prefixes its own namespace onto every key it is
-handed. The cost is bounded and already a supported path — a rediscovery for the cache, and §3.4's replay for a session
-whose mapping is gone.
+(`plugin:<char codes of the id>:<key>`, `packages/core/src/plugin/host.ts`, `storage()`), which is why moving it orphans
+what this plugin wrote under the old id: the catalogue cache described in §3.7 (`models`), and one row per OpenCode
+session described in §3.1 (`session/<id>`) holding the delivered count, the in-flight marker with the wake ids it was
+carrying, and the pending message ids. Nothing is migrated and nothing is deleted: the plugin cannot reach the other
+namespace, because the domain prefixes its own onto every key it is handed. The cost is bounded and already a supported
+path — a rediscovery for the cache, and §3.4's replay for a session whose mapping is gone. The one thing that is not
+rebuilt is the wake bookkeeping in that row, so a notification a later request still carries is published again rather
+than dropped as a repeat (§3.9).
 
 The host finds that entry without any help in a user's configuration. Its loader resolves a plugin's parts by subpath —
 `tui: entry(["tui"])` over `<package>/tui` (`@opencode/plugin/dist/host.js:39`) — and reports what it resolved as
@@ -428,6 +431,14 @@ shows a toast (`ctx.toast.show({ title, description, variant })`, where a `warni
 because `error` is for something that failed); an unfocused one sends a system notification
 (`ctx.attention.notify({ id, title, message, variant })`), which the app shows once per id across its windows — and the
 id is a digest of the notice, so two windows replaying one log notify once rather than twice.
+
+The client that carries the stream is read from `ctx` at every use, never captured: the host hands a window a new one
+after its server restarts (`@opencode/plugin/dist/gui/core.d.ts`, `BaseContext.client` — "read it where you call it"),
+and a subscription belongs to the client it was made on. A bundle with no owner of its own cannot follow `ctx.servers`,
+which is the reactive reading a TUI plugin would use, so the change is noticed wherever the window already touches the
+stream: at setup, on the last frame the old client delivers, and once a replay resolves. The new client is subscribed and
+asked for its log, and the ids this window has already shown survive the move, so the replay that covers the gap does not
+show one problem twice.
 
 One notice, one wording. The resolution failure is the case that forced the rule: activation raises it, and so does the
 TUI when it cannot reach activation, and two sentences for one missing runtime read as two problems. `runtimePlaceholder`
@@ -477,10 +488,11 @@ or credential content), and `--print-logs` on the server shows the same stream l
 
 The plugin owns one file, `vibe-agent.json`, in OpenCode's global config directory: `$OPENCODE_CONFIG_DIR` when it is
 set, otherwise `<XDG_CONFIG_HOME|~/.config>/opencode` — again XDG on every platform, so a Windows user gets
-`%USERPROFILE%\.config\opencode`, not `%APPDATA%` (`@opencode/util/dist/global-roots.js`;
-`packages/opencode/src/config/paths.ts` for the environment override). A file that is not there is the defaults and says
-nothing; every user without one is the ordinary case. A file that is there and cannot be read is one warning, because a
-permission problem must not read as "no settings".
+`%USERPROFILE%\.config\opencode`, not `%APPDATA%` (`@opencode/util/dist/global-roots.js`; the environment override is
+`process.env.OPENCODE_CONFIG_DIR ?? Path.config`, `packages/util/src/global.ts:79`, so an empty value is a directory and
+not an absent one). A file that is not there is the defaults and says nothing; every user without one is the ordinary
+case. A file that is there and cannot be read is one warning that says so — "could not be read", never "partly
+ignored", because not one entry was judged — since a permission problem must not read as "no settings".
 
 Two settings are read from this file alone: `containment` (§3.5), which relaxes how a Windows child is owned, and
 `allowPayg` (§5), reserved for the billing gate. A cloned project's `opencode.json` can carry plugin options, so a value
