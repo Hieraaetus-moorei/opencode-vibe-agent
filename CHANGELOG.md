@@ -15,6 +15,9 @@ All notable changes to this project are documented here. The format follows
   entry edge at or below the boundary and the next request delivers the messages between that cut and the boundary
   again, so a fork issues `session/fork` and a revert `_rewind/to` in place of the lineage seed; a boundary no entry
   reaches, such as a fork before the first prompt, still falls back to the seed.
+- The refusal that reports no usable runtime names the path this plugin tried and the setting that carried it: the path
+  from the plugin option `binary`, or from `VIBE_ACP_PATH`, and whether it does not exist, is not a file, is not an
+  absolute path, or cannot be resolved. A mistyped `binary` used to read exactly like a machine with no runtime.
 
 ## [0.4.0] — 2026-12-07
 
