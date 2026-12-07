@@ -9,7 +9,7 @@
 //    the file alone, because a cloned project's `opencode.json` can set plugin options.
 
 import { describe, expect, test } from "bun:test"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
@@ -277,5 +277,17 @@ describe("the idle timeout in milliseconds", () => {
   test("`0` and `false` mean never retire, not a timeout that fires at once", () => {
     expect(idleTimeoutMs(0)).toBeUndefined()
     expect(idleTimeoutMs(false)).toBeUndefined()
+  })
+
+  test("activation reads the setting in minutes and hands the registry milliseconds", () => {
+    // `idleTimeoutMs` obeying its argument is only half the rule; the other half is the two
+    // lines in `plugin.ts` that connect it, and those sit inside an activation effect no unit
+    // test runs without a runtime and a host context. Minutes passed through as milliseconds
+    // is the regression that matters — a five-minute bound becomes five thousand — and a
+    // registry handed nothing at all never retires whatever the operator wrote. Both are read
+    // here, normalized, so how the two statements are formatted is not what a case depends on.
+    const source = readFileSync(new URL("../src/plugin.ts", import.meta.url), "utf8").replace(/\s+/g, " ")
+    expect(source).toContain("const idleMs = idleTimeoutMs(merged.settings.idleTimeout)")
+    expect(source).toContain("idleTimeoutMs: idleMs,")
   })
 })
