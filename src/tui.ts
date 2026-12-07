@@ -95,7 +95,7 @@ export async function startupNotices(options: PluginOptions, locate: StartupOpti
   const path = locate.settings ?? settingsPath(locate.env, locate.home)
   const file = readSettings(path)
   const notices: StartupNotice[] = []
-  const ignored = settingsWarning(path, file.warnings)
+  const ignored = settingsWarning(path, file)
   if (ignored !== undefined) notices.push({ level: "warning", message: ignored })
   const merged = resolveOptions({ pluginOptions: options, file, path })
   for (const message of merged.warnings) notices.push({ level: "warning", message })

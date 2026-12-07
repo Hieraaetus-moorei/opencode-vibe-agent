@@ -25,7 +25,10 @@ describe("where the file is", () => {
   test.each([
     [{ OPENCODE_CONFIG_DIR: "/srv/oc" }, "/home/u", "/srv/oc"],
     [{ OPENCODE_CONFIG_DIR: "/srv/oc", XDG_CONFIG_HOME: "/xdg" }, "/home/u", "/srv/oc"],
-    [{ OPENCODE_CONFIG_DIR: "" }, "/home/u", join("/home/u", ".config", "opencode")],
+    // The host reads the override with `??` and nothing else (`packages/util/src/global.ts:79`),
+    // so an empty value is a directory rather than an absent one. A plugin that fell back to XDG
+    // here would judge a file the host never looked at.
+    [{ OPENCODE_CONFIG_DIR: "" }, "/home/u", ""],
     [{ XDG_CONFIG_HOME: "/xdg" }, "/home/u", join("/xdg", "opencode")],
     [{}, "/home/u", join("/home/u", ".config", "opencode")],
   ])("configDirectory(%p, %p) is %p", (env, home, expected) => {
@@ -144,8 +147,13 @@ describe("reading the file", () => {
       // ENOENT or EISDIR on Windows, and neither may reach the host as an exception.
       const parsed = readSettings(directory)
       expect(parsed.settings).toEqual({})
+      expect(parsed.unreadable).toBe(true)
       expect(parsed.warnings).toHaveLength(1)
-      expect(parsed.warnings[0]).toContain("could not be read")
+      // The warning that names the file says which failure it is: nothing was read, so nothing
+      // is "partly ignored" either.
+      expect(settingsWarning("/home/u/.config/opencode/vibe-agent.json", parsed)).toStartWith(
+        "vibe-agent: /home/u/.config/opencode/vibe-agent.json could not be read: ",
+      )
     } finally {
       rmSync(directory, { recursive: true, force: true })
     }
@@ -155,10 +163,13 @@ describe("reading the file", () => {
 describe("the one warning a file earns", () => {
   test("it names the file, and every entry it ignored", () => {
     expect(
-      settingsWarning("/home/u/.config/opencode/vibe-agent.json", [
-        'unknown key "prestart " is ignored',
-        '"containment" must be "job" or "taskkill", so it is ignored',
-      ]),
+      settingsWarning("/home/u/.config/opencode/vibe-agent.json", {
+        settings: {},
+        warnings: [
+          'unknown key "prestart " is ignored',
+          '"containment" must be "job" or "taskkill", so it is ignored',
+        ],
+      }),
     ).toBe(
       'vibe-agent: /home/u/.config/opencode/vibe-agent.json is partly ignored: unknown key "prestart " is ' +
         'ignored; "containment" must be "job" or "taskkill", so it is ignored',
@@ -166,7 +177,7 @@ describe("the one warning a file earns", () => {
   })
 
   test("a file with nothing ignored earns no warning at all", () => {
-    expect(settingsWarning("/home/u/.config/opencode/vibe-agent.json", [])).toBeUndefined()
+    expect(settingsWarning("/home/u/.config/opencode/vibe-agent.json", { settings: {}, warnings: [] })).toBeUndefined()
   })
 })
 

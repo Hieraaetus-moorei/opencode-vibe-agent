@@ -61,6 +61,11 @@ export type PluginSettings = Readonly<Draft>
 export interface ParsedSettings {
   readonly settings: PluginSettings
   readonly warnings: readonly string[]
+  /**
+   * The file is there and could not be read, so not one entry was judged. Kept apart from an
+   * ignored entry, because nothing is partly ignored when nothing was read.
+   */
+  readonly unreadable?: true
 }
 
 /**
@@ -77,12 +82,17 @@ const EMPTY: ParsedSettings = { settings: {}, warnings: [] }
  * OpenCode's global config directory. It roots its global directories on XDG on every
  * platform — `XDG_CONFIG_HOME`, else `~/.config`, then `opencode`
  * (`@opencode/util/dist/global-roots.js`) — and `OPENCODE_CONFIG_DIR` replaces the config
- * directory outright (`packages/opencode/src/config/paths.ts`). A Windows user therefore
- * gets `%USERPROFILE%\.config\opencode`, not `%APPDATA%`.
+ * directory outright, with `??` and nothing else (`packages/util/src/global.ts:79`:
+ * `process.env.OPENCODE_CONFIG_DIR ?? Path.config`), so a Windows user gets the XDG directory,
+ * never `%APPDATA%`.
+ *
+ * That `??` is the host's reading, so it is this function's too: an empty `OPENCODE_CONFIG_DIR`
+ * is a directory, not an absent one, and falling back to XDG here would judge a file the host
+ * never looked at.
  */
 export function configDirectory(env: NodeJS.ProcessEnv = process.env, home: string = homedir()): string {
   const override = env.OPENCODE_CONFIG_DIR
-  if (override !== undefined && override.length > 0) return override
+  if (override !== undefined) return override
   const xdg = env.XDG_CONFIG_HOME
   const base = xdg !== undefined && xdg.length > 0 ? xdg : join(home, ".config")
   return join(base, "opencode")
@@ -232,17 +242,20 @@ export function readSettings(
     return parseSettings(read(file))
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error)
-    return { settings: {}, warnings: [`it could not be read (${reason})`] }
+    return { settings: {}, warnings: [reason], unreadable: true }
   }
 }
 
 /**
- * The one warning a partly-ignored file earns: it names the file, then every entry it left
- * out. One sentence, because a settings file with four typos is still one thing to fix.
+ * The one warning a file earns, worded for the failure it is: a file that could not be read at
+ * all, or one that was read with entries left out. Both name the file first, because a settings
+ * file with four typos is still one thing to fix.
  */
-export function settingsWarning(path: string, warnings: readonly string[]): string | undefined {
-  if (warnings.length === 0) return undefined
-  return `vibe-agent: ${path} is partly ignored: ${warnings.join("; ")}`
+export function settingsWarning(path: string, file: ParsedSettings): string | undefined {
+  if (file.warnings.length === 0) return undefined
+  const detail = file.warnings.join("; ")
+  if (file.unreadable === true) return `vibe-agent: ${path} could not be read: ${detail}`
+  return `vibe-agent: ${path} is partly ignored: ${detail}`
 }
 
 /** The plugin options that also work from the file, and the file wins over each of them. */
