@@ -6,6 +6,7 @@ import { describe, expect, test } from "bun:test"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import type { PluginOptions } from "@opencode/plugin"
 import { startupNotices, startupToast } from "../src/tui.ts"
 
 describe("the TUI startup toast", () => {
@@ -55,15 +56,16 @@ describe("what the TUI entry shows at startup", () => {
 
   /**
    * One temp directory, one stub `vibe-acp`, one settings file, disposed whatever the case
-   * does. `file` receives the stub's path, because most cases point the file at it.
+   * does. `file` receives the stub's path and returns the settings file's text, because most
+   * cases point the file at it and one case has to write a value that is not a setting.
    */
-  async function withRig(file: (exe: string) => unknown, body: (rig: Rig) => Promise<void>): Promise<void> {
+  async function withRig(file: (exe: string) => string, body: (rig: Rig) => Promise<void>): Promise<void> {
     const directory = mkdtempSync(join(tmpdir(), "vibe-tui-notices-"))
     try {
       const exe = join(directory, "vibe-acp.exe")
       writeFileSync(exe, "", "utf8")
       const settings = join(directory, "vibe-agent.json")
-      writeFileSync(settings, JSON.stringify(file(exe)), "utf8")
+      writeFileSync(settings, file(exe), "utf8")
       await body({ directory, exe, settings })
     } finally {
       rmSync(directory, { recursive: true, force: true })
@@ -71,19 +73,20 @@ describe("what the TUI entry shows at startup", () => {
   }
 
   /** What the entry says about one probe answer, with the file and the environment injected. */
-  function notices(rig: Rig, options: Record<string, unknown>, version: string) {
+  function notices(rig: Rig, options: PluginOptions, version: string) {
     return startupNotices(options, {
       env: {},
       home: tmpdir(),
       settings: rig.settings,
-      run: async () => `vibe-acp ${version}
+      run: async () => `vibe-acp ${version}
+
 `,
     })
   }
 
   test("a good runtime and a clean file say nothing at all", async () => {
     await withRig(
-      (exe) => ({ binary: exe }),
+      (exe) => JSON.stringify({ binary: exe }),
       async (rig) => {
         expect(await notices(rig, {}, "3.2.0")).toEqual([])
       },
@@ -95,7 +98,7 @@ describe("what the TUI entry shows at startup", () => {
     // read only `options` judged a different runtime than the one the server refused. The
     // file is what both parts read, and it wins.
     await withRig(
-      (exe) => ({ binary: exe }),
+      (exe) => JSON.stringify({ binary: exe }),
       async (rig) => {
         const shown = await notices(rig, { binary: join(rig.directory, "nowhere", "vibe-acp") }, "3.1.9")
         expect(shown).toHaveLength(1)
@@ -108,7 +111,7 @@ describe("what the TUI entry shows at startup", () => {
 
   test("a file it had to ignore is one warning naming that file", async () => {
     await withRig(
-      (exe) => ({ binary: exe, prestart: "yes" }),
+      (exe) => JSON.stringify({ binary: exe, prestart: "yes" }),
       async (rig) => {
         const shown = await notices(rig, {}, "3.2.0")
         expect(shown).toHaveLength(1)
@@ -121,7 +124,7 @@ describe("what the TUI entry shows at startup", () => {
 
   test("a file-only option passed through OpenCode's options is named as ignored", async () => {
     await withRig(
-      (exe) => ({ binary: exe }),
+      (exe) => JSON.stringify({ binary: exe }),
       async (rig) => {
         const shown = await notices(rig, { containment: "taskkill" }, "3.2.0")
         expect(shown.map((notice) => notice.message)).toEqual([
