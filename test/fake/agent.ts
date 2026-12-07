@@ -397,6 +397,15 @@ interface Script {
    */
   readonly silent?: boolean
   /**
+   * Advertise ACP's unstable `session/fork` capability. On by default, as Vibe 3.2.0
+   * does; `false` models a runtime that only serves `session/load`.
+   */
+  readonly fork?: boolean
+  /** Refuse every `session/fork` with this error, as a runtime that cannot name the boundary does. */
+  readonly forkError?: { readonly code: number; readonly message: string }
+  /** Refuse every `_rewind/to` with this error, as a runtime that does not serve the extension does. */
+  readonly rewindError?: { readonly code: number; readonly message: string }
+  /**
    * Ignore a `session/cancel` that arrives before the turn is running, as Vibe does while
    * no turn is active (`vibe/acp/session.py:40-43`). The ignored cancel is logged as
    * `cancel-dropped`, so a test can tell it from one that ended the turn.
@@ -433,14 +442,16 @@ interface Script {
   readonly usage?: Record<string, number> | null
   /** One `PromptResponse.usage` per prompt, in order; overrides `usage`. */
   readonly usages?: ReadonlyArray<Record<string, number> | null>
-  /**
-   * One `usage_update` per prompt, sent after that prompt's reply. Vibe sends the
-   * counters fire-and-forget (`vibe/acp/agent.py:1947`), so a turn's last snapshot can
-   * land after it answered.
-   */
   readonly lateUsage?: ReadonlyArray<Record<string, unknown> | null>
   /** How long after the reply a `lateUsage` snapshot is sent; defaults to 20 ms. */
   readonly lateUsageDelayMs?: number
+  /**
+   * Emit each assistant chunk once per `session/load` the same child has served,
+   * as Vibe 3.2.0 does: every load leaves another forwarding session object
+   * subscribed to the session id, so a reopen without a fresh child duplicates
+   * the stream. Used to prove the plugin retires the child before reloading.
+   */
+  readonly loadLeak?: boolean
   readonly stallInitializeMs?: number
   /**
    * `_meta.workspace_trust.status` on `session/new`, and on `session/load` unless that
@@ -451,6 +462,8 @@ interface Script {
   readonly trust?: string
   readonly load?: {
     readonly error?: string
+    /** Fail only the first `session/load` this child serves, as a transient read does. */
+    readonly errorOnce?: boolean
     readonly replay?: ReadonlyArray<Step>
     /** Send the cumulative counters after the reply instead of before it. */
     readonly usageAfterReply?: boolean
@@ -550,6 +563,8 @@ let stale: { readonly refusals: number | "always"; left: number; armed: boolean;
 /** Sessions that wrote their own model or level, as Vibe scopes them per session. */
 const wroteModel = new Set<string>()
 const wroteThinking = new Set<string>()
+/** How many `session/load` wrappers this child has opened per session id. */
+const loads = new Map<string, number>()
 
 function nextSessionId(): string {
   return `sess-${counter("session-index") + 1}`
@@ -583,19 +598,15 @@ interface JournalEntry {
 
 const journalPath = join(stateDir, "journal.jsonl")
 
-/**
- * The history one session holds, as `session/load` replays it: one `user_message_chunk`
- * per user message the runtime journalled, under the id its echo carried. It lives in the
- * state directory, so a respawned child replays what the killed one accepted.
- */
-function journal(sessionId: string): ReadonlyArray<Step> {
+/** Every journal entry in the state directory, in the order the runtime accepted them. */
+function readJournal(): JournalEntry[] {
   let raw: string
   try {
     raw = readFileSync(journalPath, "utf8")
   } catch {
     return []
   }
-  const entries: Step[] = []
+  const entries: JournalEntry[] = []
   for (const line of raw.split("\n")) {
     if (line.trim().length === 0) continue
     let entry: JournalEntry
@@ -606,9 +617,34 @@ function journal(sessionId: string): ReadonlyArray<Step> {
       // A half-written line the process died inside: no message was recorded for it.
       continue
     }
-    if (entry.sessionId === sessionId) entries.push({ accept: entry.text, messageId: entry.messageId })
+    entries.push(entry)
   }
   return entries
+}
+
+/** Every journal entry one session holds, in the order the runtime accepted them. */
+function journalEntries(sessionId: string): JournalEntry[] {
+  return readJournal().filter((entry) => entry.sessionId === sessionId)
+}
+
+/**
+ * Replaces one session's journal, leaving every other session's entries in place. The
+ * fake is one process per child and the tests drive branch operations between turns, so
+ * this read-modify-write never races a concurrent prompt.
+ */
+function replaceJournal(sessionId: string, entries: ReadonlyArray<JournalEntry>): void {
+  const kept = readJournal().filter((entry) => entry.sessionId !== sessionId)
+  const lines = [...kept, ...entries].map((entry) => JSON.stringify(entry))
+  writeFileSync(journalPath, lines.length === 0 ? "" : `${lines.join("\n")}\n`, "utf8")
+}
+
+/**
+ * The history one session holds, as `session/load` replays it: one `user_message_chunk`
+ * per user message the runtime journalled, under the id its echo carried. It lives in the
+ * state directory, so a respawned child replays what the killed one accepted.
+ */
+function journal(sessionId: string): ReadonlyArray<Step> {
+  return journalEntries(sessionId).map((entry) => ({ accept: entry.text, messageId: entry.messageId }))
 }
 
 /** The next 0-based value of one counter in the state directory. */
@@ -652,7 +688,12 @@ function update(payload: Record<string, unknown>, sessionId: string): void {
   // The first update a prompt sends is what makes its turn cancellable, exactly as
   // `_run_turn` marks the turn active before it forwards anything.
   if (promptServing) turnActive = true
-  notify("session/update", { sessionId, update: payload })
+  // A real Vibe child forwards an id's updates once per live wrapper around that
+  // id, not once per id. `loadLeak` models the wrapper each `session/load` leaves
+  // behind; a plugin that reopens in the same child makes the stream multiply.
+  const copies =
+    script.loadLeak === true && payload.sessionUpdate === "agent_message_chunk" ? (loads.get(sessionId) ?? 1) : 1
+  for (let copy = 0; copy < copies; copy++) notify("session/update", { sessionId, update: payload })
 }
 
 /**
@@ -1131,8 +1172,11 @@ async function handle(line: string): Promise<void> {
               audio: false,
               embeddedContext: false,
             },
-            // A session can be reopened, which is what §3.1 relies on.
-            loadSession: true,
+            // A session can be reopened, which is what §3.1 relies on; the fork
+            // capability is ACP's unstable one, and a case can withhold it.
+            ...(script.fork === false
+              ? { loadSession: true }
+              : { loadSession: true, sessionCapabilities: { fork: {} } }),
           },
           authMethods: [],
           agentInfo: { name: "fake-vibe", version: "0.0.0" },
@@ -1144,6 +1188,7 @@ async function handle(line: string): Promise<void> {
       cancelled = false
       turnActive = false
       const sessionId = nextSessionId()
+      loads.set(sessionId, 1)
       log({ ev: "recv", method, cwd: params.cwd, mcpServers: params.mcpServers, sessionId })
       // Vibe spawns every declared MCP server when the session opens.
       mcpSpawnAll(params.mcpServers)
@@ -1157,6 +1202,7 @@ async function handle(line: string): Promise<void> {
       cancelled = false
       turnActive = false
       const sessionId = String(params.sessionId)
+      loads.set(sessionId, (loads.get(sessionId) ?? 0) + 1)
       log({ ev: "recv", method, cwd: params.cwd, mcpServers: params.mcpServers, sessionId })
       // The crash left this session's own turn active, and the load reports the session
       // with it still running (`vibe/app_server/session.py:392`).
@@ -1170,8 +1216,13 @@ async function handle(line: string): Promise<void> {
       }
       mcpSpawnAll(params.mcpServers)
       if (script.load?.error) {
-        send({ id, error: { code: -32000, message: script.load.error } })
-        return
+        // `errorOnce` is durable: the state directory remembers the attempt, so a
+        // replacement child starts with the retry rather than the same failure.
+        const attempt = counter(`load-attempt-${sessionId.replaceAll(/[^A-Za-z0-9_-]/g, "_")}`)
+        if (script.load.errorOnce !== true || attempt === 0) {
+          send({ id, error: { code: -32000, message: script.load.error } })
+          return
+        }
       }
       const usage = () =>
         update(
@@ -1207,6 +1258,75 @@ async function handle(line: string): Promise<void> {
       }
       send({ id, result: { configOptions: configOptions(), ...trustMeta(script.load?.trust ?? script.trust) } })
       if (script.load?.usageAfterReply === true && script.load?.omitCounters !== true) usage()
+      return
+    }
+    case "session/fork": {
+      if (script.forkError !== undefined) {
+        log({ ev: "recv", method, sessionId: params.sessionId, error: script.forkError.code })
+        send({ id, error: script.forkError })
+        return
+      }
+      const source = String(params.sessionId)
+      const entries = journalEntries(source)
+      if (entries.length === 0) {
+        send({ id, error: { code: -32000, message: `Session not found: ${source}` } })
+        return
+      }
+      // Vibe 3.2.0's ACP `ForkSessionRequest` has no `messageId`: the router
+      // drops unknown top-level fields and forwards only `_meta` to the
+      // handler's **kwargs. Read it there so the fixture fails when the plugin
+      // only sends the top-level field, as Vibe would fork the whole session.
+      // SAFETY: the plugin writes this bag, and a case that sends another shape is
+      // testing that the plugin's own encoder is read as Vibe reads it.
+      const meta = params._meta as { messageId?: string } | undefined
+      const messageId = meta?.messageId
+      const at = messageId === undefined ? entries.length - 1 : entries.findIndex((entry) => entry.messageId === messageId)
+      if (at < 0) {
+        send({ id, error: { code: -32602, message: `message not found: ${messageId}` } })
+        return
+      }
+      const sessionId = nextSessionId()
+      for (const entry of entries.slice(0, at + 1)) {
+        appendFileSync(journalPath, JSON.stringify({ ...entry, sessionId }) + "\n", "utf8")
+      }
+      log({ ev: "recv", method, sessionId, source, messageId, _meta: params._meta })
+      send({
+        id,
+        result: { sessionId, configOptions: configOptions(), ...trustMeta(script.trust) },
+      })
+      return
+    }
+    case "session/close": {
+      log({ ev: "recv", method, sessionId: params.sessionId })
+      send({ id, result: {} })
+      return
+    }
+    case "_rewind/preview": {
+      log({ ev: "recv", method, sessionId: params.sessionId, messageId: params.messageId })
+      send({ id, result: { paths: [] } })
+      return
+    }
+    case "_rewind/to": {
+      if (script.rewindError !== undefined) {
+        log({ ev: "recv", method, sessionId: params.sessionId, error: script.rewindError.code })
+        send({ id, error: script.rewindError })
+        return
+      }
+      const sessionId = String(params.sessionId)
+      const messageId = String(params.messageId)
+      const entries = journalEntries(sessionId)
+      const at = entries.findIndex((entry) => entry.messageId === messageId)
+      if (at < 0) {
+        send({ id, error: { code: -32602, message: `message not found: ${messageId}` } })
+        return
+      }
+      const removed = entries[at]!
+      replaceJournal(sessionId, entries.slice(0, at))
+      log({ ev: "recv", method, sessionId, messageId, restoreFiles: params.restoreFiles })
+      send({
+        id,
+        result: { messageContent: removed.text, restoreErrors: [], restoredPaths: [] },
+      })
       return
     }
     case "session/set_config_option": {
@@ -1288,7 +1408,7 @@ async function handle(line: string): Promise<void> {
         // Vibe journals the user message when it accepts the prompt, before it runs any
         // work, and that journal is the session's history. A command is answered by the
         // runtime's own handler and never becomes a user message, so it stays out of it.
-        const messageId = `u${counter("user-message")}`
+        const messageId = `u${counter("user-message") + 1}`
         if (command === undefined) {
           const entry: JournalEntry = { sessionId, messageId, text: text ?? "" }
           appendFileSync(journalPath, JSON.stringify(entry) + "\n", "utf8")
@@ -1447,6 +1567,7 @@ log({ ev: "start", pid: process.pid })
 let buffer = ""
 process.stdin.setEncoding("utf8")
 for await (const chunk of process.stdin) {
+  // SAFETY: stdin is decoded as utf8 above, so every chunk it yields is a string.
   buffer += chunk as string
   let index = buffer.indexOf("\n")
   while (index >= 0) {

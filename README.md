@@ -721,9 +721,15 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
   that never arrived. When it cannot prove that, a compacted or trimmed replay cannot show the message never arrived, so
   the session keeps its refusal and nothing is sent — and a recovery that cannot be recorded refuses the request rather
   than run on a count that was never stored.
-- **History lineage restarts the Vibe session.** If an OpenCode request no longer extends the user messages already
-  delivered (you edited or reverted a message, switched provider, restored a fork), the plugin starts a new Vibe session
-  seeded with the rendered OpenCode history and streams a short visible notice. That first request is not cache-warm.
+- **History lineage prefers a native branch, then restarts.** If an OpenCode request no longer extends the user messages
+  already delivered (you edited or reverted a message, switched provider, restored a fork), the plugin first uses Vibe's
+  `session/fork` or `rewind/to` when the boundary is the edge of one Vibe prompt. That keeps the retained session's tool,
+  approval and cache state. The boundary is found by position: the plugin stores one small count per Vibe journal entry,
+  the `session/load` replay supplies the entry ids, and the `k`-th OpenCode user message is placed in the entry those
+  counts put it in — so three identical "go" messages name three different entries. A boundary inside a multi-message
+  prompt, a runtime without those methods, or a failed branch operation falls back to a new Vibe session seeded with the
+  rendered OpenCode history, with a short visible notice; that first request is not cache-warm. The workspace stays
+  OpenCode's: it restores the files a revert touches, and the plugin asks Vibe not to.
 - **A host plugin reload ends running Vibe turns**, and the next turn respawns. OpenCode also keeps the language model
   it built before the reload, so each activation routes its cached models by a per-request generation header and they
   keep working instead of failing with "the plugin is shutting down"; a request that arrives while no generation is
@@ -737,6 +743,22 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
   where an accepted prompt commits it, or where you cancel that message.
 
 ## Known limitations and planned work
+
+### Native branch limitations
+
+- **Native branch needs a prompt-edge boundary.** Vibe's fork cursor is a user-message journal id and its rewind cursor
+  removes that whole journal entry. A boundary inside a prompt that carried several OpenCode user messages cannot be
+  named exactly, so it uses the lineage seed instead. Forking before the first message is an empty fork, which Vibe
+  rejects; that boundary also falls back.
+- **`session/fork` is unstable in ACP, and `rewind/to` is Vibe's own.** Vibe 3.2.0 marks the fork method unstable and
+  serves `rewind/to` as an extension whose wire name carries ACP's `_` prefix, with no capability flag for it; the plugin
+  only forks when the runtime advertises the capability and only rewinds on a runtime this build's version floor admits.
+  An older runtime answers the request with `-32601` or `-32602`, and a newer one whose payload changes answers with an
+  error too. Either way nothing is cut and the seed above runs, so an upgrade or a downgrade costs the native session,
+  never the turn.
+- **A session that predates this release branches once on the seed.** Rows written by 0.3.1 carry no per-entry counts,
+  so the first fork or revert after upgrading cannot name a journal entry and falls back; the counts exist from the next
+  accepted prompt on, and nothing is refused either way.
 
 ### Known limitations in 0.3.1
 
@@ -892,7 +914,7 @@ serving turns and keeps writing its stderr lines.
 | Location | What | Written by |
 | --- | --- | --- |
 | `vibe-agent.json` in OpenCode's global config directory | Your own settings for this plugin ([The configuration file](#the-configuration-file)). Read at activation and by the TUI entrypoint; never written. | you |
-| OpenCode plugin storage | `opencodeSessionId → {vibeSessionId, seen, messages, foreign, inflight}`, where `seen` is a count and a hash over the delivered messages' lineage keys — their rendered text plus a fingerprint per attached image, never the text or the payload itself, `foreign` is the ids of the assistant messages another provider produced that this Vibe session already received, and `inflight` marks a request that was admitted but whose outcome was never recorded. No message text. | this plugin |
+| OpenCode plugin storage | `opencodeSessionId → {vibeSessionId, seen, messages, foreign, journal, inflight}`, where `seen` is a count and a hash over the delivered messages' lineage keys — their rendered text plus a fingerprint per attached image, never the text or the payload itself, `foreign` is the ids of the assistant messages another provider produced that this Vibe session already received, `journal` is one `{ id, covers }` per Vibe journal entry — the id a `session/load` replay named it by and how many OpenCode user messages it carries, ids and counts only — and `inflight` marks a request that was admitted but whose outcome was never recorded. No message text. | this plugin |
 | The OS temp directory, `opencode-vibe-agent/` | one `discovery-*` directory per catalogue refresh, removed when that refresh ends; `discovery-*` entries older than 30 minutes are swept at the next activation, and so are 0.1.1's own `vibe-agent-discovery-*` directories beside it, within one budget of 200 removals per activation. A parent that is a link, a file or another user's directory is neither entered nor swept, and discovery falls back to `vibe-agent-discovery-*` beside it. On Linux and macOS, a bridge socket a crashed host left in the temp directory is swept at the next activation once nothing answers on it, and is never removed while it does. | this plugin |
 | OpenCode's log directory, `log/` | `opencode-vibe-agent.log`, one line per warning, error and debug note, each stamped with the instant and the process id; past 1 MiB it becomes `opencode-vibe-agent.log.1` and a fresh file starts, so a rotation that works leaves each file under 1 MiB plus the line that made it exceed, and a rotation that is refused stops the live file at 2 MiB plus one line instead of letting it grow ([Troubleshooting](#troubleshooting-where-the-logs-are)). | this plugin |
 | Your Vibe home (`~/.vibe`, or your `VIBE_HOME`) | Vibe's own `config.toml` defaults (model and thinking, when a session selects them), migration notes, session logs, caches | Vibe |

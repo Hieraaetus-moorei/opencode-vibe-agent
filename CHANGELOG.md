@@ -50,6 +50,17 @@ All notable changes to this project are documented here. The format follows
   100%, because the reading that shows it arrives after the turn that spent it — the setting is an early refusal, not a
   guarantee. A reading whose reset day has already passed is read again before the refusal, so a period that rolled over
   is judged on its fresh figure.
+- Native session branching: an OpenCode fork or revert at a Vibe prompt edge now uses `session/fork` or Vibe's
+  `rewind/to` extension instead of re-seeding a fresh session as text. OpenCode message ids come from the `context`
+  hook, Vibe journal ids from a `session/load` replay, and the boundary is matched by position — the `k`-th OpenCode
+  user message sits in the journal entry the stored counts put it in — so three identical "go" messages name three
+  entries. The session row keeps `journal: [{ id, covers }, …]`, one pair per Vibe entry: the id the last replay named
+  it by and the number of OpenCode user messages it carries. No message text and no per-message hash is written; a seed
+  or a catch-up packs several messages into one entry, which is why the count is the part a replay cannot tell back.
+  `session/fork` is unstable in ACP and `_rewind/to` is a Vibe extension with no capability flag, so either method may
+  be absent or rejected: a boundary inside a multi-message entry, a runtime without the capability, a `-32601`/`-32602`
+  or any other failed call, and a row written before `journal` existed all fall back to the lineage seed with no
+  refusal.
 - The plugin writes its own log file, because OpenCode does not record a plugin's stderr: the server is spawned with
   stderr ignored or with an 8 KB in-memory ring, so `grep '[vibe-agent]' opencode.log` found nothing and the line the
   architecture promises a report starts from did not exist. Every warning, error and `VIBE_AGENT_DEBUG` note now also

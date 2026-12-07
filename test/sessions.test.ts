@@ -383,6 +383,23 @@ describe("delivery accounting", () => {
     await h.dispose()
   })
 
+  /**
+   * The row a turn that recorded nothing leaves: exactly the one the turn before it
+   * wrote, plus the id the recovery's replay named the single journal entry by.
+   */
+  function settledRow(before: StoredRow) {
+    return { ...before, journal: [{ id: "u1", covers: 1 }] }
+  }
+
+  /** The row this registry wrote, as a crash case reads it back (§3.1). */
+  interface StoredRow {
+    readonly vibeSessionId?: string
+    readonly seen?: { readonly count: number; readonly hash: string }
+    readonly messages?: number
+    readonly foreign?: readonly string[]
+    readonly journal?: readonly { readonly id?: string; readonly covers: number }[]
+  }
+
   test("a stale turn's teardown is not this turn's evidence", async () => {
     const { h, storage } = await afterCrash({ refusals: 2, teardown: TEARDOWN })
 
@@ -420,9 +437,11 @@ describe("delivery accounting", () => {
     expect(h.entries("stale-teardown")).toHaveLength(1)
 
     // The teardown made the request look delivered. The refusal that outlasted the recovery
-    // is the proof it never was, so the row is exactly the one the turn before it wrote —
-    // no count for a message Vibe never took, and no marker either.
-    expect(storage.values.get(STORAGE_SESSION + "session-1")).toEqual(before)
+    // is the proof it never was, so the row is the one the turn before it wrote — no count
+    // for a message Vibe never took, no marker, and only the id the recovery's replay named
+    // the entry by.
+    // SAFETY: the row this registry wrote is what the case read into `before` (§3.1).
+    expect(storage.values.get(STORAGE_SESSION + "session-1")).toEqual(settledRow(before as StoredRow))
     await h.dispose()
 
     // And a fresh host on that storage rolls the row forward: the refused message is still
@@ -589,9 +608,11 @@ describe("delivery accounting", () => {
     expect(cancelled.error).toBeUndefined()
     expect(finish(cancelled.parts)?.finishReason.unified).toBe("stop")
     expect(text(cancelled.parts)).toBe("")
-    // …and the row is the one before it: a fenced request of unknown outcome would
-    // otherwise be read against a count the teardown wrote.
-    expect(storage.values.get(STORAGE_SESSION + "session-1")).toEqual(before)
+    // …and the row is the one before it, plus the id the replay named the entry by: a
+    // fenced request of unknown outcome would otherwise be read against a count the
+    // teardown wrote.
+    // SAFETY: the row this registry wrote is what the case read into `before` (§3.1).
+    expect(storage.values.get(STORAGE_SESSION + "session-1")).toEqual(settledRow(before as StoredRow))
     await h.dispose()
   })
 })
@@ -649,6 +670,8 @@ describe("a command prompt", () => {
       vibeSessionId: FIRST,
       seen: { count: 2, hash: expect.any(String) },
       messages: 1,
+      // The seed is one journal entry; the command adds none.
+      journal: [{ covers: 1 }],
     })
 
     const abort = new AbortController()
@@ -675,6 +698,8 @@ describe("a command prompt", () => {
       vibeSessionId: FIRST,
       seen: { count: 4, hash: expect.any(String) },
       messages: 3,
+      // The command added no journal entry; the other three messages did.
+      journal: [{ covers: 1 }, { covers: 1 }, { covers: 1 }],
     })
     await h.dispose()
   })
@@ -725,6 +750,7 @@ describe("A6 persistence", () => {
       seen: { count: 2, hash: expect.any(String) },
       // Two prompts reached Vibe, so its history holds two user messages.
       messages: 2,
+      journal: [{ covers: 1 }, { covers: 1 }],
     })
     await h.dispose()
   })
@@ -1148,6 +1174,7 @@ describe("one accepted turn's durable writes", () => {
       vibeSessionId: FIRST,
       seen: seenOf(prompt, 1),
       messages: 1,
+      journal: [{ covers: 1 }],
     })
     await h.dispose()
   })
@@ -1773,7 +1800,14 @@ describe("A7 foreign provider history", () => {
 
   /** The row a catch-up on one foreign answer writes, exactly. */
   function caughtUpRow(prompt: LanguageModelV3Prompt) {
-    return { vibeSessionId: FIRST, seen: seenOf(prompt, 3), messages: 2, foreign: ["a2"] }
+    return {
+      vibeSessionId: FIRST,
+      seen: seenOf(prompt, 3),
+      messages: 2,
+      foreign: ["a2"],
+      // The seed's entry, then the catch-up's: one prompt carrying two user messages.
+      journal: [{ covers: 1 }, { covers: 2 }],
+    }
   }
 
   /** The session row this registry wrote, as the suite reads it back. */
@@ -1785,6 +1819,7 @@ describe("A7 foreign provider history", () => {
           readonly seen?: { readonly count: number }
           readonly messages?: number
           readonly foreign?: readonly string[]
+          readonly journal?: readonly { readonly id?: string; readonly covers: number }[]
         }
       | undefined
   }
@@ -1939,6 +1974,8 @@ describe("A7 foreign provider history", () => {
       seen: seenOf(again, 5),
       messages: 3,
       foreign: ["a2", "a4"],
+      // The seed, then two catch-ups: each carried the two user messages Vibe had missed.
+      journal: [{ covers: 1 }, { covers: 2 }, { covers: 2 }],
     })
     await h.dispose()
   })
@@ -2171,7 +2208,13 @@ describe("A7 foreign provider history", () => {
       // instead of the whole history being seeded again.
       expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(1)
       expect(h.prompts()[1]).toBe(`${item.carried}\n\n${after}`)
-      expect(row(h)).toEqual({ vibeSessionId: FIRST, seen: seenOf(next, 3), foreign: ["a2"], messages: 2 })
+      expect(row(h)).toEqual({
+        vibeSessionId: FIRST,
+        seen: seenOf(next, 3),
+        foreign: ["a2"],
+        messages: 2,
+        journal: [{ covers: 1 }, { covers: 2 }],
+      })
       await h.dispose()
     }
   })
