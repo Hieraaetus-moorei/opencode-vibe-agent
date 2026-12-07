@@ -846,6 +846,33 @@ function seededForeign(stored: ReadonlyArray<string> | undefined, current: Reado
   return current.every((id) => known.has(id))
 }
 
+/**
+ * The foreign assistant ids a branch leaves inside the prefix it keeps (§3.4).
+ *
+ * A cut removes whole Vibe journal entries, and an entry that packed another provider's
+ * answer into its catch-up takes that answer out of the journal with it. The message is
+ * still in OpenCode's history, so the next prompt has to render it again; an id counted as
+ * delivered would drop it from Vibe's context instead. `anchor` is the first OpenCode
+ * message the cut left out: an answer stored before it is still in the journal, and one at
+ * or after it went with the removed entry, or was never carried. No anchor means the cut
+ * left nothing out, so every id the session holds is still delivered. An anchor the history
+ * does not place at all — a stale read — keeps nothing, because an answer that may be gone
+ * is worse to lose than to render twice.
+ */
+function foreignWithin(
+  stored: ReadonlyArray<string> | undefined,
+  history: ReadonlyArray<HistoryMessage>,
+  anchor: string | undefined,
+): string[] {
+  const ids = stored ?? []
+  if (ids.length === 0) return []
+  if (anchor === undefined) return [...ids]
+  const at = history.findIndex((message) => message.id === anchor)
+  if (at < 0) return []
+  const inside = new Set(history.slice(0, at).map((message) => message.id))
+  return ids.filter((id) => inside.has(id))
+}
+
 /** The turns another provider produced for this session, rendered for a catch-up prompt. */
 interface CatchUp {
   readonly text: string
@@ -1263,6 +1290,8 @@ export class Sessions {
       readonly seen: Seen
       readonly covers?: readonly number[]
       readonly messages?: number
+      /** The parent's foreign assistant ids the forked prefix carries (§3.4). */
+      readonly foreign?: readonly string[]
       readonly cwd: string
     }
   >()
@@ -1567,11 +1596,21 @@ export class Sessions {
         const count = kept.reduce((sum, width) => sum + width, 0)
         if (count > context.length) return
         const seen = seenOf(context.slice(0, count).map((message) => message.key))
+        // The catch-up entries the fork copies may have carried another provider's answer,
+        // and the child inherits them: its own history holds those answers, so recording
+        // them as delivered keeps it continuing the forked session instead of judging them
+        // unseen and seeding over it. The ones the fork left behind are not carried (§3.4).
+        const foreign = foreignWithin(
+          parent.foreign,
+          await this.visibleHistory(parent),
+          context[count]?.id,
+        )
         this.pendingForks.set(input.sessionID, {
           vibeSessionId: forked.sessionId,
           seen,
           covers: kept,
           messages: kept.length,
+          foreign,
           cwd: parent.cwd,
         })
         this.note("session.forked", {
@@ -1680,7 +1719,8 @@ export class Sessions {
       // that is why the count only has to stay at or below the boundary.
       const kept = covers.slice(0, at)
       const count = kept.reduce((sum, width) => sum + width, 0)
-      if (count > index) return
+      // The rewind edge only answers for the entry that contains the boundary, and that
+      // entry starts at or before it: `count <= index`, always.
       entry.seen = seenOf(context.slice(0, count).map((message) => message.key))
       entry.covers = kept
       entry.messages = kept.length
@@ -1694,6 +1734,18 @@ export class Sessions {
       // The entries before the removed one are still Vibe's, with the ids the replay
       // just gave them, so the row keeps naming them (§3.4).
       entry.replayedIds = ids.slice(0, at)
+      // A removed entry may have carried another provider's answer in its catch-up, and
+      // that answer left the journal with it while OpenCode still shows it. The ids the
+      // retained prefix keeps are the delivered ones; the rest go, so the next prompt
+      // renders them again instead of reading them as already sent (§3.4).
+      const rewound = await this.visibleHistory(entry)
+      const edge = context[count]?.id
+      // The first OpenCode message the cut left out is the edge in the history. A cut that
+      // removed the entry starting at the boundary took that message with it, and the last
+      // message it kept then names the same edge.
+      const anchor = rewound.some((message) => message.id === edge) ? edge : context[count - 1]?.id
+      const foreign = foreignWithin(entry.foreign, rewound, anchor)
+      entry.foreign = foreign.length === 0 ? undefined : foreign
       const stored = await this.persist(entry, entry.seen, entry.messages)
       if (stored !== undefined) {
         this.note("session.rewind.persist-failed", { sessionID, reason: stored.message })
@@ -1830,6 +1882,9 @@ export class Sessions {
         entry.seen = pending.seen
         entry.covers = pending.covers === undefined ? undefined : [...pending.covers]
         entry.messages = pending.messages
+        // The forked session already carries the foreign answers inside the prefix, so the
+        // child's first turn reads them as delivered rather than as history it never saw.
+        if (pending.foreign !== undefined && pending.foreign.length > 0) entry.foreign = [...pending.foreign]
         entry.options = undefined
         entry.pinned = undefined
         entry.checkedModel = undefined

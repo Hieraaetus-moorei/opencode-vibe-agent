@@ -51,8 +51,10 @@ All notable changes to this project are documented here. The format follows
   OpenCode user messages it carries — and no message text or per-message hash is written. `session/fork` is unstable in
   ACP and `_rewind/to` has no capability flag, so either method may be absent or rejected: a boundary no entry reaches
   (a fork before the first prompt), a runtime without the capability, a `-32601`/`-32602` or any other failed call, and
-  a row written before `journal` existed all fall back to the lineage seed with no refusal. The workspace stays
-  OpenCode's: it restores the files a revert touches, and the plugin asks Vibe not to.
+  a row written before `journal` existed all fall back to the lineage seed with no refusal. An answer another provider
+  wrote inside the kept history stays in Vibe's context: only the ids the cut still covers are carried forward, so a
+  revert re-sends one its removed entry had packed, and a fork hands its child the answers it copied. The workspace
+  stays OpenCode's: it restores the files a revert touches, and the plugin asks Vibe not to.
 - Native user questions. A session whose child can reach this host's own OpenCode form service advertises ACP
   `elicitation.form`, which enables Vibe's `ask_user_question`: the question is mapped to OpenCode's question dock
   (`session.form.create`) and the answer travels back as ACP content, with no bridged MCP call and no 60 s bound. The
