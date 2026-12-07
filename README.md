@@ -33,8 +33,10 @@ policy of its own.
   puts `vibe-acp` in `~/.local/bin`, and another application's managed copy is upgraded on that application's schedule.
 - **A Vibe subscription** — see [Sign in](#sign-in-once). The plugin follows the account's own pay-as-you-go setting:
   usage past the allowance is billed to the top-up when it is on, and refused by Mistral when it is off.
-- **Bun** on the host that runs OpenCode. The Windows containment path uses `bun:ffi` and fails closed when the runtime
-  cannot provide it.
+- **Bun**, or a host that loads plugins under Node: the package is plain TypeScript that Node's strip-only mode
+  erases, and `erasableSyntaxOnly` in `tsconfig.json` keeps it to syntax both runtimes accept. The Windows containment
+  path uses `bun:ffi` and fails closed when the runtime cannot provide it, so on Windows a host without it needs
+  `containment: "taskkill"` ([Options](#options)).
 
 ## Install
 
@@ -45,7 +47,7 @@ opencode plugin add opencode-vibe-agent
 ```
 
 The command installs the package from npm and adds it to your global OpenCode configuration. To pin a release, name it:
-`opencode plugin add opencode-vibe-agent@0.3.1`.
+`opencode plugin add opencode-vibe-agent@0.4.0`.
 
 To edit the configuration by hand instead, add the package to OpenCode's plugin list. Put it in
 `~/.config/opencode/opencode.json` for every project, or in `opencode.json` at the root of one project:
@@ -71,7 +73,7 @@ To stay on one release, pin the version in the specifier — OpenCode installs e
 
 ```json
 {
-  "plugins": ["opencode-vibe-agent@0.3.1"]
+  "plugins": ["opencode-vibe-agent@0.4.0"]
 }
 ```
 
@@ -252,8 +254,8 @@ notification, once per notice across every window. The GUI entry is the reason t
 
 Both surfaces also word the one notice they can raise themselves — a runtime that is missing or too old — with the same
 sentence the server uses, so one problem is one toast. What the id change costs is stated in the
-[CHANGELOG](CHANGELOG.md#unreleased): the id names the plugin's storage, so a catalogue cache and a session mapping
-written by 0.3.x are not read.
+[CHANGELOG](CHANGELOG.md#040--2026-12-07): the id names the plugin's storage, so a catalogue cache and a session
+mapping written by 0.3.x are not read.
 
 ### From source
 
@@ -765,7 +767,7 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
   so the first fork or revert after upgrading cannot name a journal entry and falls back; the counts exist from the next
   accepted prompt on, and nothing is refused either way.
 
-### Known limitations in 0.3.1
+### Known limitations in 0.4.0
 
 - **The first start with an empty cache runs one discovery pass before Vibe's models appear.** Each model's reasoning
   levels come from its own catalogue entry, so discovery does not switch Vibe to every model; a runtime that names no
@@ -919,7 +921,7 @@ serving turns and keeps writing its stderr lines.
 | Location | What | Written by |
 | --- | --- | --- |
 | `vibe-agent.json` in OpenCode's global config directory | Your own settings for this plugin ([The configuration file](#the-configuration-file)). Read at activation and by the TUI entrypoint; never written. | you |
-| OpenCode plugin storage | `opencodeSessionId → {vibeSessionId, seen, messages, foreign, journal, inflight}`, where `seen` is a count and a hash over the delivered messages' lineage keys — their rendered text plus a fingerprint per attached image, never the text or the payload itself, `foreign` is the ids of the assistant messages another provider produced that this Vibe session already received, `journal` is one `{ id, covers }` per Vibe journal entry — the id a `session/load` replay named it by and how many OpenCode user messages it carries, ids and counts only — and `inflight` marks a request that was admitted but whose outcome was never recorded. No message text. | this plugin |
+| OpenCode plugin storage | `opencodeSessionId → {vibeSessionId, seen, messages, foreign, journal, wakes, pending, inflight}`, where `seen` is a count and a hash over the delivered messages' lineage keys — their rendered text plus a fingerprint per attached image, never the text or the payload itself, `foreign` is the ids of the assistant messages another provider produced that this Vibe session already received, `journal` is one `{ id, covers }` per Vibe journal entry — the id a `session/load` replay named it by and how many OpenCode user messages it carries, ids and counts only — `wakes` and `pending` are message ids a background result and a delivery still owe this session, and `inflight` marks a request that was admitted but whose outcome was never recorded. No message text. | this plugin |
 | The OS temp directory, `opencode-vibe-agent/` | one `discovery-*` directory per catalogue refresh, removed when that refresh ends; `discovery-*` entries older than 30 minutes are swept at the next activation, and so are 0.1.1's own `vibe-agent-discovery-*` directories beside it, within one budget of 200 removals per activation. A parent that is a link, a file or another user's directory is neither entered nor swept, and discovery falls back to `vibe-agent-discovery-*` beside it. On Linux and macOS, a bridge socket a crashed host left in the temp directory is swept at the next activation once nothing answers on it, and is never removed while it does. | this plugin |
 | OpenCode's log directory, `log/` | `opencode-vibe-agent.log`, one line per warning, error and debug note, each stamped with the instant and the process id; past 1 MiB it becomes `opencode-vibe-agent.log.1` and a fresh file starts, so a rotation that works leaves each file under 1 MiB plus the line that made it exceed, and a rotation that is refused stops the live file at 2 MiB plus one line instead of letting it grow ([Troubleshooting](#troubleshooting-where-the-logs-are)). | this plugin |
 | Your Vibe home (`~/.vibe`, or your `VIBE_HOME`) | Vibe's own `config.toml` defaults (model and thinking, when a session selects them), migration notes, session logs, caches | Vibe |
