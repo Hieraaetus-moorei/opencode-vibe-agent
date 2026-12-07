@@ -10,6 +10,7 @@ import { tmpdir } from "node:os"
 import { basename, dirname, join } from "node:path"
 import { DiscoveryRefused, discover, teardownMechanism, teardownRemainder, type DiscoverInput } from "../src/catalog.ts"
 import { ContainmentError, observeTaskkillExit, running, stopAll } from "../src/runtime/process.ts"
+import { exitingChild } from "./lib/exiting.ts"
 import { AGENT, waitFor } from "./lib/harness.ts"
 
 /** Two models with different level sets, so a per-model answer is distinguishable. */
@@ -468,7 +469,7 @@ describe("A2 discovery", () => {
 
   // The wiring, driven through the real `taskkill` body — no child process, no registry.
   // `observeTaskkillExit` is what `taskkill` calls, and it takes the remaining budget as
-  // the `Budget` object. The object below is child-shaped: it has no exit yet, and
+  // the `Budget` object. `exitingChild` is the child-shaped object: it has no exit yet, and
   // delivers the exit event after a delay this test chooses. The delay is the whole
   // point — it separates the floor from the budget that is larger than the floor.
   //
@@ -479,32 +480,9 @@ describe("A2 discovery", () => {
   // in the registry and is proven in `test/process.test.ts`, which drives `stop()` with
   // an injected runner that ends the child after 400 ms.
   test("the exit observation waits out a spent budget and never outlives a larger one", async () => {
-    const child = () => {
-      let exit: number | null = null
-      const signal: NodeJS.Signals | null = null
-      const listeners: Array<() => void> = []
-      return {
-        get exitCode() {
-          return exit
-        },
-        get signalCode() {
-          return signal
-        },
-        pid: 4242,
-        once(_event: "exit", listener: () => void) {
-          listeners.push(listener)
-        },
-        // What the kernel does `delay` ms after the kill: record the code, then emit.
-        end(code: number) {
-          exit = code
-          for (const listener of listeners) listener()
-        },
-      }
-    }
-
     // A fresh child per case, because an observed exit is terminal.
     const spend = async (left: number, delay: number) => {
-      const victim = child()
+      const victim = exitingChild()
       const result = await observeTaskkillExit(victim, { left }, 4242, () => {
         setTimeout(() => victim.end(0), delay)
       })

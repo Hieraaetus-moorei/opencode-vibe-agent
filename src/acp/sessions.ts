@@ -30,6 +30,7 @@ import {
   type SessionKind,
 } from "../config.ts"
 import { sanitize } from "../redact.ts"
+import type { NoticeOptions } from "../notify.ts"
 import { settles, stopAll, type SpawnSeam, type Teardown } from "../runtime/process.ts"
 import {
   AcpClient,
@@ -138,6 +139,15 @@ export interface SessionOptions {
   readonly directory: DirectorySource
   /** Decision trace: used by tests and by the packaged gates, never for secrets. */
   readonly note?: (event: string, data?: Record<string, unknown>) => void
+  /**
+   * What a refusal a user has to act on is reported through as well as thrown: the one
+   * sender that keeps the log line and the toast together (ARCHITECTURE §3.11).
+   *
+   * `line` overrides the log line alone: a `Refused` sentence opens with `vibe-agent:` for
+   * the stream error it becomes, and that marker is `Notifier`'s to compose, not a refusal's
+   * to repeat.
+   */
+  readonly notify?: (level: "warning" | "error", message: string, options?: NoticeOptions) => void
   /** Bounded wait for `session/cancel` to settle its prompt (§3.5). */
   readonly cancelSettleMs?: number
   /**
@@ -575,6 +585,16 @@ export class Refused extends Error {
 /** The one refusal of a turn the fence already stopped. */
 function cancelled(): Refused {
   return new Refused("vibe-agent: the request was cancelled")
+}
+
+/**
+ * The log line a refusal earns: its own sentence without the `vibe-agent:` marker it opens
+ * with. That marker is in the sentence because the same text is the stream error, where the
+ * plugin has to name itself; a line is `Notifier`'s to compose, so passing the sentence
+ * through unchanged logs the marker twice (§3.11).
+ */
+function refusedLine(message: string): NoticeOptions {
+  return { line: message.replace(/^vibe-agent: /, "") }
 }
 
 const SUBSCRIPTION_PLAN = "chat"
@@ -2228,8 +2248,18 @@ export class Sessions {
       decideAllowance(await account)
     } catch (error) {
       if (live.fenced.value) throw cancelled()
-      if (error instanceof Refused) throw error
-      throw new Refused(`vibe-agent: the credential check failed, so the request is refused (${sanitize(error, 400)})`)
+      // Every refusal here is §5's fail-closed gate, so each one is an error a user has to
+      // act on: reported through `notify` before it travels, because the stream error is the
+      // only other reading and a toast is the one that reaches a session they are not in.
+      if (error instanceof Refused) {
+        this.options.notify?.("error", error.message, refusedLine(error.message))
+        throw error
+      }
+      const refusal = new Refused(
+        `vibe-agent: the credential check failed, so the request is refused (${sanitize(error, 400)})`,
+      )
+      this.options.notify?.("error", refusal.message, refusedLine(refusal.message))
+      throw refusal
     }
     entry.checkedModel = key
   }
