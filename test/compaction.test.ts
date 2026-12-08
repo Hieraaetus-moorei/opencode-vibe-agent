@@ -110,6 +110,20 @@ describe("the summary", () => {
     const summary = compactSummary(said("x".repeat(50_000), "y".repeat(50_000)))
     expect(summary.length).toBeLessThan(4_000)
   })
+
+  test("carries the checkpoint it follows forward instead of forgetting it", () => {
+    // A second compaction's request opens with the first one's summary: the ask before it is
+    // gone from the request, so only the carried summary can still hold what it said.
+    const first = compactSummary(said("The codeword is SAFFRON-42.", "now two"))
+    const summary = compactSummary([...said(checkpoint(first, "[User]: one")), ...said("now three")])
+    expect(summary).toContain("SAFFRON-42")
+    expect(summary).toContain("now two")
+    expect(summary).toContain("now three")
+    // The labels of the summary it carries are the shape, not the content: one of each.
+    expect(summary.split("Latest requests:")).toHaveLength(2)
+    expect(summary).not.toContain("Objective:")
+    expect(summary.length).toBeLessThan(4_000)
+  })
 })
 
 describe("answering the compaction", () => {

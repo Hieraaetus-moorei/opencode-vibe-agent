@@ -2108,6 +2108,16 @@ export class Sessions {
     const follows = checkpoint ? visible.users.length - 1 : 0
     const continues =
       !unverified && !reverted && !fresh && witnessed !== undefined && witnessed.users.length + follows > 0
+    if (checkpoint) {
+      this.note("compaction.planned", {
+        sessionID,
+        delivered: entry.seen?.count ?? 0,
+        visible: visible.users.length,
+        witnessed: witnessed?.users.length ?? -1,
+        follows,
+        continues,
+      })
+    }
     // What Vibe missed can often be caught up in the session it still has: the other
     // provider's turns after the last user message Vibe received, rendered before the
     // new input. A fresh session has nothing to catch up with, so it seeds instead.

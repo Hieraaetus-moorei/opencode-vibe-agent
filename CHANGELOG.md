@@ -13,8 +13,9 @@ All notable changes to this project are documented here. The format follows
   provider refused every non-primary request, and the refusal failed the step and with it the user's turn. Manual
   `/compact` failed the same way. The plugin now answers the compaction in its own `compaction` hook, so no compaction
   request reaches a model at all, and the summary is built from the request OpenCode would have sent — the objective
-  and the asks the conversation ended on — in memory, with nothing of it stored. `agents.compaction.model` no longer
-  has to point at a non-Vibe model.
+  and the asks the conversation ended on — in memory, with nothing of it stored. A summary that follows an earlier
+  checkpoint carries that checkpoint forward, so a long session is summarized once per compaction instead of losing its
+  past one compaction at a time. `agents.compaction.model` no longer has to point at a non-Vibe model.
 - **A host compaction no longer restarts the Vibe session.** A checkpoint stops the visible history from extending what
   Vibe was delivered, which used to re-seed the session and stream the restart notice. The plugin lines the request up
   against the delivered lineage instead: what the checkpoint swallowed is delivered ahead of what the host still shows

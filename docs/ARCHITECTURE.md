@@ -248,7 +248,10 @@ sets a result, and the host's `fromHook` path skips the model call entirely
 checkpoint pair whose detail is that summary's length alone
 (`vibe/acp/commands/controller.py:211-240`, `vibe/acp/utils.py:228-262`), and `session/load` replays no summary either —
 so the summary is built from the request the host would have sent: the objective the conversation opened with, then the
-asks it ended on, bounded. It is built in memory and the plugin stores none of it; the row OpenCode writes is its own.
+asks it ended on, bounded. A request that already opens with a checkpoint carries that checkpoint's summary forward,
+because a checkpoint replaces the history before it and a second compaction would otherwise forget the first — measured
+live: without it, a fact from before the first compaction was gone from the second summary. It is built in memory and the
+plugin stores none of it; the row OpenCode writes is its own.
 The same hook records what the checkpoint covered, which is what keeps the Vibe session across it (§3.4).
 
 The hook also fires for the background summary `precompute` starts before compaction is due
@@ -330,7 +333,9 @@ everything delivered is provably behind the checkpoint, so the messages after th
 shows beside it. What the checkpoint swallowed — the ask whose turn had not run when automatic compaction fired — is
 delivered ahead of those, so the session Vibe already has answers the message the host no longer shows. A checkpoint
 whose messages do not extend the delivered lineage, and one that leaves nothing to deliver, are the seed above: the
-seeded prompt carries the checkpoint as text, and nothing is guessed.
+seeded prompt carries the checkpoint as text, and nothing is guessed. The second shape is the ordinary auto compaction
+of a short conversation: the checkpoint is taken before the new ask enters the history and keeps that ask inside its own
+text, so the seed still carries it and the turn still answers it — at the price of a fresh Vibe session for that turn.
 
 That line is held in memory only: the delivered count and hash the row already keeps, and the swallowed messages
 themselves until the turn that delivers them. A plugin restart between a compaction and its turn restarts the session

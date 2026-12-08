@@ -668,15 +668,19 @@ requests never reach a model — the plugin answers them in its own `compaction`
 host's history stands for.
 
 - **The compaction is answered, not proxied.** The hook returns a summary built from the request OpenCode would have
-  sent: the objective the conversation opened with and the asks it ended on, bounded. OpenCode keeps the newest part of
-  the conversation verbatim beside it, as it does for any model. Leaving `agents.compaction.model` unset, the default, is
-  what a Vibe model needs; pointing it at another model is only useful if you want that model writing the summary.
+  sent: the objective the conversation opened with and the asks it ended on, bounded. A request that already opens with
+  an earlier checkpoint carries that checkpoint's summary forward, so a second compaction deepens the first instead of
+  forgetting it. OpenCode keeps the newest part of the conversation verbatim beside it, as it does for any model.
+  Leaving `agents.compaction.model` unset, the default, is what a Vibe model needs; pointing it at another model is only
+  useful if you want that model writing the summary.
 - **The Vibe session survives it.** A checkpoint makes the visible history shorter than what Vibe was delivered, and the
   plugin lines the request up against what it delivered rather than against the checkpoint's text: everything delivered
   is behind the checkpoint, so what follows it — and whatever it swallowed on the way, such as the ask that triggered an
   automatic compaction — is all Vibe has not been given. The next turn sends exactly that, in the session it already
-  has. A checkpoint this process did not see, or one whose messages no longer line up, restarts the session the way an
-  edit or a fork does: a seeded copy and the short notice the stream already carries.
+  has. A checkpoint this process did not see, one whose messages no longer line up, or one that left nothing to deliver
+  restarts the session the way an edit or a fork does: a seeded copy, the checkpoint's own text, and the short notice the
+  stream already carries. The last case is real — a compaction taken before your ask entered the history keeps that ask
+  inside the checkpoint — and it costs a fresh Vibe session for that turn, never a wrong one.
 - **Vibe compacts its own session at that turn.** Before the first prompt after a host compaction, the plugin sends
   Vibe's `/compact`, once per checkpoint, so Vibe's history and prompt cache are summarized down to Vibe's own tail
   instead of being rebuilt from the host's summary. It runs only in a session that still holds the history the
