@@ -58,7 +58,8 @@ function json(value: unknown): string {
   }
 }
 
-function textOf(content: unknown): string[] {
+/** The lines one message's content renders to, whichever shape the host sent it in. */
+export function textOf(content: unknown): string[] {
   const lines: string[] = []
   if (typeof content === "string") return content.length === 0 ? [] : [content]
   if (!Array.isArray(content)) return []
@@ -347,11 +348,6 @@ const ATTACHMENT_LABEL = /^\[attachment: [^\]\n]*\]$/
 
 /** What OpenCode's own compaction checkpoint opens with (`to-llm-message.ts`). */
 const CHECKPOINT_OPEN = "<conversation-checkpoint>"
-
-/** The lines one message's content renders to, whichever shape the host sent it in. */
-export function requestLines(content: unknown): string[] {
-  return textOf(content)
-}
 
 /**
  * The lines a rendered `<user>` block holds: the message's own text, and a label for each
