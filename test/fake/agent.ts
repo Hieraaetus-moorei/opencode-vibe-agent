@@ -16,6 +16,8 @@
 //     "accountByModel": { "m1": { ... } },  // _account/read answer for the *current* model
 //     "failIdentity": true,           // _identity/read answers an error
 //     "failAccount": true,            // _account/read answers an error
+//     "failCommand": { "command": "/compact", "message": "…" },
+//                                     // refuse that command line before its handler runs
 //     "onCancel": "hang" | "answer",  // what a running prompt does when cancelled
 //     "onStdinEof": "exit" | "hang",  // what the process does when stdin closes; a
 //                                     // `"hang"` child only ends by being killed, which
@@ -379,6 +381,12 @@ interface Script {
   readonly accountByRead?: ReadonlyArray<NonNullable<Script["account"]>>
   readonly failIdentity?: boolean
   readonly failAccount?: boolean
+  /**
+   * Refuse one command line, every time, before the runtime's handler runs — as a session whose
+   * own state refuses it does. A client that treats a refused command as done is then tellable
+   * from one that tries it again on its next turn.
+   */
+  readonly failCommand?: { readonly command: string; readonly message: string }
   /**
    * Hold the `_identity/read` answer until `_account/read` has been received, so a test can
    * tell a client that issues §5's two reads together from one that asks them in turn: the
@@ -1451,6 +1459,15 @@ async function handle(line: string): Promise<void> {
         // The runtime's command handler answers from its own state: no model call, no
         // scripted turn, and nothing counted against the session's counters.
         log({ ev: "command", sessionId, command })
+        // A command the runtime refuses before its handler runs, as a session whose own state
+        // refuses one does. Refused every time, so the fixture's answer never depends on which
+        // process the client's next attempt reaches.
+        if (script.failCommand !== undefined && script.failCommand.command === command) {
+          promptServing = false
+          turnActive = false
+          send({ id, error: { code: -32603, message: script.failCommand.message } })
+          return
+        }
         if (command === "/compact") {
           // What `/compact` sends around the summary it does not disclose: one checkpoint
           // pair, whose detail is the summary's length alone

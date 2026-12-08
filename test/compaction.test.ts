@@ -11,7 +11,7 @@ import { compactSummary } from "../src/acp/compaction.ts"
 import { STORAGE_SESSION } from "../src/config.ts"
 import { NOTICE } from "../src/model/prompt.ts"
 import { compactionAnswer } from "../src/plugin.ts"
-import { conversation, harness, parts, text, userPrompt, type Harness } from "./lib/harness.ts"
+import { conversation, harness, parts, text, userPrompt, waitFor, type Harness } from "./lib/harness.ts"
 
 /** One request message as the `compaction` hook carries it: a role and its content. */
 interface HookMessage {
@@ -190,6 +190,41 @@ describe("lineage after a host compaction", () => {
     await h.drive({ prompt: conversation(CHECKPOINT, "two", "three") })
     expect(h.prompts().filter((prompt) => prompt === "/compact")).toHaveLength(1)
     expect(h.events.filter((entry) => entry.event === "session.compacted")).toHaveLength(1)
+    await h.dispose()
+  })
+
+  test("a refused mirror is tried again on the next turn, not counted as done", async () => {
+    const h = harness({
+      // The runtime refuses every `/compact`, so which attempt is asked is the only fact.
+      failCommand: { command: "/compact", message: "compaction is unavailable" },
+      turns: [[{ text: "a" }], [{ text: "b" }]],
+    })
+    await h.drive({ prompt: userPrompt("one") })
+    await compacted(h, said("one"))
+
+    // The turn is stopped inside its own marker write, so its prompt never leaves and nothing
+    // of it is delivered: the checkpoint is still the head of the lineage after it.
+    let release = () => {}
+    h.storage.holdSet = () =>
+      new Promise<void>((resolve) => {
+        release = resolve
+      })
+    const controller = new AbortController()
+    const stopped = h.driveLive({ prompt: conversation(CHECKPOINT, "two"), signal: controller.signal })
+    await waitFor(() => h.events.find((entry) => entry.event === "session.compact.failed"))
+    controller.abort()
+    h.storage.holdSet = undefined
+    release()
+    await stopped.done
+    expect(h.prompts().filter((prompt) => prompt === "/compact")).toHaveLength(1)
+    expect(h.events.filter((entry) => entry.event === "session.compacted")).toHaveLength(0)
+
+    // A refusal Vibe raised before accepting the checkpoint is not the checkpoint being done,
+    // so the next turn asks again instead of leaving the session uncompacted for good.
+    const turn = await h.drive({ prompt: conversation(CHECKPOINT, "two") })
+    expect(h.prompts().filter((prompt) => prompt === "/compact")).toHaveLength(2)
+    expect(h.events.filter((entry) => entry.event === "session.compact.failed")).toHaveLength(2)
+    expect(text(turn)).toBe("b")
     await h.dispose()
   })
 

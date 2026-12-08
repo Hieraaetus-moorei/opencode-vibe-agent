@@ -2826,11 +2826,12 @@ export class Sessions {
    * the session still holds its history, and the next prompt answers from it.
    */
   private async mirror(client: AcpClient, entry: Entry, sessionId: string, checkpoint: string | undefined): Promise<void> {
-    // Attempted once per checkpoint either way: a refusal that repeats is not made again on
-    // every later turn of the same compacted history.
-    entry.mirrored = checkpoint
     try {
       await client.prompt(sessionId, content(COMPACT_COMMAND))
+      // Recorded once Vibe took the command, and only then: a refusal that marked the
+      // checkpoint done would leave a session that was never compacted standing as one that
+      // was, for as long as the host kept showing that checkpoint.
+      entry.mirrored = checkpoint
       this.note("session.compacted", { sessionID: entry.sessionID })
     } catch (error) {
       this.note("session.compact.failed", { sessionID: entry.sessionID, reason: sanitize(error, 300) })
