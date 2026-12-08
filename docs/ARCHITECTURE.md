@@ -408,8 +408,17 @@ there and sums only the output (`packages/core/src/plugin/provider/claude-agent/
 plugin reports the final *internal* call's prompt and cache read the same way: the delta between the two `usage_update`
 snapshots that bracket that call, accepted only when it reproduces `usage_update.used`, which is Vibe's own measurement
 of its newest call (`vibe/app_server/_unified_harness_backend_adapter.py:19252-19261`, whose docstring says the
-cumulative counters "climb past the window on their own"). When that check fails, when no measurement was reported, or
-when a counter reset, the prompt stays unknown rather than being guessed.
+cumulative counters "climb past the window on their own"). When that check fails, the prompt is a **lower bound**
+instead: `used` less this turn's own output, which the real prompt is never smaller than, because a turn's accumulated
+output is at least its newest call's. Cache reads are part of a prompt, so the read a bracket shows is capped at that
+bound. When no measurement was reported, when a counter reset, or when the turn's own output is unknown — `used` is
+then a prompt *and* an output, so stating it as the prompt would overstate the context — the prompt stays unknown
+rather than being guessed, and only output travels.
+
+A cache read that no counter reports is a known zero, not an unknown: Vibe omits `cachedReadTokens` when it is zero, so
+the non-cached part of such a prompt is the whole prompt. Reading the omission as "unknown" left OpenCode's meter with
+no input to show at all, because its `tokens.input` is the non-cached part alone
+(`packages/core/src/session/usage.ts:11-20`).
 
 `usage_update` is sent fire-and-forget (`vibe/acp/agent.py:1947`), so the last snapshot of a turn can arrive after the
 reply it belongs to. It is still the session's newest counters: it moves the baseline the next turn starts from. A turn

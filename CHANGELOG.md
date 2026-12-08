@@ -26,6 +26,14 @@ All notable changes to this project are documented here. The format follows
   because the host merges it over the model's settings. Both keys are read from `vibe-agent.json` only, like
   `containment` and `allowPayg`.
 
+- **The context meter shows a number instead of an empty bar.** OpenCode reads an assistant message's non-cached
+  input as `tokens.input`, and Vibe omits `cachedReadTokens` when it is zero, so a session that never hit the cache
+  reported an unknown split and a context of zero for every turn. An absent cache read is now a known zero, and the
+  non-cached part is the whole prompt. A bracket that does not reproduce Vibe's own `used` measurement used to leave
+  the prompt unknown as well; it now reports the lower bound `used` allows — `used` less the turn's own output, which
+  the real prompt is never smaller than — capped at zero and never above the reading. A turn whose output is unknown,
+  a counter that reset, and a turn with no `used` still report no prompt rather than a guess.
+
 ### Fixed
 
 - **A picture dropped for its type now says so in the transcript.** Vibe takes four image types and the plugin refuses
