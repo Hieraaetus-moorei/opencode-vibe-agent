@@ -277,7 +277,7 @@ describe("the model options", () => {
 describe("the language model's ingress", () => {
   const prompt = userPrompt("hello")
 
-  test("a non-streaming request names the OpenCode settings to change", async () => {
+  test("a non-streaming request names the OpenCode setting to change", async () => {
     const h = harness({ turns: [[{ text: "never" }]] })
     const error = await instance(h)
       .doGenerate({ prompt })
@@ -287,7 +287,8 @@ describe("the language model's ingress", () => {
       )
     expect(String(error)).toContain("streams only")
     expect(String(error)).toContain("agents.title.model")
-    expect(String(error)).toContain("agents.compaction.model")
+    // Compaction is answered in the plugin's own hook, so there is no setting to point at it.
+    expect(String(error)).not.toContain("agents.compaction.model")
     expect(h.log()).toEqual([])
     await h.dispose()
   })

@@ -51,6 +51,8 @@ import {
   type SessionStore,
 } from "./acp/sessions.ts"
 import type { BridgeOptions } from "./acp/bridge.ts"
+import { compactSummary } from "./acp/compaction.ts"
+import type { RequestContent } from "./model/prompt.ts"
 import { formSource } from "./acp/forms.ts"
 import { discover, strongest, type CatalogModel, type DiscoverInput, type Discovery } from "./catalog.ts"
 import { VibeLanguageModel } from "./model/language-model.ts"
@@ -385,6 +387,9 @@ export default Plugin.define({
       // Vibe's own runtime owns retries; replaying a whole turn here could repeat
       // an effect whose result never arrived (§3.5).
       yield* ctx.session.hook("retry", vetRetry(), { providerID: PROVIDER_ID })
+
+      // OpenCode's compaction, answered by this plugin instead of by a model (§3.3).
+      yield* ctx.session.hook("compaction", compactionAnswer(sessions), { providerID: PROVIDER_ID })
 
       yield* Effect.forkScoped(
         ctx.event
@@ -765,6 +770,56 @@ export function vetRetry(): (event: { decision: { retry: boolean; delay?: number
   return (event) =>
     Effect.sync(() => {
       event.decision = { retry: false }
+    })
+}
+
+/**
+ * The request a host compaction asks for, as the plugin reads and answers it: the messages
+ * the summary would have been built from, and the result that skips the model request.
+ */
+export interface CompactionEvent {
+  readonly sessionID: string
+  readonly messages: ReadonlyArray<{ readonly role?: unknown; readonly content?: RequestContent }>
+  result?: { readonly summary: string }
+}
+
+/** What the hook needs from the registry: the delivered lineage the checkpoint covers. */
+export interface CompactionSessions {
+  observeCompaction(sessionID: string, users: ReadonlyArray<RequestContent>): void
+}
+
+/** What a compaction says when the summary cannot be drawn from the request. */
+const COMPACTION_FALLBACK =
+  "Earlier conversation, summarized by Mistral Vibe before its own compaction. The summary's text could not be " +
+  "read from this request."
+
+/**
+ * The `compaction` hook (ARCHITECTURE §3.3): OpenCode's own compaction is answered here
+ * instead of reaching the provider, which has no summary to give — Vibe's summary stays
+ * inside Vibe. The text is drawn from the request the host would have sent, in memory, and
+ * the session records what that checkpoint covered so the turn after it continues the
+ * session it has instead of starting over (§3.4). A host that asks and gets no result here
+ * still fails the compaction, which is why this answer is the whole path: nothing is sent to
+ * Vibe by it, and nothing is stored.
+ */
+export function compactionAnswer(
+  sessions: CompactionSessions,
+): (event: CompactionEvent) => Effect.Effect<void> {
+  return (event) =>
+    Effect.sync(() => {
+      const users: RequestContent[] = []
+      for (const message of event.messages) {
+        if (message.role !== "user" || message.content === undefined) continue
+        users.push(message.content)
+      }
+      sessions.observeCompaction(event.sessionID, users)
+      try {
+        event.result = { summary: compactSummary(event.messages) }
+      } catch {
+        // A request this render cannot read is still answered: failing here fails the user's
+        // turn, and the checkpoint is the host's to write with whatever it can say.
+        event.result = { summary: COMPACTION_FALLBACK }
+      }
     })
 }
 
