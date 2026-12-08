@@ -949,6 +949,8 @@ The test suite needs no Vibe account and makes no model call: it drives a script
 child.
 
 [`CONTRIBUTING.md`](CONTRIBUTING.md) covers the layout, the conventions and the release process.
+[`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) covers the scripted harness, live runs against a real OpenCode, hot
+reload and the common pitfalls.
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) is the design contract the code is written against, cited from source
 comments as `ARCHITECTURE §x.y`.
 
