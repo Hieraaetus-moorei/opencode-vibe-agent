@@ -73,7 +73,7 @@ function textOf(content: unknown): string[] {
       // payload travels beside this text as its own block (ARCHITECTURE §3.2); the
       // label stays either way, so the render — and the lineage hash over it — do
       // not depend on what the installed runtime happens to support.
-      lines.push(`[attachment: ${String(part.mediaType ?? "unknown")}]`)
+      lines.push(`[attachment: ${attachmentLabel(String(part.mediaType ?? "unknown"))}]`)
       continue
     }
     if (part.type === "tool-call") {
@@ -109,6 +109,22 @@ function block(role: string, lines: ReadonlyArray<string>): string {
  * image Vibe would reject is not offered as one (ARCHITECTURE §4.6).
  */
 export const ACP_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"])
+
+/**
+ * The label the text render puts where an attachment travelled (ARCHITECTURE §3.2).
+ *
+ * A picture is named, and one whose *type* this runtime never accepts says that it was not
+ * sent: the payload beside the label is absent by design, and a transcript would otherwise
+ * read as one the model saw. Nothing about the payload is added. A size or a count would
+ * make the label depend on bytes the saved history may no longer hold, and the label has to
+ * render from that history exactly as it did when the prompt was sent, because a fork and a
+ * revert match the two renders against each other (§3.4). A document the runtime was never
+ * asked to take is not a dropped picture, so it is named and nothing else — and a picture
+ * whose type is accepted keeps the plain label whether or not its bytes travelled.
+ */
+function attachmentLabel(type: string): string {
+  return type.startsWith("image/") && !ACP_IMAGE_TYPES.has(type) ? `${type}, not sent: unsupported type` : type
+}
 export const MAX_IMAGE_BYTES = 10 * 1024 * 1024
 /** Vibe counts image blocks per prompt, and this provider sends one prompt per turn. */
 export const MAX_IMAGES_PER_PROMPT = 8
@@ -475,7 +491,7 @@ function userHistoryLines(message: BranchHistoryMessage): string[] {
     if (skill.text !== undefined) lines.push(skill.text)
   }
   if (message.text !== undefined && message.text.length > 0) lines.push(message.text)
-  for (const file of message.files ?? []) lines.push(`[attachment: ${file.mime ?? "unknown"}]`)
+  for (const file of message.files ?? []) lines.push(`[attachment: ${attachmentLabel(file.mime ?? "unknown")}]`)
   return lines
 }
 
