@@ -13,6 +13,7 @@ import { join, sep } from "node:path"
 import { AGENT_HEADER, KIND_HEADER, ROUTE_HEADER, SESSION_HEADER, STORAGE_SESSION } from "../src/config.ts"
 import { NOTICE, followUp, transcript } from "../src/model/prompt.ts"
 import { finishReason, type FinishReason } from "../src/model/convert.ts"
+import { readPrices } from "../src/model/pricing.ts"
 import type { HistoryMessage } from "../src/acp/sessions.ts"
 import { VibeLanguageModel } from "../src/model/language-model.ts"
 import { running } from "../src/runtime/process.ts"
@@ -4132,5 +4133,85 @@ describe("the context a turn reports", () => {
     // The reply measured this turn's output, so that number is still reported.
     expect(usage.outputTokens.total).toBe(7)
     await done()
+  })
+})
+
+// §3.6: what a session spent is added up from the runtime's own cumulative charge, and only
+// a runtime that reports none is reconstructed from its counters. Both readings are meters:
+// a reading at or above the last adds its rise, a reading below it is a meter that restarted
+// and its whole value is what ran since. The row keeps the total beside the reading it came
+// from, so a restart is a delta from there and never a second charge for the same spend.
+describe("a session's spend", () => {
+  /** Vibe's own charge on one snapshot, as the runtime reports it (`Cost`). */
+  const charged = (amount: number) => ({ amount, currency: "USD" })
+
+  /** Every total the plugin reported through `onCost`, in the order it reported them. */
+  function spending() {
+    const costs: number[] = []
+    return { costs, onCost: (_sessionID: string, usd: number) => costs.push(usd) }
+  }
+
+  /** The `mistral` price table, for the reconstruction a charge must beat. */
+  function priced() {
+    return readPrices({
+      models: new Map([["test-model", { cost: [{ input: 3, output: 15, cache: { read: 0.3 } }] }]]),
+    })
+  }
+
+  /** What the row storage holds for this session. */
+  function row(storage: MemoryStorage): { readonly cost?: unknown } | undefined {
+    // SAFETY: the row is this plugin's own, written by `rowOf` through this storage.
+    return storage.values.get(STORAGE_SESSION + "session-1") as { readonly cost?: unknown } | undefined
+  }
+
+  test("a runtime's charge is the reading, and a price of the same counters never joins it", async () => {
+    const { costs, onCost } = spending()
+    const h = harness(
+      {
+        // One snapshot carrying both readings: the $0.25 Vibe priced, and the million prompt
+        // tokens a reconstruction would price at $3.00 of its own.
+        turns: [[{ usage: { promptTokens: 1_000_000, cost: charged(0.25) } }, { text: "a" }]],
+      },
+      { prices: priced(), onCost },
+    )
+    expect(text(await h.drive({ prompt: userPrompt("one") }))).toBe("a")
+    expect(costs).toEqual([0.25])
+    await h.dispose()
+  })
+
+  test("a reading the runtime repeats adds nothing", async () => {
+    const { costs, onCost } = spending()
+    const h = harness(
+      {
+        turns: [[{ usage: { cost: charged(0.25) } }, { usage: { cost: charged(0.25) } }, { text: "a" }]],
+      },
+      { onCost },
+    )
+    await h.drive({ prompt: userPrompt("one") })
+    // The same cumulative charge twice is one charge, so nothing is reported for the repeat.
+    expect(costs).toEqual([0.25])
+    await h.dispose()
+  })
+
+  test("a spend the row kept and a meter that restarted add only what the new reading ran", async () => {
+    const storage = new MemoryStorage()
+    const first = harness(
+      { turns: [[{ usage: { cost: charged(0.5) } }, { text: "a" }]] },
+      { storage },
+    )
+    await first.drive({ prompt: userPrompt("one") })
+    await first.dispose()
+    expect(row(storage)?.cost).toEqual({ usd: 0.5, reading: 0.5 })
+
+    const { costs, onCost } = spending()
+    const second = harness(
+      // A reopened session whose meter stands below the restored reading: a restart, so this
+      // whole reading is what has run since rather than a negative delta from $0.50.
+      { turns: [[{ usage: { cost: charged(0.2) } }, { text: "b" }]] },
+      { storage, onCost },
+    )
+    await second.drive({ prompt: conversation("one", "two") })
+    expect(costs).toEqual([0.7])
+    await second.dispose()
   })
 })

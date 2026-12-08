@@ -80,7 +80,10 @@
 //   { "plan": [ { "content": "…", "status": "in_progress", "priority": "high" } ] }
 //                                  // one `plan` notification: Vibe's todo list
 //   { "profile": { "model": "m2", "mode": "auto-approve" } }  // unsolicited switch
-//   { "usage": { "promptTokens": 10, "completionTokens": 2 } }
+//   { "usage": { "promptTokens": 10, "completionTokens": 2,
+//                "cost": { "amount": 0.25, "currency": "USD" } } }
+//                                  // the cumulative counters, and the charge ACP carries
+//                                  // beside them rather than in `_meta`
 //   { "retrying": { "category": "rate_limit", "detail": "slow down" } }
 //                                  // Vibe's `_session/retrying` extension notice; its
 //                                  // `sessionId` defaults to the session being prompted
@@ -709,14 +712,19 @@ function emitTeardown(sessionId: string): void {
   log({ ev: "stale-teardown", updates: teardown.length })
 }
 
-/** One `usage_update`: `used` is the measured call, the rest is the cumulative `_meta`. */
+/**
+ * One `usage_update`. Every counter travels in `_meta`, which is where Vibe's extensions ride;
+ * `cost` does not, because ACP gives the notification that field of its own
+ * (`acp/schema.py:1587-1591`) and it is the charge Vibe priced itself rather than a count.
+ */
 function emitUsage(usage: Record<string, unknown>, sessionId: string): void {
-  const { used, ...meta } = usage
+  const { used, cost, ...meta } = usage
   update(
     {
       sessionUpdate: "usage_update",
       used: typeof used === "number" ? used : 0,
       size: 200_000,
+      ...(cost === undefined ? undefined : { cost }),
       _meta: meta,
     },
     sessionId,
