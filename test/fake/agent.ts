@@ -70,6 +70,7 @@
 //
 // Step shape:
 //   { "text": "..." } | { "thought": "..." }
+//   { "title": "..." }              // a Vibe `session_info_update` title report
 //   { "accept": "...", "messageId": "u1" }  // the user's own message, as Vibe
 //                                     journals it when it accepts a prompt and
 //                                     replays it on `session/load`
@@ -268,6 +269,8 @@ function mcpPick(server: string | undefined): McpChild | undefined {
 interface Step {
   readonly text?: string
   readonly thought?: string
+  /** A title Vibe reports through `session_info_update`. */
+  readonly title?: string
   /** Vibe's copy of the user's message: what it accepted, and what it replays. */
   readonly accept?: string
   /** The journal entry an `accept` step belongs to, shared by its chunks. */
@@ -576,7 +579,7 @@ function nextSessionId(): string {
  * prompt only when the prompt opens with one, and the user message it was sent never
  * enters the session's history: the handler answers from its own state.
  */
-const COMMANDS: ReadonlySet<string> = new Set(["usage", "mcp", "reload", "log"])
+const COMMANDS: ReadonlySet<string> = new Set(["usage", "mcp", "reload", "log", "compact"])
 
 /**
  * The command line a prompt is, when it is exactly one: the name, an optional argument,
@@ -895,6 +898,10 @@ async function runSteps(steps: ReadonlyArray<Step>, sessionId: string, promptId:
     }
     if (step.thought !== undefined) {
       update({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: step.thought } }, sessionId)
+      continue
+    }
+    if (step.title !== undefined) {
+      update({ sessionUpdate: "session_info_update", title: step.title }, sessionId)
       continue
     }
     if (step.accept !== undefined) {
@@ -1436,7 +1443,42 @@ async function handle(line: string): Promise<void> {
         // The runtime's command handler answers from its own state: no model call, no
         // scripted turn, and nothing counted against the session's counters.
         log({ ev: "command", sessionId, command })
-        update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: `${command}: ok` } }, sessionId)
+        if (command === "/compact") {
+          // What `/compact` sends around the summary it does not disclose: one checkpoint
+          // pair, whose detail is the summary's length alone
+          // (`vibe/acp/utils.py:228-268`).
+          const call = `compact-${counter("compact")}`
+          update(
+            {
+              sessionUpdate: "tool_call",
+              toolCallId: call,
+              title: "Compacting conversation history...",
+              kind: "other",
+              status: "in_progress",
+            },
+            sessionId,
+          )
+          update(
+            {
+              sessionUpdate: "tool_call_update",
+              toolCallId: call,
+              title: "Compacted conversation history",
+              status: "completed",
+              content: [
+                {
+                  type: "content",
+                  content: { type: "text", text: "Conversation context compacted" },
+                },
+              ],
+            },
+            sessionId,
+          )
+        } else {
+          update(
+            { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `${command}: ok` } },
+            sessionId,
+          )
+        }
         promptServing = false
         turnActive = false
         send({ id, result: { stopReason: "end_turn" } })

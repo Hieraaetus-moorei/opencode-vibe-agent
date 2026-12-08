@@ -20,6 +20,7 @@ import type { LanguageModelV3Prompt, LanguageModelV3Usage } from "@ai-sdk/provid
 import type { CreateElicitationRequest, CreateElicitationResponse } from "@agentclientprotocol/sdk"
 import { Effect, Fiber, Option, Schema } from "effect"
 import {
+  COMPACT_COMMAND,
   NATIVE_TOOL_NAMES,
   PROVIDER_ID,
   STORAGE_SESSION,
@@ -33,6 +34,7 @@ import {
 } from "../config.ts"
 import { sanitize } from "../redact.ts"
 import type { NoticeOptions } from "../notify.ts"
+import { cleanTitle } from "../title.ts"
 import { settles, stopAll, type SpawnSeam, type Teardown } from "../runtime/process.ts"
 import {
   AcpClient,
@@ -69,9 +71,11 @@ import {
   content,
   decodedBytes,
   followUp,
+  isCheckpoint,
   renderBranchHistory,
   renderRequestUser,
   renderUser,
+  requestKey,
   seedEndsWith,
   storedUser,
   transcript,
@@ -226,6 +230,18 @@ export interface SessionOptions {
   readonly directory: DirectorySource
   /** The session's visible history, read once per turn for foreign assistant messages (§3.4). */
   readonly history: HistorySource
+  /**
+   * A title Vibe reported for a session whose OpenCode title this plugin wrote
+   * (§3.3). `owned` is every title this plugin is known to have put on the session,
+   * so the host applies the new one only while the session still carries one of
+   * them; a user's rename wins. True means the host applied it, which is what lets
+   * the next Vibe title replace it.
+   */
+  readonly onTitle?: (input: {
+    readonly sessionID: string
+    readonly title: string
+    readonly owned: ReadonlyArray<string>
+  }) => boolean | Promise<boolean>
   /** Decision trace: used by tests and by the packaged gates, never for secrets. */
   readonly note?: (event: string, data?: Record<string, unknown>) => void
   /**
@@ -629,6 +645,21 @@ interface Entry {
    * than replayed — never keyed on child session, state or text, only on the id.
    */
   wakes?: string[]
+  /**
+   * What OpenCode's last compaction covered (§3.4), recorded by the hook that answered it:
+   * the delivered count the host summarized, and the user messages it swallowed before Vibe
+   * received them. Memory only — a checkpoint this process cannot place restarts the session
+   * exactly as it always did — and the messages leave with the turn that delivers them.
+   */
+  checkpoint?: {
+    readonly seen: Seen
+    readonly users: ReadonlyArray<{ readonly text: string; readonly images: ReadonlyArray<ImageBlock> }>
+  }
+  /**
+   * The checkpoint this session's Vibe session was last compacted for (§3.3): Vibe is asked
+   * once per checkpoint, so a turn that re-sends the same one does not compact it again.
+   */
+  mirrored?: string
   live?: Live
 }
 
@@ -744,6 +775,20 @@ interface Plan {
    * type render alike, so the key carries their fingerprints too (§3.4).
    */
   readonly keys: ReadonlyArray<string>
+  /**
+   * Whether this request opens with OpenCode's own compaction checkpoint, whose coverage the
+   * plugin recorded. Everything after it is what Vibe has not been given, whatever the
+   * delivered count says, because the checkpoint stands for the messages before it (§3.4).
+   */
+  readonly checkpoint: boolean
+  /** Whether this turn compacts the Vibe session to mirror that checkpoint first (§3.3). */
+  readonly mirror: boolean
+  /**
+   * The user messages that checkpoint swallowed before Vibe received them, delivered ahead of
+   * what the request shows after it. Held in memory only, from the hook that answered the
+   * compaction, so a session this process cannot place restarts instead of guessing.
+   */
+  readonly behind: ReadonlyArray<{ readonly text: string; readonly images: ReadonlyArray<ImageBlock> }>
 }
 
 /**
@@ -799,6 +844,11 @@ function extendsDelivered(seen: Seen | undefined, keys: ReadonlyArray<string>): 
   if (seen === undefined) return false
   if (keys.length < seen.count) return false
   return hash(keys.slice(0, seen.count)) === seen.hash
+}
+
+/** Whether two counts describe the same delivered prefix, hash included. */
+function sameSeen(left: Seen | undefined, right: Seen | undefined): boolean {
+  return left !== undefined && right !== undefined && left.count === right.count && left.hash === right.hash
 }
 
 /** Where a branch cuts: before a message, through it, or removing it in place. */
@@ -1058,11 +1108,11 @@ function seedCarried(history: ReadonlyArray<HistoryMessage>, promptIds: Readonly
  * What one turn sends: the seed of a new session, the user messages Vibe has not received,
  * or a catch-up prompt with those messages after it (§3.4).
  */
-function promptText(plan: Plan, undelivered: ReadonlyArray<string>, tail: ReadonlyArray<string>): string {
+function promptText(plan: Plan, carried: ReadonlyArray<string>): string {
   if (plan.seedSession) return plan.seed()
-  if (plan.catchUp === undefined) return followUp(undelivered)
-  const caught = followUp(tail)
-  return caught.length === 0 ? plan.catchUp.text : `${plan.catchUp.text}\n\n${caught}`
+  const sent = followUp(carried)
+  if (plan.catchUp === undefined) return sent
+  return sent.length === 0 ? plan.catchUp.text : `${plan.catchUp.text}\n\n${sent}`
 }
 
 /** The index of the last user message of a history, or `-1`. */
@@ -1414,6 +1464,25 @@ export class Sessions {
   /** Host tools already reported as not advertisable, keyed `sessionID|name`. */
   private readonly skipped = new Set<string>()
   /**
+   * The title Vibe last reported for each OpenCode session (§3.3), from a live
+   * `session_info_update` or the replay a `session/load` carries. Kept beside the
+   * entry because a title can arrive before the entry has a turn, and it is what
+   * the title hook prefers over its own first-message fallback.
+   */
+  private readonly titles = new Map<string, string>()
+  /**
+   * The title the title hook last answered with, per OpenCode session. OpenCode
+   * publishes a hook's `result` only after the hook returns, so the session may
+   * carry this title, or none at all, while a Vibe title is being adopted (§3.3).
+   */
+  private readonly claimed = new Map<string, string>()
+  /**
+   * The last Vibe title the host confirmed it applied. A Vibe title may replace only
+   * a title this plugin is known to have written; once the user renames the session,
+   * the host carries neither of these and later Vibe titles stay cached only.
+   */
+  private readonly adopted = new Map<string, string>()
+  /**
    * The skill this activation registered on the host's registry, if it did (§4.6). Only
    * the seed's bridge note reads it: the note names the skill, so it may name it only
    * when `skill` can serve it.
@@ -1453,6 +1522,16 @@ export class Sessions {
         onClose: (transport) => this.onBridgeClose(transport),
       })
     }
+  }
+
+  /** The last title Vibe reported for this OpenCode session (§3.3). */
+  title(sessionID: string): string | undefined {
+    return this.titles.get(sessionID)
+  }
+
+  /** Records a title this plugin wrote to the OpenCode session (§3.3). */
+  claim(sessionID: string, title: string): void {
+    this.claimed.set(sessionID, title)
   }
 
   private note(event: string, data?: Record<string, unknown>): void {
@@ -1541,13 +1620,52 @@ export class Sessions {
     else this.contexts.set(sessionID, { users, places })
   }
 
+  /**
+   * What OpenCode's compaction covered, read from the request the host asked to summarize
+   * (§3.4). Its user messages are lined up against the delivered lineage the same way a
+   * request is: when they extend it, the delivered messages are provably behind the
+   * checkpoint, so the ones after them are the only user messages the host still shows
+   * beside it — and the ones a checkpoint swallowed are exactly what Vibe never received.
+   * Anything else is a checkpoint this plugin cannot place, and the turn after it restarts
+   * as it always did. Counts and a hash are what gets kept; the swallowed messages live in
+   * memory until the turn that delivers them.
+   */
+  observeCompaction(sessionID: string, users: ReadonlyArray<RequestContent>): void {
+    const entry = this.entries.get(sessionID)
+    if (entry === undefined) return
+    if (entry.vibeSessionId === undefined || entry.seen === undefined) {
+      entry.checkpoint = undefined
+      return
+    }
+    const keys: string[] = []
+    const messages: Array<{ readonly text: string; readonly images: ReadonlyArray<ImageBlock> }> = []
+    for (const user of users) {
+      const key = requestKey(user)
+      if (key === undefined) continue
+      keys.push(key.key)
+      messages.push({ text: key.text, images: key.images })
+    }
+    if (!extendsDelivered(entry.seen, keys)) {
+      entry.checkpoint = undefined
+      this.note("compaction.unplaced", { sessionID, delivered: entry.seen.count })
+      return
+    }
+    entry.checkpoint = { seen: entry.seen, users: messages.slice(entry.seen.count) }
+    this.note("compaction.observed", {
+      sessionID,
+      delivered: entry.seen.count,
+      behind: entry.checkpoint.users.length,
+    })
+  }
+
   /** Runs one request; a non-primary kind is refused with its setting (§3.3). */
   async run(input: RunInput): Promise<void> {
     if (input.kind !== "primary") {
       throw new Refused(
-        `vibe-agent: a ${input.kind} request is not served by Vibe. Vibe keeps its own title and compaction, ` +
-          `and a second Vibe session is still an agent session. Point ${UTILITY_SETTING[input.kind]} in your ` +
-          "OpenCode configuration; nothing was sent to Vibe.",
+        `vibe-agent: a ${input.kind} request is not served by Vibe. Vibe keeps its own title, OpenCode's ` +
+          "compaction is answered by this plugin's own hook rather than by a model, and a second Vibe session is " +
+          `still an agent session. Point ${UTILITY_SETTING[input.kind]} in your OpenCode configuration; ` +
+          "nothing was sent to Vibe.",
       )
     }
     this.launchable(input.sessionID)
@@ -1602,6 +1720,9 @@ export class Sessions {
     if (!entry) return
     if (entry.live) await this.fence(entry.live, reason)
     await this.retire(entry, "graceful")
+    this.titles.delete(sessionID)
+    this.claimed.delete(sessionID)
+    this.adopted.delete(sessionID)
     if (this.entries.get(sessionID) === entry) this.entries.delete(sessionID)
   }
 
@@ -1918,6 +2039,9 @@ export class Sessions {
     this.revertPending.clear()
     this.stagedReverts.clear()
     this.rewinding.clear()
+    this.titles.clear()
+    this.claimed.clear()
+    this.adopted.clear()
     await Promise.allSettled(this.pending)
     const results = await stopAll(this.owner).catch(() => undefined)
     for (const result of results?.values() ?? []) {
@@ -2074,6 +2198,31 @@ export class Sessions {
     const reverted = this.revertPending.has(sessionID)
     const fresh = !seededForeign(entry.foreign, foreign)
     if (fresh) this.note("lineage.foreign", { sessionID, assistants: foreign.length })
+    // A host compaction this process witnessed is the one request that may open with a
+    // checkpoint and still continue the session it has (§3.4): the delivered lineage is
+    // provably behind it, so what follows it — plus whatever it swallowed — is all Vibe has
+    // not been given. A checkpoint this plugin cannot place, or a request that carries
+    // nothing to deliver, is the lineage restart it always was: a fresh session seeded with
+    // the checkpoint's own text is the only context that cannot be wrong.
+    const opening = visible.users[0]
+    const checkpoint = opening !== undefined && isCheckpoint(opening)
+    const witnessed =
+      checkpoint && entry.checkpoint !== undefined && sameSeen(entry.checkpoint.seen, entry.seen)
+        ? entry.checkpoint
+        : undefined
+    const follows = checkpoint ? visible.users.length - 1 : 0
+    const continues =
+      !unverified && !reverted && !fresh && witnessed !== undefined && witnessed.users.length + follows > 0
+    if (checkpoint) {
+      this.note("compaction.planned", {
+        sessionID,
+        delivered: entry.seen?.count ?? 0,
+        visible: visible.users.length,
+        ...(witnessed === undefined ? {} : { behind: witnessed.users.length }),
+        follows,
+        continues,
+      })
+    }
     // What Vibe missed can often be caught up in the session it still has: the other
     // provider's turns after the last user message Vibe received, rendered before the
     // new input. A fresh session has nothing to catch up with, so it seeds instead.
@@ -2085,7 +2234,7 @@ export class Sessions {
     // cannot carry one. That command is answered alone and the turns stay undelivered,
     // which is what keeps a delta Vibe never read out of the record.
     const held = missed !== undefined && commandPrompt(visible.users.slice(missed.users)) !== undefined
-    const catchUp = missed !== undefined && !held ? missed : undefined
+    const catchUp = missed !== undefined && !held && !continues ? missed : undefined
     // A held delta is neither a catch-up nor a reason to reseed: the command adds no
     // message to Vibe's history, so the session is still the one to catch up in.
     //
@@ -2094,6 +2243,7 @@ export class Sessions {
     // drop the turns the user went back to.
     const restart =
       !unverified &&
+      !continues &&
       (reverted ||
         (entry.vibeSessionId !== undefined &&
           catchUp === undefined &&
@@ -2125,6 +2275,10 @@ export class Sessions {
       all: visible.users,
       images: visible.userImages,
       keys: visible.keys,
+      checkpoint: continues,
+      // Vibe compacts once per checkpoint, and only in the session that has one to mirror.
+      mirror: continues && entry.mirrored !== opening,
+      behind: continues && witnessed !== undefined ? witnessed.users : [],
     }
 
     let abandon = () => {}
@@ -2393,6 +2547,53 @@ export class Sessions {
   }
 
   /**
+   * The titles this plugin is known to have put on a session (§3.3): the one the hook
+   * answered with, and the last Vibe title the host applied. A title in neither was
+   * written by someone else - the user, or another title model - and stands.
+   */
+  private ownedTitles(sessionID: string): string[] {
+    const written = [this.claimed.get(sessionID), this.adopted.get(sessionID)]
+    return [...new Set(written.filter((title): title is string => title !== undefined))]
+  }
+
+  /**
+   * A title Vibe reported. It is cached for the next title request (and for a
+   * regenerated OpenCode title); only a title this plugin wrote is offered to the
+   * host, so a user's rename and a non-Vibe title model are never overwritten.
+   *
+   * The offer carries every title this plugin owns rather than the one it last
+   * applied: OpenCode publishes a hook's `result` after the hook returns, so the
+   * session can still carry the hook's own title when a Vibe title arrives in that
+   * window, and that title is the plugin's to replace too. Carrying both is what
+   * keeps the next Vibe title from being refused for good; the cached title itself
+   * is offered again by the next title request either way.
+   */
+  private observeTitle(sessionID: string, title: string): void {
+    this.titles.set(sessionID, title)
+    const owned = this.ownedTitles(sessionID)
+    // Already the plugin's: the host has applied this title, or the hook answered with
+    // it, so there is nothing to replace.
+    if (owned.includes(title)) {
+      this.adopted.set(sessionID, title)
+      return
+    }
+    if (owned.length === 0) return
+    void Promise.resolve()
+      .then(() => this.options.onTitle?.({ sessionID, title, owned }) ?? false)
+      .then((applied) => {
+        if (applied) {
+          this.adopted.set(sessionID, title)
+          return
+        }
+        // Renamed elsewhere, or the host could not read its session: nothing here is
+        // this plugin's to replace any more, so later Vibe titles stay cached only.
+        this.claimed.delete(sessionID)
+        this.adopted.delete(sessionID)
+      })
+      .catch(() => {})
+  }
+
+  /**
    * Collects the user messages of a `session/load` replay (§3.1). Vibe replays what
    * it emitted, one journal entry under one `messageId`, so consecutive chunks that
    * share an id are one message. A block that is not text says nothing about what the
@@ -2617,6 +2818,25 @@ export class Sessions {
     }
   }
 
+  /**
+   * Compacts the Vibe session to mirror a host compaction (§3.3). Vibe's summary never
+   * crosses ACP — `/compact` answers with a checkpoint pair whose detail is its length
+   * alone — so this asks for the compaction and nothing more: the summary OpenCode stores
+   * is its own, and Vibe's is Vibe's. A prompt it refuses costs the mirror and not the turn:
+   * the session still holds its history, and the next prompt answers from it.
+   */
+  private async mirror(client: AcpClient, entry: Entry, sessionId: string, checkpoint: string | undefined): Promise<void> {
+    // Attempted once per checkpoint either way: a refusal that repeats is not made again on
+    // every later turn of the same compacted history.
+    entry.mirrored = checkpoint
+    try {
+      await client.prompt(sessionId, content(COMPACT_COMMAND))
+      this.note("session.compacted", { sessionID: entry.sessionID })
+    } catch (error) {
+      this.note("session.compact.failed", { sessionID: entry.sessionID, reason: sanitize(error, 300) })
+    }
+  }
+
   private async start(entry: Entry, live: Live, input: RunInput, planned: Plan): Promise<void> {
     // What this turn sends, and the one thing that can still change it: a reopen the
     // plugin's own idle retirement made necessary, which falls back to a seed below.
@@ -2654,7 +2874,18 @@ export class Sessions {
         this.note("session.reopen.failed", { sessionID: entry.sessionID, reason })
         this.options.notify?.("warning", replacedNotice(reopening, reason))
         await this.restart(entry, "reopen")
-        plan = { ...plan, seedSession: true, restart: false, catchUp: undefined, foreign: plan.seedForeign }
+        // The seed is the whole visible history, checkpoint included: it is Vibe's context
+        // now, so nothing of the old lineage — nor its mirror — survives (§3.3, §3.4).
+        plan = {
+          ...plan,
+          seedSession: true,
+          restart: false,
+          catchUp: undefined,
+          foreign: plan.seedForeign,
+          checkpoint: false,
+          mirror: false,
+          behind: [],
+        }
         client = await this.connection(entry, live)
         opened = await this.open(client, entry, live)
       }
@@ -2674,16 +2905,25 @@ export class Sessions {
       // no prompt and leaves no more trace than the gate's own refusal does.
       this.guard(entry)
       if (live.fenced.value) return
+      // The mirror of the host's own compaction (§3.3): Vibe compacts the session before
+      // this prompt, so what answers is a session that survives the checkpoint instead of
+      // one rebuilding its context from the host's summary.
+      if (plan.mirror) await this.mirror(client, entry, opened.sessionId, plan.all[0])
       this.attested(entry, options, input)
       if (plan.restart) live.emit({ type: "text", text: NOTICE })
       // What is still undelivered is derived here, not in `turn`: `confirm` can move
-      // the delivered count after that plan was made.
+      // the delivered count after that plan was made. A checkpoint stands for every message
+      // before it, so what a continuation delivers starts right after it instead.
       const delivered = entry.seen?.count ?? 0
-      const undelivered = plan.all.slice(delivered)
+      const undelivered = plan.all.slice(plan.checkpoint ? 1 : delivered)
       // A catch-up prompt carries the turns Vibe missed and then the user messages it has
-      // not received; the delta already holds the ones before its own tail.
-      const tail = plan.catchUp === undefined ? undelivered : plan.all.slice(plan.catchUp.users)
-      const text = promptText(plan, undelivered, tail)
+      // not received; the delta already holds the ones before its own tail. What a
+      // checkpoint swallowed is carried ahead of both, in the order the user wrote them.
+      const carried = [
+        ...plan.behind.map((message) => message.text),
+        ...(plan.catchUp === undefined ? undelivered : plan.all.slice(plan.catchUp.users)),
+      ]
+      const text = promptText(plan, carried)
       // The images of exactly the messages this prompt delivers, and only when the
       // runtime advertised that it takes them (ARCHITECTURE §3.2). It is the same
       // slice as the text above: a new session carries the images of the messages that
@@ -2694,14 +2934,15 @@ export class Sessions {
       // A command prompt carries none: the text is the bare command line, so the label
       // that stood for the attachment is gone with the wrapper, and a command handler
       // reads no attachments. A seed keeps them — its text is never a command prompt.
-      const command = plan.seedSession ? undefined : commandPrompt(tail)
+      const command = plan.seedSession ? undefined : commandPrompt(carried)
+      const from = plan.checkpoint ? 1 : plan.catchUp === undefined ? delivered : plan.catchUp.users
       const images =
         !client.capabilities.image || command !== undefined
           ? []
-          : plan.images
-              .slice(plan.catchUp === undefined ? delivered : plan.catchUp.users)
-              .flat()
-              .slice(0, MAX_IMAGES_PER_PROMPT)
+          : [...plan.behind.flatMap((message) => message.images), ...plan.images.slice(from).flat()].slice(
+              0,
+              MAX_IMAGES_PER_PROMPT,
+            )
       if (text.length === 0) {
         throw new Refused(
           "vibe-agent: this request adds no user message to the conversation, so nothing was sent to Vibe. If the " +
@@ -2723,12 +2964,13 @@ export class Sessions {
       const adds = command === undefined ? 1 : 0
       live.messages = entry.messages === undefined ? undefined : entry.messages + adds
       // Which journal entry this prompt adds, by position. A command adds none; a seed
-      // covers every visible message, and a follow-up covers exactly the ones it carries.
+      // covers every visible message, and a follow-up covers exactly the ones it carries. A
+      // checkpoint covers messages the host no longer shows, so the mapping stops here.
       const added = command === undefined ? undelivered.length : 0
       live.covers =
         plan.seedSession
           ? [plan.all.length]
-          : entry.covers === undefined
+          : plan.checkpoint || entry.covers === undefined
             ? undefined
             : added === 0
               ? [...entry.covers]
@@ -2827,6 +3069,14 @@ export class Sessions {
       const taken = live.accepted === true && !spent
       if (taken) this.commitWakes(entry, live)
       if (taken && live.covers !== undefined) entry.covers = [...live.covers]
+      // A checkpoint's own turn consumes it: the checkpoint is the head of the delivered
+      // lineage now, and what it swallowed has been delivered. The journal stops mapping
+      // onto the visible messages at that point — the host dropped the ones the checkpoint
+      // replaced — so a later fork or revert seeds instead of cutting (§3.4).
+      if (taken && plan.checkpoint) {
+        entry.checkpoint = undefined
+        entry.covers = undefined
+      }
       // The foreign assistant ids this prompt actually carried are recorded only when
       // the prompt was taken: an answer or tool round rendered into a refused request
       // was never delivered to Vibe (§3.4).
@@ -3462,6 +3712,10 @@ export class Sessions {
     entry.messages = undefined
     entry.covers = undefined
     entry.foreign = undefined
+    // A checkpoint is a fact about the session this restart ends: the seeded session carries
+    // the host's text as a prompt instead, and is compacted for none of it (§3.4).
+    entry.checkpoint = undefined
+    entry.mirrored = undefined
     try {
       await this.options.store.remove(STORAGE_SESSION + entry.sessionID)
     } catch (error) {
@@ -3810,6 +4064,13 @@ export class Sessions {
     // notification proves is exactly what makes the cancel safe to send. A steer the host
     // cancelled in the meantime left the record, and an empty one fires nothing.
     if (live?.steer !== undefined) this.steer(live)
+    // A title Vibe reports for its own session (§3.3). It is decoded here, at the
+    // notification boundary, so an update that carries no title text says nothing.
+    if (update.sessionUpdate === "session_info_update") {
+      const title = cleanTitle(Option.getOrUndefined(Schema.decodeUnknownOption(Schema.String)(update.title)) ?? "")
+      if (title !== undefined) this.observeTitle(entry.sessionID, title)
+      return
+    }
     if (update.sessionUpdate === "usage_update") {
       this.bill(entry, update)
       const counts = countsFromUpdate(update)
