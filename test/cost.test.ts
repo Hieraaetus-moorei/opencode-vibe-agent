@@ -128,6 +128,15 @@ describe("round and format", () => {
   test("a session that has spent nothing reads as a figure, not as an absence", () => {
     expect(format(0)).toBe("$0.00")
   })
+
+  test("a total past a million says so instead of printing an exponent", () => {
+    // A runtime prices its own turn, so a reported charge is not bounded by anything this
+    // plugin checked: `$1e+308` is what `toFixed` does with it, and it reads as a bug.
+    expect(format(1e308)).toBe(">$1M")
+    expect(format(1_000_000)).toBe(">$1M")
+    expect(format(999_999.999)).toBe(">$1M")
+    expect(format(999_999.99)).toBe("$999999.99")
+  })
 })
 
 describe("readPrices", () => {
