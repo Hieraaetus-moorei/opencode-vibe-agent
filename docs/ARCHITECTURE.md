@@ -207,7 +207,12 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   `agentCapabilities.promptCapabilities.image`; the model advertises `input: ["text", "image"]` only when it is true, and
   a prompt carries the image blocks of exactly the messages it delivers, beside their rendered text. The text render
   keeps an `[attachment: <media type>]` label either way, so the lineage hash never depends on what the installed runtime
-  supports, and a runtime that advertises nothing keeps the text-only behaviour. The runtime's answer is one for all of
+  supports, and a runtime that advertises nothing keeps the text-only behaviour. A picture whose *type* this runtime never
+  accepts says so in that label — `[attachment: image/tiff, not sent: unsupported type]` — because the transcript would
+  otherwise read as one the model was shown and was not; nothing about the payload joins it, since a size or a count
+  would make the label depend on bytes the saved history no longer holds and a fork or a revert matches the request's
+  render against the history's (§3.4). A document is not a dropped picture and keeps its plain label, and so does a
+  picture of an accepted type whose bytes did not travel. The runtime's answer is one for all of
   its models, so it is never the only one: the catalogue's per-model `capabilities.vision: false` also forbids the
   advertisement, while a catalogue silent about a model leaves the runtime's answer standing, because an absent fact is
   not a refusal. Only what Vibe accepts is forwarded — its four media types, 10 MiB decoded, eight blocks per prompt —

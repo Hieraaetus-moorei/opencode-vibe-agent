@@ -2159,6 +2159,36 @@ describe("A7 foreign provider history", () => {
     await h.dispose()
   })
 
+  test("an attachment this runtime refuses is carried as the label that says so", async () => {
+    // One label function renders both sides of the boundary, and what it says depends on the
+    // media type alone — the host keeps that and not the bytes. So a stored `image/tiff`
+    // renders exactly as the request renders it, the delta lines up, and the reason a size
+    // or a count would have added is deliberately absent (§3.4).
+    const { history, h } = opening(["first", "second"], { imageCapability: true })
+    await driveTurn(h.sessions, { prompt: userPrompt("one") })
+
+    history.push(
+      storedAssistant("f1", spoken("Right."), "vibe-agent"),
+      storedUser("u9", "and this", [{ mime: "image/tiff" }]),
+      storedAssistant("f2", spoken("a diagram nobody sent")),
+    )
+    const next = request([
+      ...userPrompt("one"),
+      { role: "assistant", content: spoken("Right.") },
+      { role: "user", content: [{ type: "text", text: "and this" }, { type: "file", mediaType: "image/tiff", data: "AAAA" }] },
+      { role: "assistant", content: spoken("a diagram nobody sent") },
+      { role: "user", content: [{ type: "text", text: "three" }] },
+    ])
+    await driveTurn(h.sessions, { prompt: next })
+
+    // The refused picture is text history and never a block, and the catch-up carries the
+    // same sentence the request render produced.
+    const blocks = sent(h, 1)
+    expect(blocks?.map((block) => block.type)).toEqual(["text"])
+    expect(String(blocks?.[0]?.text)).toContain("[attachment: image/tiff, not sent: unsupported type]")
+    await h.dispose()
+  })
+
   test("every row the host sends as user text is carried as the block it sends", async () => {
     // The foreign answer the delta carries after those rows, and the message being sent.
     const after = "<assistant>\nThe number is 4729.\n</assistant>\n\n<user>\nthree\n</user>"

@@ -26,6 +26,16 @@ All notable changes to this project are documented here. The format follows
   because the host merges it over the model's settings. Both keys are read from `vibe-agent.json` only, like
   `containment` and `allowPayg`.
 
+### Fixed
+
+- **A picture dropped for its type now says so in the transcript.** Vibe takes four image types and the plugin refuses
+  to hand it anything else, because its refusal is raised before the turn and shares its code with an in-turn failure.
+  The message kept `[attachment: image/tiff]` either way, so the conversation read as one the model had been shown. The
+  label now says `not sent: unsupported type` for a picture of a type this runtime never accepts. Nothing about the
+  payload joins it — a size or a count would make the label depend on bytes the saved history no longer holds, and a
+  fork or a revert matches the request's render against the history's own. A document, and a picture of an accepted type
+  whose bytes did not travel, keep the plain label.
+
 ## [0.4.1] — 2026-12-08
 
 ### Changed
