@@ -415,8 +415,13 @@ Each model's context window is read from Vibe's own catalogue, `<vibe home>/mode
 (`max_context_length`), because ACP publishes none and `usage_update.size` is the compaction budget (§3.6). An exact id
 wins; a unique alias is accepted; an id claimed by several entries with different windows counts as unknown. Every
 failure — no file, unreadable, malformed, unusable size — leaves OpenCode's own default rather than a guess, and nothing
-is inferred. Output metadata is OpenCode's default 32 000 because Vibe publishes no cap; no officially verified Vibe output limit
-exists, so the figure is metadata for the host, never a capability claim. Advertised thinking levels are exactly the
+is inferred. Vibe publishes no output cap, so that figure comes from OpenCode's own models.dev catalogue: the provider
+transform reads the `mistral` record the models.dev plugin has already loaded and publishes its `limit.output`, matched
+first by the model's exact id and then through the aliases Vibe's catalogue lists for it, on the same claim rules and
+with the same refusal to guess. A model models.dev does not publish, a cap that is not a positive integer and aliases
+that disagree all leave OpenCode's default 32 000 standing, which is metadata for the host and never a capability claim
+(`zai-glm-5-3-flash-vibe-free` takes the 131 072 its metered alias states). No cost is published beside it: a rate read
+there prices a turn from one internal call while a Vibe turn makes many (§3.6). Advertised thinking levels are exactly the
 ones Vibe reports, with `Default` meaning no variant. A model's levels are read from its own catalogue entry: in Vibe
 3.2.0 the `model` option's values each carry `_meta.thinking_levels`, so a client can show a model's levels before
 switching to it (`vibe/acp/utils.py:190-208`). A discovery therefore writes the model option once, to load the remote

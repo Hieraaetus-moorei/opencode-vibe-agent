@@ -9,7 +9,7 @@
 import { describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import type { LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider"
-import { Model } from "@opencode/plugin/effect"
+import { Model, Provider } from "@opencode/plugin/effect"
 import { Effect, Fiber } from "effect"
 import {
   AGENT_HEADER,
@@ -39,6 +39,7 @@ import {
   modelRequest,
   optionFailure,
   placeholders,
+  publishProvider,
   registerCommands,
   sessionDirectory,
   vetRetry,
@@ -49,6 +50,7 @@ import {
   type CommandSubmission,
   type CommandSubmitter,
   type ModelRequestEvent,
+  type ProviderCatalog,
 } from "../src/plugin.ts"
 import type { CatalogModel } from "../src/catalog.ts"
 import type { Runtime } from "../src/runtime/locate.ts"
@@ -216,6 +218,16 @@ describe("the registered model", () => {
     expect(unknown.limit.context).toBe(defaults.limit.context)
   })
 
+  test("the output cap is the one OpenCode's own catalogue states, and the default otherwise", () => {
+    // Vibe publishes no output cap (§3.7). The figure models.dev states for the same model
+    // is the only one there is, so it is published where it exists, and a model it states
+    // none for keeps OpenCode's own 32000 rather than a zero reading "no output at all".
+    const defaults = Model.Info.default(Provider.ID.make(PROVIDER_ID), Model.ID.make("deepseek-v4-1-flash-1017"))
+    expect(modelInfo(catalog, false, 128_000).limit.output).toBe(128_000)
+    expect(modelInfo(catalog).limit.output).toBe(defaults.limit.output)
+    expect(defaults.limit.output).toBe(32_000)
+  })
+
   test("the model takes text and runs its own tools", () => {
     const info = modelInfo(catalog) as unknown as {
       name: string
@@ -259,6 +271,58 @@ describe("the registered model", () => {
       capabilities: { input: string[] }
     }
     expect(refused.capabilities.input).toEqual(["text"])
+  })
+})
+
+describe("the published provider", () => {
+  const catalog: CatalogModel[] = [
+    { id: "mistral-large-4-0", name: "Mistral Large 4", thinking: [] },
+    { id: "voxtral-small-latest", name: "Voxtral Small", thinking: [] },
+  ]
+
+  /** An editor that answers one provider record and records what the transform adds. */
+  function fakeEditor(models: Map<string, { limit: { output: number } }> | undefined) {
+    const added: Array<readonly Model.Info[]> = []
+    const editor: ProviderCatalog = {
+      get: (providerID) => (providerID === "mistral" && models !== undefined ? { models } : undefined),
+      add: (input) => {
+        added.push(input.models)
+      },
+    }
+    return { added, editor }
+  }
+
+  const aliases = {
+    aliases: (modelID: string) => (modelID === "mistral-large-4-0" ? ["mistral-large-4"] : []),
+  }
+
+  test("the transform reads OpenCode's own mistral record for the cap", () => {
+    // The models.dev plugin is activated before this one, so the record is already there
+    // and the transform is the one place it can be read without persisting it (§3.7).
+    const { editor, added } = fakeEditor(new Map([["mistral-large-4", { limit: { output: 262_144 } }]]))
+    publishProvider(editor, { catalog, image: false, aliases })
+    expect(added.length).toBe(1)
+    expect(added[0]!.map((model) => model.id)).toEqual([
+      Model.ID.make("mistral-large-4-0"),
+      Model.ID.make("voxtral-small-latest"),
+    ])
+    // The flagship is published by models.dev under Vibe's alias for it.
+    expect(added[0]![0]!.limit.output).toBe(262_144)
+  })
+
+  test("a host with no mistral provider publishes the host's own default", () => {
+    const { editor, added } = fakeEditor(undefined)
+    publishProvider(editor, { catalog, image: false, aliases })
+    const defaults = Model.Info.default(Provider.ID.make(PROVIDER_ID), Model.ID.make("mistral-large-4-0"))
+    expect(added[0]![0]!.limit.output).toBe(defaults.limit.output)
+  })
+
+  test("the transform publishes no cost of its own", () => {
+    // What a turn spends is Vibe's own meter (§3.6): a rate published here would price a
+    // turn from one internal call, so the host's empty list stands whatever the catalogue says.
+    const { editor, added } = fakeEditor(new Map())
+    publishProvider(editor, { catalog, image: false, aliases })
+    expect(added[0]![0]!.cost).toEqual([])
   })
 })
 

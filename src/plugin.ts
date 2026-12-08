@@ -54,7 +54,7 @@ import type { BridgeOptions } from "./acp/bridge.ts"
 import { formSource } from "./acp/forms.ts"
 import { discover, strongest, type CatalogModel, type DiscoverInput, type Discovery } from "./catalog.ts"
 import { VibeLanguageModel } from "./model/language-model.ts"
-import { readLimits } from "./model/limits.ts"
+import { outputLimits, readLimits, type Limits, type PublishedModel } from "./model/limits.ts"
 import { sanitize } from "./redact.ts"
 import { LogFile } from "./log.ts"
 import { bundledSkill, registerSkill } from "./skill.ts"
@@ -348,17 +348,9 @@ export default Plugin.define({
       // What this runtime accepts, as its own `initialize` reported it. A cache
       // written before the flag existed is text-only until discovery runs again.
       let image = cached?.image === true
-      yield* ctx.provider.transform((editor) => {
-        editor.add({
-          info: {
-            ...Provider.Info.empty(PROVIDER),
-            name: PROVIDER_NAME,
-            activation: "auto",
-            package: PROVIDER_PACKAGE,
-          } as unknown as Provider.Info,
-          models: catalog.map((model) => modelInfo(model, image)) as unknown as Model.Info[],
-        })
-      })
+      yield* ctx.provider.transform((editor) =>
+        publishProvider(editor, { catalog, image, aliases: readLimits({ env }) }),
+      )
 
       // Vibe's commands, listed as `/vibe-<name>` beside OpenCode's own (README).
       yield* registerCommands(ctx.command, {
@@ -1023,7 +1015,47 @@ export function sessionDirectory(session: unknown, sessionID: string): string {
   return directory
 }
 
-export function modelInfo(model: CatalogModel, image = false): Model.Info {
+/** The one provider whose models.dev catalogue supplies Vibe's output caps (§3.7). */
+const MISTRAL = Provider.ID.make("mistral")
+
+/**
+ * The two members of the provider editor this plugin's transform uses, so a test can stand
+ * one up without a host. `ProviderEditor` itself is not part of the public effect entry.
+ */
+export interface ProviderCatalog {
+  get(providerID: string): { readonly models: ReadonlyMap<string, PublishedModel> } | undefined
+  add(input: { info: Provider.Info; models: readonly Model.Info[] }): void
+}
+
+/**
+ * What this plugin publishes for its provider, and the whole of its transform body.
+ *
+ * The output cap is read from OpenCode's own `mistral` catalogue here rather than stored
+ * beside the catalogue: models.dev is another plugin's answer and can move without this one
+ * re-discovering, so the transform asks it each time it publishes (ARCHITECTURE §3.7).
+ */
+export function publishProvider(
+  editor: ProviderCatalog,
+  input: {
+    readonly catalog: readonly CatalogModel[]
+    readonly image: boolean
+    /** Vibe's own catalogue, for the aliases another catalogue may know a model by. */
+    readonly aliases: Pick<Limits, "aliases">
+  },
+): void {
+  const output = outputLimits(editor.get(MISTRAL)?.models, input.aliases)
+  editor.add({
+    info: {
+      ...Provider.Info.empty(PROVIDER),
+      name: PROVIDER_NAME,
+      activation: "auto",
+      package: PROVIDER_PACKAGE,
+    } as unknown as Provider.Info,
+    models: input.catalog.map((model) => modelInfo(model, input.image, output(model.id))) as unknown as Model.Info[],
+  })
+}
+
+export function modelInfo(model: CatalogModel, image = false, output?: number): Model.Info {
   const defaults = Model.Info.default(PROVIDER, Model.ID.make(model.id))
   const effort = strongest(model.thinking)
   return {
@@ -1044,9 +1076,10 @@ export function modelInfo(model: CatalogModel, image = false): Model.Info {
     // ACP publishes no window, so this is either the catalogue's
     // `max_context_length` or OpenCode's own default when it establishes none.
     // `usage_update.size` is Vibe's compaction budget, never used here (§3.6).
-    // Vibe publishes no output cap either: generation is its own, and the default
-    // stands rather than a zero that would read as "no output at all".
-    limit: { context: model.context ?? defaults.limit.context, output: defaults.limit.output },
+    // Vibe publishes no output cap either, so this is the one OpenCode's own models.dev
+    // catalogue states for the same model (`outputLimits`), and the host's default stands
+    // where it states none: a zero would read as "no output at all".
+    limit: { context: model.context ?? defaults.limit.context, output: output ?? defaults.limit.output },
     variants: model.thinking.map((level) => ({
       id: Model.VariantID.make(level),
       settings: { thinking: level },

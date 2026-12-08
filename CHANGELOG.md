@@ -4,6 +4,18 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **A Vibe model now publishes the output cap OpenCode's own catalogue states for it.** ACP and Vibe's catalogue both
+  describe a model's window and neither describes an output cap, so every Vibe model claimed OpenCode's generic 32 000
+  and a long answer could be cut short by a number nothing published. The provider transform now reads the `mistral`
+  record from models.dev — activated before this plugin, so it is already there — and publishes its `limit.output`,
+  matched by the model's exact id and then through the aliases Vibe's catalogue lists for it. A model models.dev does
+  not publish, a cap that is not a positive integer and aliases that disagree all keep the old default rather than a
+  guess. `zai-glm-5-3-flash-vibe-free` publishes the 131 072 its metered alias states.
+
 ## [0.4.1] — 2026-12-08
 
 ### Changed
