@@ -2113,7 +2113,7 @@ export class Sessions {
         sessionID,
         delivered: entry.seen?.count ?? 0,
         visible: visible.users.length,
-        witnessed: witnessed?.users.length ?? -1,
+        ...(witnessed === undefined ? {} : { behind: witnessed.users.length }),
         follows,
         continues,
       })
