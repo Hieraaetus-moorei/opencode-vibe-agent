@@ -477,6 +477,51 @@ reply it belongs to. It is still the session's newest counters: it moves the bas
 whose stream ends at a bridged host call reports what it has used so far, and the continuation reports only the
 remainder (§4.6).
 
+What a session spent is measured beside those counters, because the host cannot take it. OpenCode
+prices a turn from its model's `cost` list, and this plugin publishes none: the only input an AI SDK
+provider can price is the final internal call's prompt, while one Vibe turn makes many calls, so a
+published rate states a figure several times too low, and inflating the counters to make it add up
+would corrupt the meter above. The figure is therefore kept here, in the session row, as
+`cost: { usd, reading }` — the dollars accumulated so far and the cumulative reading that produced
+them. The reading is stored with the total because the two are different numbers: after a restart
+the reopened session reports its meter again, and turning that into a delta needs the reading this
+plugin last saw, not what it has charged.
+
+Two readings are added up, in this order of authority. `usage_update.cost` is the session's
+cumulative charge in USD, priced by Vibe itself at the active model's rates
+(`vibe/acp/agent.py:1916-1924`), and it wins outright: it is what the account was billed. A runtime
+that reports none is reconstructed from Vibe's cumulative counters at models.dev's Mistral API price,
+read from the host's own `mistral` provider in the provider transform — a close reading and not the
+same statement, since it prices every call at today's rate and a session that switched model
+mid-way is charged the new rate for calls the old one made. Both are cumulative, so both become a
+total the same way: a reading at or above the last adds the difference, and a reading below it is a
+meter that restarted, whose whole value is what ran since — a turn is never a negative charge. Every
+update counts, including the last snapshot of a turn, which Vibe sends fire-and-forget and can land
+after the answer. A model whose id ends in `-vibe-free` reports the zero it costs; a model with no
+published price reports nothing, because an invented rate is worse than an absent figure.
+
+The TUI shows it in the prompt footer, and does so without a build step. A slot claim's element is
+`JSX.Element` (`@opencode/plugin/dist/tui/context.d.ts`, `SlotMap`), but a string is not one: the
+host refuses it with `rendered bare text; wrap it in <text>`. What the claim returns is the host's
+own text renderable instead, built from `@opentui/core`'s `TextRenderable` — and a TUI plugin's
+modules are loaded through the host's Bun plugin, which maps `@opentui/core` and `solid-js` to the
+instance the host renders with (`createRuntimePlugin`), so that import reaches the host's class
+rather than a second copy. This package declares the shape it uses in `src/opentui.d.ts` and
+carries no rendering dependency, which keeps §3.10's no-build-step rule.
+
+The figure reaches the surface on the plugin's own channel, beside the notices. A claim's `render`
+is synchronous, so it cannot ask the server; it reads the host's `ctx.storage.store`, which is the
+host's own reactive store, and the host re-runs the claim when what it read changes — no signal of
+this plugin's own, and no `solid-js` import. `cost` events update that store as each turn settles,
+and a session that moved while the TUI was not listening is asked about once, through the `cost`
+method on the same rpc, on its first render. Absent stays absent: a session whose model has no
+published price shows nothing, while a `-vibe-free` session shows the `$0.00` it cost.
+
+The desktop app's `session.header` slot and `ComposerPill` take a plain data descriptor
+(`gui/registries.d.ts`: `{ label, icon, rows }`), so a pill needs no JSX either — but its bundle is
+prebuilt CommonJS evaluated as text, and this build registers none. That surface is documented as
+missing rather than implied.
+
 Consequences, stated rather than worked around: `cacheWrite` is never reported (Vibe publishes no cache-write counter);
 `usage_update.size` is Vibe's compaction budget and is not reported as the context window; and accumulated input and
 cache consumption cannot travel beside occupancy through this interface, because OpenCode offers one `tokens` object for

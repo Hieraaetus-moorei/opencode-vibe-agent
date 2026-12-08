@@ -59,6 +59,7 @@ import { discover, strongest, type CatalogModel, type DiscoverInput, type Discov
 import { mayAdopt, titleRequest } from "./title.ts"
 import { VibeLanguageModel } from "./model/language-model.ts"
 import { outputLimits, readLimits, type Limits, type PublishedModel } from "./model/limits.ts"
+import { readPrices } from "./model/pricing.ts"
 import { sanitize } from "./redact.ts"
 import { LogFile } from "./log.ts"
 import { bundledSkill, registerSkill } from "./skill.ts"
@@ -71,7 +72,14 @@ import {
   type RuntimeResolution,
 } from "./runtime/locate.ts"
 import { register, retire } from "./runtime/router.ts"
-import { NOTICE_EVENT, NOTICES_RPC, NoticeChannel, runtimePlaceholder } from "./notices.ts"
+import {
+  COST_EVENT,
+  NOTICE_EVENT,
+  NOTICES_RPC,
+  CostChannel,
+  NoticeChannel,
+  runtimePlaceholder,
+} from "./notices.ts"
 import { Notifier } from "./notify.ts"
 import {
   idleTimeoutMs,
@@ -144,7 +152,17 @@ export default Plugin.define({
       // The channel itself is soft (§2.4): a host without an `rpc` group, or one whose domain
       // refuses the definition, costs a surface that channel, never the activation that serves
       // every turn. A warning raised before it is still logged, and still replays from `pending`.
-      yield* registerNotices(() => ctx.rpc, notices, notifier)
+      // What each session has spent (§3.6), published as it moves. `readCost` is filled once the
+      // registry exists; until then a surface that asks gets "nothing measured", which is true.
+      const costs = new CostChannel()
+      let readCost: ((sessionID: string) => number | undefined) | undefined
+      yield* registerNotices(
+        () => ctx.rpc,
+        notices,
+        costs,
+        (sessionID) => readCost?.(sessionID),
+        notifier,
+      )
       const ignored = settingsWarning(settingsFile, file)
       if (ignored !== undefined) notifier.notify("warning", ignored)
       const merged = resolveOptions({ pluginOptions: options, file, path: settingsFile })
@@ -262,6 +280,10 @@ export default Plugin.define({
       // The idle retirement's bound (ARCHITECTURE §3.1): the setting is minutes, the
       // registry reads milliseconds, and `0`/`false`/absent never retire.
       const idleMs = idleTimeoutMs(merged.settings.idleTimeout)
+      // The API-equivalent price list (§3.6), filled from the provider table below. Read through a
+      // closure so a turn that starts before it is filled stays unmeasured rather than being
+      // priced at a rate this activation never saw.
+      let prices = readPrices()
       // The host half of the title bridge (§3.3): apply a Vibe title only while the
       // session still carries a title this plugin wrote, so a user's rename is never
       // overwritten. An untitled session counts, because OpenCode publishes a title
@@ -282,6 +304,8 @@ export default Plugin.define({
           }),
         ).catch(() => false)
       const sessions = new Sessions({
+        // A surface shows the figure from this, and asks `cost` for what it missed (§3.6).
+        onCost: (sessionID, usd) => costs.publish(sessionID, usd),
         launcher: { binary, args, env, containment },
         store,
         // Every refusal this part raises that a user has to act on is a notice, not only a
@@ -292,6 +316,8 @@ export default Plugin.define({
         // The billing switch (§5), from the file alone: `false` refuses a turn while the
         // account's allowance is spent, and a missing key follows the account.
         allowPayg: merged.settings.allowPayg ?? true,
+        // What a session is measured at when the runtime reports no charge of its own (§3.6).
+        prices: { price: (modelID) => prices.price(modelID) },
         // How long a session may have nothing to do before its child is retired (§3.1),
         // read in milliseconds so the registry decides nothing about the setting's unit.
         idleTimeoutMs: idleMs,
@@ -328,6 +354,8 @@ export default Plugin.define({
               },
             }),
       })
+      // The figure a surface shows (§3.6), now that there is a registry to read it from.
+      readCost = (sessionID) => sessions.cost(sessionID)
       // The listener binds before anything is registered. A bridge that cannot bind is a
       // logged disable, exactly like a missing JavaScript runtime (§2.4): the provider
       // keeps serving, and no session declares a server nothing is listening on.
@@ -385,7 +413,11 @@ export default Plugin.define({
       // What this runtime accepts, as its own `initialize` reported it. A cache
       // written before the flag existed is text-only until discovery runs again.
       let image = cached?.image === true
-      yield* ctx.provider.transform((editor) =>
+      yield* ctx.provider.transform((editor) => {
+        // models.dev's `mistral` prices are the only API rates a plugin can reach, so they are
+        // read here, where the provider table is. A host with no Mistral provider prices nothing
+        // and every session stays unmeasured instead of being guessed at.
+        prices = readPrices({ models: editor.get(MISTRAL)?.models })
         publishProvider(editor, {
           catalog,
           image,
@@ -394,8 +426,8 @@ export default Plugin.define({
           // `Notifier` drops a repeat of the same level and message, so a warning the
           // transform raises on every reload is said once per activation (§3.11).
           warn: (message) => notifier.notify("warning", message),
-        }),
-      )
+        })
+      })
 
       // Vibe's commands, listed as `/vibe-<name>` beside OpenCode's own (README).
       yield* registerCommands(ctx.command, {
@@ -1068,6 +1100,8 @@ export function registerCommands(
 export function registerNotices(
   domain: () => Plugin.Context["rpc"] | undefined,
   notices: NoticeChannel,
+  costs: CostChannel,
+  readCost: (sessionID: string) => number | undefined,
   notifier: Notifier,
 ): Effect.Effect<void, never, Scope.Scope> {
   return Effect.gen(function* () {
@@ -1075,7 +1109,15 @@ export function registerNotices(
       Effect.sync(() => {
         const rpc = domain()
         if (rpc === undefined) return Effect.succeed(undefined)
-        return rpc.register(NOTICES_RPC, { pending: () => Effect.sync(() => notices.pending()) })
+        return rpc.register(NOTICES_RPC, {
+          pending: () => Effect.sync(() => notices.pending()),
+          // The figure a surface starts after, and the sessions it never saw move.
+          cost: (input: { readonly sessionID: string }) =>
+            Effect.sync(() => {
+              const usd = readCost(input.sessionID)
+              return usd === undefined ? {} : { usd }
+            }),
+        })
       }).pipe(Effect.flatten),
     )
     if (Exit.isFailure(registered)) {
@@ -1092,7 +1134,13 @@ export function registerNotices(
       // received is not worth failing the code that raised a real problem.
       Effect.runFork(registration.events.emit(NOTICE_EVENT, entry))
     })
+    // The same channel carries what a session spent (§3.6), on its own event so a surface that
+    // only wants a figure never has to filter notices to find it.
+    const detachCost = costs.attach((event) => {
+      Effect.runFork(registration.events.emit(COST_EVENT, event))
+    })
     yield* Effect.addFinalizer(() => Effect.sync(detach))
+    yield* Effect.addFinalizer(() => Effect.sync(detachCost))
   })
 }
 

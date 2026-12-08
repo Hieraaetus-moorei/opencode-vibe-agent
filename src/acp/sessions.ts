@@ -96,6 +96,8 @@ import {
   type Counts,
   type TurnEvent,
 } from "../model/convert.ts"
+import { NOTHING, advance, apiEquiv, costFromUpdate, isFree, round, type Spend } from "../model/cost.ts"
+import type { Prices } from "../model/pricing.ts"
 
 /** One request the plugin admits and runs. */
 export interface RunInput {
@@ -257,6 +259,17 @@ export interface SessionOptions {
    * the account, which is what Mistral does anyway.
    */
   readonly allowPayg?: boolean
+  /**
+   * The Mistral API price list, for the sessions whose runtime reports no charge of its own
+   * (§3.6). Absent prices nothing, so a session's spend stays unmeasured rather than being
+   * invented from a rate this plugin was not given.
+   */
+  readonly prices?: Prices
+  /**
+   * Called whenever a session's spend moves (§3.6), with the new total in USD. A surface shows the
+   * figure from this; nothing is reported when a reading measured nothing.
+   */
+  readonly onCost?: (sessionID: string, usd: number) => void
   /** Bounded wait for `session/cancel` to settle its prompt (§3.5). */
   readonly cancelSettleMs?: number
   /**
@@ -365,6 +378,12 @@ export interface Seen {
 }
 
 /**
+ * One ACP `session/update` as the wire delivered it: a bag this plugin reads by name, decoded
+ * field by field where a value is used. Named once so its readers describe the same thing.
+ */
+type Notification = Record<string, unknown> & { sessionUpdate?: string }
+
+/**
  * One session row as storage holds it (§3.1). Every writer builds it through `rowOf`,
  * so the four of them agree on the field order and on the rule that a count storage
  * never took is absent rather than zero.
@@ -387,6 +406,17 @@ interface SessionRow {
   journal?: JournalCover[]
   wakes?: string[]
   pending?: string[]
+  /**
+   * What this Vibe session has spent, in USD (§3.6), and the cumulative meter reading that
+   * produced it. Cumulative for the Vibe session, added up from the meter the runtime reports or,
+   * when it reports none, from Vibe's own counters at the host's API price. Absent means nothing
+   * has measured this session — not that it was free.
+   *
+   * The reading travels with the total because the two are not the same number: after a restart
+   * the reopened session reports its meter again, and turning that into a delta needs the reading
+   * this plugin last saw, not what it has charged.
+   */
+  cost?: { readonly usd: number; readonly reading: number }
   /** The request in flight, until a replay proves its delivery and the row settles. */
   inflight?: Seen & { wakes?: string[]; messages?: number }
 }
@@ -542,6 +572,12 @@ interface Entry {
   foreign?: string[]
   /** Cumulative counters as of `session/new` or `session/load` (ARCHITECTURE §3.6). */
   baseline?: Counts
+  /**
+   * What this Vibe session has spent so far (§3.6), added up as the meter arrives and restored
+   * from the row. Absent until something measured it: a model with no known price reports no
+   * figure rather than a zero that would read as free.
+   */
+  spend?: Spend
   /** The model whose §5 gate passed on this ACP session. */
   checkedModel?: string
   /**
@@ -787,6 +823,16 @@ function isSeen(value: unknown): value is Seen {
 function isCount(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value) && value >= 0
 }
+
+/**
+ * A session's spend as storage holds it (§3.6): a total and the meter reading it was counted
+ * from, both finite and non-negative. A row from a build that wrote one number does not decode,
+ * and that session starts unmeasured rather than being charged twice for what it already ran.
+ */
+const STORED_SPEND = Schema.Struct({
+  usd: Schema.Finite.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
+  reading: Schema.Finite.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
+})
 
 /**
  * The lineage rule of §3.4 as data: the request extends what was delivered when the
@@ -1962,6 +2008,16 @@ export class Sessions {
     return journalEntryAt(covers, index, edge)
   }
 
+  /**
+   * What one OpenCode session has spent, in USD (§3.6), or `undefined` when nothing has measured
+   * it yet: a session that has not run a turn, one whose model has no known price, and one whose
+   * row predates this field all answer the same way, which is that there is no figure to show.
+   */
+  cost(sessionID: string): number | undefined {
+    const spend = this.entries.get(sessionID)?.spend
+    return spend === undefined ? undefined : round(spend.usd, 6)
+  }
+
   /** Fences every live turn and terminates every child this object started. */
   async dispose(): Promise<void> {
     this.disposed = true
@@ -2323,6 +2379,11 @@ export class Sessions {
     // written before they were kept has none, so the next turn seeds the history
     // again instead of continuing on an answer the session never saw.
     if (isStringArray(record.foreign) && record.foreign.length > 0) entry.foreign = [...record.foreign]
+    // What the row already counted (§3.6), with the meter reading it was counted from, so the
+    // next update this plugin sees is a delta from there rather than a second charge for the same
+    // spend. A row written before cost existed carries none, and that session starts unmeasured.
+    const spend = Option.getOrUndefined(Schema.decodeUnknownOption(STORED_SPEND)(record.cost))
+    if (spend !== undefined) entry.spend = spend
     if (isSeen(record.inflight)) {
       // The host died — or the write that closes the turn failed and so did its
       // invalidation — between Vibe accepting these messages and the count being
@@ -2403,7 +2464,55 @@ export class Sessions {
     if (entry.foreign !== undefined) row.foreign = [...entry.foreign]
     if (entry.wakes !== undefined) row.wakes = [...entry.wakes]
     if (pending.length > 0) row.pending = [...pending]
+    // Six places, which is more precision than a surface shows and less than a float carries
+    // noise in: a session that made a hundred small calls must not drift upward on write.
+    if (entry.spend !== undefined) row.cost = { usd: round(entry.spend.usd, 6), reading: round(entry.spend.reading, 6) }
     return row
+  }
+
+  /**
+   * Adds what one `usage_update` says the session has spent (ARCHITECTURE §3.6).
+   *
+   * The runtime's own charge wins: it is what the account was billed, priced by Vibe at the
+   * active model's rates. A runtime that reports none is reconstructed from its cumulative
+   * counters at the host's API price, which is a close reading and not the same statement — the
+   * whole meter is re-priced at today's rate, so a session that switched model mid-way is charged
+   * the new rate for calls the old one made. Nothing is reported for a model with no price, and a
+   * free model reports the zero it costs.
+   *
+   * Every update counts, including the last snapshot of a turn, which Vibe sends
+   * fire-and-forget and can land after the answer: it is still the session's newest measurement.
+   */
+  private bill(entry: Entry, update: Notification): void {
+    const before = entry.spend?.usd
+    const model = entry.checkedModel ?? ""
+    // A model that costs nothing is reported, and reported as nothing: an absence would read as
+    // "not measured", which is a different fact from "free".
+    if (isFree(model)) {
+      entry.spend ??= { usd: 0, reading: 0 }
+      this.report(entry, before)
+      return
+    }
+    const charged = costFromUpdate(update)
+    if (charged !== undefined) {
+      entry.spend = advance(entry.spend ?? NOTHING, charged)
+      this.report(entry, before)
+      return
+    }
+    const price = this.options.prices?.price(model)
+    if (price === undefined) return
+    const counts = countsFromUpdate(update)
+    if (counts === undefined) return
+    entry.spend = advance(entry.spend ?? NOTHING, apiEquiv(counts, price))
+    this.report(entry, before)
+  }
+
+  /** Tells a surface that this session's spend moved, and only when it moved (§3.6). */
+  private report(entry: Entry, before: number | undefined): void {
+    const after = entry.spend?.usd
+    if (after === undefined || after === before) return
+    if (round(after, 6) === (before === undefined ? undefined : round(before, 6))) return
+    this.options.onCost?.(entry.sessionID, after)
   }
 
   /**
@@ -2490,7 +2599,7 @@ export class Sessions {
    * share an id are one message. A block that is not text says nothing about what the
    * user sent and is ignored.
    */
-  private replay(entry: Entry, update: Record<string, unknown> & { sessionUpdate?: string }): void {
+  private replay(entry: Entry, update: Notification): void {
     if (update.sessionUpdate !== "user_message_chunk") return
     const text = contentOf(update)
     if (text === undefined) return
@@ -3928,7 +4037,7 @@ export class Sessions {
     live.emit({ type: "text", text: `\n[Vibe is retrying: ${category}: ${detail}]\n` })
   }
 
-  private update(entry: Entry, sessionId: string, update: Record<string, unknown> & { sessionUpdate?: string }): void {
+  private update(entry: Entry, sessionId: string, update: Notification): void {
     if (entry.vibeSessionId !== undefined && sessionId !== entry.vibeSessionId) return
     const live = entry.live
     const kind = update.sessionUpdate
@@ -3963,6 +4072,7 @@ export class Sessions {
       return
     }
     if (update.sessionUpdate === "usage_update") {
+      this.bill(entry, update)
       const counts = countsFromUpdate(update)
       if (counts === undefined) return
       // A `usage_update` carries the session's cumulative counters. Before this

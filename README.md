@@ -721,6 +721,15 @@ host's history stands for.
   same wall-clock measurement either way, so the duration is comparable; the rate answers how much of a step's wall
   time produced text, and a turn spends part of it running tools. Vibe counts reasoning tokens inside its output count
   and reports no split, so the figure includes them and OpenCode shows reasoning as zero.
+- **Cost** — what the session has spent, valued as the API would price it — is shown in the prompt footer as
+  `Vibe ≈ $0.42`. Vibe prices a turn itself and reports a cumulative figure; that meter is added up turn by turn, where a
+  reading at or above the last contributes its rise and a reading below it is a meter that restarted, so its whole value is
+  what has run since. This provider still publishes no price of its own: the only input an AI SDK provider could price is
+  one internal call's prompt out of many, so a rate here would read far below the truth and inflating the counters to
+  compensate would corrupt both the context meter above and compaction. When the runtime reports no price, the figure is
+  reconstructed from Vibe's cumulative tokens at models.dev's Mistral price. A `-vibe-free` model reads `$0.00`; a model
+  with no published price shows nothing rather than a guess. The desktop app's session slots take plain data and this build
+  registers none, so the figure is a TUI view for now.
 - **Output limit** is OpenCode's own default (32 000), carried so the field is not a zero. Vibe publishes no output cap:
   it is not a Vibe capability, and requests should not be sized to it.
 - **Two compactions exist, and both are served.** Vibe compacts its own session when its context reaches the model's

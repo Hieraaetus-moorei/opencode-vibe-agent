@@ -8,6 +8,15 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- **A session's spend is measured and shown, in USD, in the prompt footer.** Vibe prices every turn itself and reports the
+  session's cumulative charge, which OpenCode cannot take from a provider: publishing a rate instead would state a figure
+  several times too low, and inflating the counters to make it add up would corrupt the context meter. So the plugin adds
+  the runtime's own reading up itself — a reading at or above the last adds its rise, and a reading below it is a meter
+  that restarted — and shows the total as `Vibe ≈ $0.42` where the footer already names the model, the path and the context
+  meter. A runtime that reports no charge is reconstructed from Vibe's counters at models.dev's Mistral price; a
+  `-vibe-free` model shows the `$0.00` it costs, and a model with no published price shows nothing rather than a guess.
+  The figure is kept with the session, so it survives a restart. The desktop app shows nothing yet: its pill takes plain
+  data, but this package ships no build step and registers no pill.
 - **A title bridge, so a Vibe session is named without a second model.** The provider-scoped `title` hook answers
   OpenCode with a deterministic first-line fallback and sets `SessionTitle.result`, so no title model call is made and
   `agents.title.model` is no longer needed for this provider. Vibe's later `session_info_update` title replaces that

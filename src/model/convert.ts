@@ -80,7 +80,7 @@ export const EMPTY_USAGE: LanguageModelV3Usage = {
  * runtime sends. Named once, so the readers of one wire shape state the same type and an update
  * is never re-described at each call site.
  */
-type Update = Record<string, unknown>
+export type Update = Record<string, unknown>
 
 /** The counters Vibe reports, cumulative per session when unmodified. */
 export interface Counts {
