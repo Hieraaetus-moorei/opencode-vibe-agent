@@ -47,7 +47,7 @@ opencode plugin add opencode-vibe-agent
 ```
 
 The command installs the package from npm and adds it to your global OpenCode configuration. To pin a release, name it:
-`opencode plugin add opencode-vibe-agent@0.4.0`.
+`opencode plugin add opencode-vibe-agent@0.4.1`.
 
 To edit the configuration by hand instead, add the package to OpenCode's plugin list. Put it in
 `~/.config/opencode/opencode.json` for every project, or in `opencode.json` at the root of one project:
@@ -73,7 +73,7 @@ To stay on one release, pin the version in the specifier — OpenCode installs e
 
 ```json
 {
-  "plugins": ["opencode-vibe-agent@0.4.0"]
+  "plugins": ["opencode-vibe-agent@0.4.1"]
 }
 ```
 
@@ -119,7 +119,7 @@ plugin starts the next spare behind it. A session elsewhere — a worktree sessi
 and the spare then moves to the directory that spawned, so the next session there is warm too. A spare that exits, or
 whose handshake fails, is not restarted in its place; the next session's own spawn replaces it, so a runtime that keeps
 failing is never restarted in a loop. The pre-start is a head start, never a dependency. The cost is at most one idle
-`vibe-acp` per activation — one per OpenCode location — for as long as the plugin runs, even when every message goes
+`vibe-acp` per activation — one per OpenCode location — until `idleTimeout` passes, even when every message goes
 to another provider, because the plugin cannot know at activation whether any message will use Vibe. `false` turns it
 off and starts nothing.
 
@@ -132,8 +132,9 @@ session that picks up work keeps its child. The next message then spawns a child
 session: the conversation, its journal and its native state are exactly as they were, and what the retirement costs is
 the runtime's cold start — a second or two, the same wait a `prestart` of `false` leaves on the first message. `0` or
 `false` never retires, for a machine with memory to spare and no patience for that wait; a larger number keeps sessions
-warm across longer pauses at the price of the memory. The spare `prestart` keeps is separate: it is not a session's child
-and no `idleTimeout` reaches it.
+warm across longer pauses at the price of the memory. The spare `prestart` keeps is not a session's child, but the same
+`idleTimeout` reaches it: a spare nothing adopts is ended after that long, so a location that stays quiet holds no
+process at all, and the next message there starts one as the first one did.
 
 A reopen that fails — the log was removed, the Vibe home changed, another client holds the session — is not the error it
 is for a crashed child: the plugin is what ended that child, so the next message starts a new Vibe session and seeds it
@@ -767,7 +768,7 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
   so the first fork or revert after upgrading cannot name a journal entry and falls back; the counts exist from the next
   accepted prompt on, and nothing is refused either way.
 
-### Known limitations in 0.4.0
+### Known limitations in 0.4.1
 
 - **The first start with an empty cache runs one discovery pass before Vibe's models appear.** Each model's reasoning
   levels come from its own catalogue entry, so discovery does not switch Vibe to every model; a runtime that names no
@@ -778,7 +779,7 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
   completes its handshake at activation, and the first session whose directory matches adopts that process; the next
   spare starts behind the adoption, so a later session adopts too once it is ready. A session in another directory — a
   worktree session usually is — adopts nothing and spawns on its first message, and later messages in a session reuse
-  its process. The spare costs one idle process per OpenCode location
+  its process. The spare costs one idle process per OpenCode location until `idleTimeout` retires it
   ([Options](#options), [Parallel agents](#parallel-agents)).
 - **A `vibe-*` command runs only as a follow-up message that is nothing but the command.** Sent as a session's first
   message, with further lines of text below it, or delivered together with another message, it is ordinary text and is

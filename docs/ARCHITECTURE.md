@@ -100,8 +100,17 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   what keeps a runtime that keeps failing from being restarted in a loop. Containment is unchanged and owes the spare
   nothing new: it is inside its job or process group before the first ACP byte, its `session/update`,
   `_session/retrying`, permission and form-elicitation callbacks are routed through the entry that adopted it and
-  dropped before that, and dispose ends it with every other tree of that instance. It costs one idle process per
-  activation (README).
+  dropped before that, and dispose ends it with every other tree of that instance.
+
+  The spare sits on the same `idleTimeout` a session's child does, and for the same reason: one is kept per activated
+  location, so an app that opens many folders would otherwise hold one idle `vibe-acp` per folder for as long as it
+  runs. The clock starts with the slot a spare stands in, not with its handshake, and it is cleared the moment the slot
+  stops being a spare's — adopted by a session, displaced to another directory, exited, or disposed. A spare whose
+  clock runs out is ended through that same teardown and reported as `child.spare-idle-retired`; nothing is warmed
+  behind it, because a retirement that armed its own replacement would rebuild the pile the clock exists to end. The
+  next request in that location spawns a child or asks for a spare exactly as it does after a spare that exited, so
+  what the retirement costs is one cold start there and nothing else. It is one idle process per activation until then
+  (README).
 - One persistent ACP session per OpenCode session (`session/new`, `cwd` = the session directory).
   `clientCapabilities` advertises no fs or terminal, so Vibe keeps its native tools and reaches the workspace only
   through the tools it contains itself. The one capability this client can advertise is `elicitation.form`, and only
@@ -245,7 +254,11 @@ stores in front of a user message — cuts at that entry's own edge, and the mes
 are delivered again by the next request rather than dropped. A boundary no entry reaches (a fork before the first
 prompt), a runtime without the methods, or a failed request falls through to the fallback below. The anchor is
 positional: the `k`-th OpenCode user message is placed in the journal entry the stored `covers` counts put it in, so
-repeated text ("go", "continue") names the right entry.
+repeated text ("go", "continue") names the right entry. A boundary may name a message that is not a user message — the
+id OpenCode 2.4.x hands a fork is the answer that ends the last turn — and it is placed by the user messages the host
+showed before it: `through` keeps the turn that answer ended, and `before` and `rewind` keep everything the host showed
+before it — the same prompt edge, because a cut cannot fall inside a turn. A trailing answer leaves `rewind` no entry to
+remove and the seed below runs; an id the hook never showed names nothing at all.
 
 Per Vibe entry the row keeps `{ id, covers }`: the id a `session/load` replay named that entry by, and how many
 OpenCode user messages it carries. The count is the part a replay cannot tell back — a seed or a catch-up packs
@@ -440,11 +453,15 @@ out beside a teardown still in flight.
 ### 3.8 Plugin reload and generation routing
 OpenCode caches one language model per location and serves it again after this plugin's hooks are replaced, so a model
 created by a retired generation would otherwise run on a disposed runtime
-(`packages/core/src/aisdk.ts:270-271,337-338`). Each activation therefore registers its runtime in a module-scope
-router under a fresh generation id, and the `model.request` hook — which OpenCode reads from the live generation on
-every request (`plugin/hooks.ts:88-96`, `session/model-request.ts:355`) — writes that id into a provider request header.
+(`packages/core/src/aisdk.ts:270-271,337-338`). Each activation therefore registers its runtime, under a fresh
+generation id, in a router shared by the whole process — a map under a `Symbol.for` key, beside the child registry —
+and the `model.request` hook — which OpenCode reads from the live generation on every request
+(`plugin/hooks.ts:88-96`, `session/model-request.ts:355`) — writes that id into a provider request header.
 The language model holds no runtime of its own: it resolves the generation per request, which keeps locations and
 sessions isolated. A request that no live generation backs is refused with a message stating that nothing was sent.
+The registry is on the process because the reload replaces the module as well: a module-level map would come back
+empty in the instance that replaced it, and a generation that is still serving would answer no request. The key does
+not move with the plugin id, for the same reason the child registry's does not.
 Each generation still owns its children, permissions and storage. Disposal retires the generation before it disposes
 the runtime, and a stale finalizer cannot remove a newer registration of the same id. A reload still ends a turn that
 was running: the models are routed, the interrupted stream is not resumed.

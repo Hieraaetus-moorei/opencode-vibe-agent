@@ -182,6 +182,29 @@ interface ContextMessage {
   readonly key: string
 }
 
+/**
+ * Where one message the host showed sits among the user messages of the same `context`
+ * hook (§3.4). A boundary is named by an OpenCode message id and the id OpenCode 2.4.x
+ * hands a fork is the answer that ends the last turn, so a message that is not a user
+ * message needs a position too: how many user messages the host showed before it.
+ */
+interface ContextPlace {
+  /** Whether this id named a user message, the only role a lineage key is built from. */
+  readonly user: boolean
+  /** How many user messages the hook showed before this one. */
+  readonly before: number
+}
+
+/**
+ * One `context` hook's snapshot of a session: the user messages the lineage and the journal
+ * coverage are built from, and the place of every id it showed, so a boundary can name an
+ * answer as well as a prompt (§3.4).
+ */
+interface ContextSnapshot {
+  readonly users: ReadonlyArray<ContextMessage>
+  readonly places: ReadonlyMap<string, ContextPlace>
+}
+
 export interface Launcher {
   readonly binary: string | undefined
   readonly args?: readonly string[]
@@ -590,6 +613,12 @@ interface Spare {
   readonly cwd: string
   /** The handshake, awaited by the adopter instead of a second process being started. */
   readonly ready: Promise<void>
+  /**
+   * The clock this spare sits on while it waits (§3.1), cleared the moment the slot stops being
+   * a spare's — adopted, displaced, exited or disposed. An idle spare is one process per
+   * activated location, and nothing would ever end it without this.
+   */
+  idle?: ReturnType<typeof setTimeout>
   target?: Entry
   /** The form surface its handshake advertises, handed to the entry that adopts it. */
   forms?: FormBridge
@@ -762,6 +791,23 @@ function journalEntryAt(covers: ReadonlyArray<number>, index: number, edge: Bran
     start = end
   }
   return at
+}
+
+/**
+ * The user-message position a boundary names, or undefined when the snapshot this session
+ * last showed never held that id (§3.4).
+ *
+ * A user message names itself. A boundary that names an answer sits at the prompt edge
+ * before it: `through` keeps the turn that answer ended, and `before`/`rewind` keep
+ * everything the host showed before it, which is the same edge — no message between the
+ * cut and the boundary is dropped. A trailing answer leaves `rewind` no entry to remove,
+ * so the caller's own fallback runs instead.
+ */
+function contextIndex(snapshot: ContextSnapshot, id: string, edge: BranchEdge): number | undefined {
+  const place = snapshot.places.get(id)
+  if (place === undefined) return undefined
+  if (place.user) return place.before
+  return edge === "through" ? place.before - 1 : place.before
 }
 
 /** A count that can only be one prompt's coverage: a whole number above zero. */
@@ -1273,11 +1319,11 @@ export class Sessions {
   /** The tools the host offered each session, as the last request carried them. */
   private readonly tools = new Map<string, readonly BridgeTool[]>()
   /**
-   * OpenCode's own user messages per session, as its `context` hook last showed
+   * OpenCode's own messages per session, as its `context` hook last showed
    * them. This is the only place an OpenCode message id exists: the provider
    * request carries text, not ids, so a fork/revert event is matched here.
    */
-  private readonly contexts = new Map<string, readonly ContextMessage[]>()
+  private readonly contexts = new Map<string, ContextSnapshot>()
   /**
    * Native forks that completed before the child session's first request. The
    * child maps to the forked Vibe session on that request; a plugin restart in
@@ -1313,7 +1359,7 @@ export class Sessions {
    */
   private readonly stagedReverts = new Map<
     string,
-    { readonly to: string; readonly context?: ReadonlyArray<ContextMessage> }
+    { readonly to: string; readonly context?: ContextSnapshot }
   >()
   /** A rewind attempt still resolving when the next request arrives. */
   private readonly rewinding = new Map<string, Promise<void>>()
@@ -1416,9 +1462,11 @@ export class Sessions {
   }
 
   /**
-   * Records the user messages OpenCode itself holds, from the `context` hook — the
+   * Records the messages OpenCode itself holds, from the `context` hook — the
    * same rows `ctx.session.context` reports, so the ids and the render are the ones
-   * the boundary is proven against. A message carrying media makes the whole snapshot
+   * the boundary is proven against. Only a user message carries a lineage key, but
+   * every id the hook showed keeps its place among them, because a boundary may name
+   * the answer that ends a turn. A message carrying media makes the whole snapshot
    * unusable for native branching: a text-only block would not match the lineage key
    * that carries an image fingerprint, and a guessed anchor is worse than the lineage
    * restart it would replace. The provider request's own `transcript` remains the
@@ -1426,19 +1474,25 @@ export class Sessions {
    */
   observeContext(sessionID: string, messages: ReadonlyArray<RequestMessageInput>): void {
     const users: ContextMessage[] = []
+    const places = new Map<string, ContextPlace>()
     for (const message of messages) {
-      if (message.role !== "user") continue
       const { id, content } = message
+      if (message.role !== "user") {
+        // An answer is not history this registry renders; only its position is kept.
+        if (isString(id)) places.set(id, { user: false, before: users.length })
+        continue
+      }
       const usable = isString(content) || Array.isArray(content)
       const block = usable ? renderRequestUser(content) : undefined
       if (!isString(id) || !usable || block === undefined || hasMedia(content)) {
         this.contexts.delete(sessionID)
         return
       }
+      places.set(id, { user: true, before: users.length })
       users.push({ id, key: block })
     }
     if (users.length === 0) this.contexts.delete(sessionID)
-    else this.contexts.set(sessionID, users)
+    else this.contexts.set(sessionID, { users, places })
   }
 
   /** Runs one request; a non-primary kind is refused with its setting (§3.3). */
@@ -1532,9 +1586,12 @@ export class Sessions {
     if (this.pendingForks.has(input.sessionID)) return
     // The boundary is placed before any child is retired: an event the registry
     // cannot point at a journal entry must not cost a restart and a full replay.
-    const context = this.contexts.get(input.parentID) ?? []
-    const index = context.findIndex((message) => message.id === input.boundary.messageID)
-    if (index < 0) {
+    const snapshot = this.contexts.get(input.parentID)
+    const index =
+      snapshot === undefined
+        ? undefined
+        : contextIndex(snapshot, input.boundary.messageID, input.boundary.type)
+    if (snapshot === undefined || index === undefined) {
       this.note("session.fork.skipped", { sessionID: input.sessionID, reason: "boundary absent" })
       return
     }
@@ -1594,8 +1651,8 @@ export class Sessions {
         }
         const kept = covers.slice(0, at + 1)
         const count = kept.reduce((sum, width) => sum + width, 0)
-        if (count > context.length) return
-        const seen = seenOf(context.slice(0, count).map((message) => message.key))
+        if (count > snapshot.users.length) return
+        const seen = seenOf(snapshot.users.slice(0, count).map((message) => message.key))
         // The catch-up entries the fork copies may have carried another provider's answer,
         // and the child inherits them: its own history holds those answers, so recording
         // them as delivered keeps it continuing the forked session instead of judging them
@@ -1603,7 +1660,7 @@ export class Sessions {
         const foreign = foreignWithin(
           parent.foreign,
           await this.visibleHistory(parent),
-          context[count]?.id,
+          snapshot.users[count]?.id,
         )
         this.pendingForks.set(input.sessionID, {
           vibeSessionId: forked.sessionId,
@@ -1690,16 +1747,17 @@ export class Sessions {
   private async applyRevert(
     entry: Entry,
     to: string,
-    contextSnapshot?: ReadonlyArray<ContextMessage>,
+    contextSnapshot?: ContextSnapshot,
   ): Promise<void> {
     const sessionID = entry.sessionID
     try {
       if (entry.live !== undefined || this.disposed || this.closed.has(sessionID)) return
       // The boundary is read before the child is retired or the journal replayed: an
       // event no journal entry can name must not cost either.
-      const context = contextSnapshot ?? this.contexts.get(sessionID) ?? []
-      const index = context.findIndex((message) => message.id === to)
-      if (index < 0) return
+      const snapshot = contextSnapshot ?? this.contexts.get(sessionID)
+      if (snapshot === undefined) return
+      const index = contextIndex(snapshot, to, "rewind")
+      if (index === undefined) return
       await this.restore(entry)
       if (entry.vibeSessionId === undefined) return
       const at = this.branchAt(entry, index, "rewind")
@@ -1721,7 +1779,7 @@ export class Sessions {
       const count = kept.reduce((sum, width) => sum + width, 0)
       // The rewind edge only answers for the entry that contains the boundary, and that
       // entry starts at or before it: `count <= index`, always.
-      entry.seen = seenOf(context.slice(0, count).map((message) => message.key))
+      entry.seen = seenOf(snapshot.users.slice(0, count).map((message) => message.key))
       entry.covers = kept
       entry.messages = kept.length
       // The replay above already opened the shortened session on this child;
@@ -1739,11 +1797,11 @@ export class Sessions {
       // retained prefix keeps are the delivered ones; the rest go, so the next prompt
       // renders them again instead of reading them as already sent (§3.4).
       const rewound = await this.visibleHistory(entry)
-      const edge = context[count]?.id
+      const edge = snapshot.users[count]?.id
       // The first OpenCode message the cut left out is the edge in the history. A cut that
       // removed the entry starting at the boundary took that message with it, and the last
       // message it kept then names the same edge.
-      const anchor = rewound.some((message) => message.id === edge) ? edge : context[count - 1]?.id
+      const anchor = rewound.some((message) => message.id === edge) ? edge : snapshot.users[count - 1]?.id
       const foreign = foreignWithin(entry.foreign, rewound, anchor)
       entry.foreign = foreign.length === 0 ? undefined : foreign
       const stored = await this.persist(entry, entry.seen, entry.messages)
@@ -1793,8 +1851,11 @@ export class Sessions {
     await Promise.all(entries.map((entry) => this.retire(entry, "graceful")))
     this.entries.clear()
     // No session owns the spare, so it is not in `entries`: `stopAll` below ends it with
-    // every other tree of this owner (§3.5), and the reference goes with them.
+    // every other tree of this owner (§3.5), and the reference goes with them — and its clock
+    // with the reference, so dispose leaves nothing scheduled.
+    const spare = this.spare
     this.spare = undefined
+    if (spare !== undefined) this.stopSpareIdle(spare)
     this.contexts.clear()
     this.pendingForks.clear()
     this.forking.clear()
@@ -2916,6 +2977,7 @@ export class Sessions {
     if (!this.spareWanted) return
     const spare = this.spare
     if (spare !== undefined && !sameDirectory(spare.cwd, cwd)) {
+      this.stopSpareIdle(spare)
       this.spare = undefined
       this.note("child.spare-retired", { cwd: spare.cwd, for: cwd })
       this.displace(spare, cwd)
@@ -3034,6 +3096,7 @@ export class Sessions {
       void ready.catch(() => {})
       spare = { client, cwd: place, ready }
       this.spare = spare
+      this.armSpareIdle(spare)
       this.note("child.warmed", { cwd: place })
       client.onExit(() => this.spareExited(client))
     } catch (error) {
@@ -3102,7 +3165,9 @@ export class Sessions {
     const spare = this.spare
     if (spare === undefined || !sameDirectory(spare.cwd, entry.cwd)) return undefined
     // It is this entry's child from here: a fence during the handshake retires it with
-    // `entry.child`, exactly as it retires a freshly spawned one.
+    // `entry.child`, exactly as it retires a freshly spawned one. The child is a session's from
+    // here too, so the spare's clock stops before the handshake is awaited.
+    this.stopSpareIdle(spare)
     this.spare = undefined
     spare.target = entry
     entry.child = spare.client
@@ -3136,6 +3201,7 @@ export class Sessions {
   private spareExited(client: AcpClient): void {
     const spare = this.spare
     if (spare?.client !== client) return
+    this.stopSpareIdle(spare)
     this.spare = undefined
     this.note("child.spare-exited", { cwd: spare.cwd })
     void this.endSpare(spare)
@@ -3159,6 +3225,48 @@ export class Sessions {
       },
       () => this.note("teardown.unconfirmed", { cwd: spare.cwd, note: "the close call threw" }),
     )
+  }
+
+  /**
+   * Puts a spare on the clock a session's child already sits on (§3.1): the same `idleTimeout`,
+   * off when it is unset or `0`. A spare nobody adopts is the most idle child there is, and one
+   * is kept per activated location, so without this an app with many locations holds a
+   * `vibe-acp` per location for as long as it runs.
+   */
+  private armSpareIdle(spare: Spare): void {
+    const timeout = this.options.idleTimeoutMs
+    if (timeout === undefined || timeout <= 0) return
+    const timer = setTimeout(() => {
+      spare.idle = undefined
+      this.retireSpareIdle(spare)
+    }, timeout)
+    // A clock is never a reason for the host to stay up, exactly as a session's is not.
+    timer.unref?.()
+    spare.idle = timer
+  }
+
+  /** Clears a spare's clock. Safe on one that has none, so every end of the slot may call it. */
+  private stopSpareIdle(spare: Spare): void {
+    if (spare.idle === undefined) return
+    clearTimeout(spare.idle)
+    spare.idle = undefined
+  }
+
+  /**
+   * Ends a spare whose clock ran out, through the same contained teardown a session's child gets
+   * (§3.1, §3.5). The slot is read again here, because the clock fires on its own schedule: a
+   * spare a turn adopted in the meantime is that session's child, and one already displaced is
+   * being closed by its own continuation.
+   *
+   * Nothing is warmed behind it. The next request in that location spawns a child, or asks for a
+   * spare again, exactly as it does after a spare that exited: one that armed a replacement here
+   * would rebuild the pile this clock exists to end.
+   */
+  private retireSpareIdle(spare: Spare): void {
+    if (this.disposed || this.spare !== spare) return
+    this.spare = undefined
+    this.note("child.spare-idle-retired", { cwd: spare.cwd })
+    void this.endSpare(spare)
   }
 
   /**
