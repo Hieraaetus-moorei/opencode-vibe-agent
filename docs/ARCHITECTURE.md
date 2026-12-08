@@ -241,7 +241,7 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   lineage key stays the wrapped block and the replay check recomputes the same `followUp` from the same prompt, so the
   unwrapping changes what a prompt appends to that history and never how the messages before it are numbered.
 
-### 3.3 Utility requests
+### 3.3 Utility requests, and compaction
 A `title` request is answered by the plugin's provider-scoped `title` hook: it sets `SessionTitle.result`, so OpenCode
 skips the title model call. The fallback is the first line of the message the request carries; Vibe's own title arrives
 later as a `session_info_update`, and the registry caches it. The host is asked to apply it only while the OpenCode
@@ -251,15 +251,38 @@ returns: a Vibe title adopted while that write is pending is replaced by it, and
 adoptable rather than be refused for a title the plugin itself had just written. A title model the user sets is outside
 the hook's scope, so it keeps its own answer.
 
-`compaction` and `generate` requests are not served by Vibe. The `model.request` hook marks the request kind in a
-request header; a request reaching the provider fails with a clear error naming the OpenCode setting to change. The
-same hook writes the effective agent and the serving plugin generation, which is what a cached language model routes by
-(§3.8). The README configures OpenCode's compaction agent to a non-Vibe model. Vibe compacts its own session history
-natively, but Vibe 3.2.0's ACP `/compact` returns only a completed status and a reload replay carries only a checkpoint
-with `summaryLength`; the app-server `session/compact` summary is not reachable over ACP, so OpenCode's compaction
-cannot reuse it. That needs an upstream Vibe change: emit the ACP `compaction_update` summary (the ACP RFD) or expose a
-compact extension that returns it. A `title` request that still reaches the provider means the bridge did not answer,
-and the refusal names `agents.title.model` as the fallback.
+`generate` requests are not served by Vibe. The `model.request` hook marks the request kind in a request header;
+a request reaching the provider fails with a clear error naming the OpenCode setting to change. The same hook
+writes the effective agent and the serving plugin generation, which is what a cached language model routes by
+(§3.8). A `title` request that still reaches the provider means the bridge did not answer, and the refusal
+names `agents.title.model` as the fallback.
+
+`compaction` is served, by the hook that runs before the model request is built: the provider-scoped `compaction` hook
+sets a result, and the host's `fromHook` path skips the model call entirely
+(`packages/core/src/session/compaction.ts:663`). Vibe's own summary never crosses ACP — `/compact` answers with a
+checkpoint pair whose detail is that summary's length alone
+(`vibe/acp/commands/controller.py:211-240`, `vibe/acp/utils.py:228-262`), and `session/load` replays no summary either —
+so the summary is built from the request the host would have sent: the objective the conversation opened with, then the
+asks it ended on, bounded. A request that already opens with a checkpoint carries that checkpoint's summary forward,
+because a checkpoint replaces the history before it and a second compaction would otherwise forget the first — measured
+live: without it, a fact from before the first compaction was gone from the second summary. It is built in memory and the
+plugin stores none of it; the row OpenCode writes is its own.
+Getting Vibe's own summary instead would need an upstream Vibe change: emit the ACP `compaction_update` summary
+(the ACP RFD) or expose a compact extension that returns it.
+The same hook records what the checkpoint covered, which is what keeps the Vibe session across it (§3.4).
+
+The hook also fires for the background summary `precompute` starts before compaction is due
+(`packages/core/src/session/compaction.ts:347-420`), and the event carries nothing that tells the two apart. There the
+answer is the same one — a summary is returned and no model call happens — and nothing with a side effect may run in
+the hook, which is why the mirror below is driven by the turn.
+
+A host compaction is mirrored into Vibe at the next turn in that session: the plugin sends `/compact`, the one command
+it sends without the user typing it, and Vibe summarizes its own history down to its own tail. That happens once per
+checkpoint, before the turn's prompt, and only while the session is idle and still holds the history the checkpoint
+describes, so Vibe's context and prompt cache survive the host's compaction instead of being rebuilt from the host's
+summary. The direction back does not exist: Vibe compacts inside a prompt and OpenCode's runner compacts between steps,
+no plugin surface starts a host compaction from inside a turn, and one that did would compact the history the running
+request is delivering (§6).
 
 ### 3.4 History lineage (native branch first, then the seed)
 If an OpenCode request does not extend the delivered user messages (edit, revert, fork, provider switch, host
@@ -320,6 +343,22 @@ the delivered count breaks the boundary the same way, and the seed above runs in
 (`model.providerID === "vibe-agent"`) are already in its session and are skipped, so a Vibe-only conversation neither
 catches up nor re-seeds. An answer with nothing to read — a reasoning part alone — is not history to deliver, and
 counting it would re-seed the session on every turn over a turn Vibe could never take.
+
+A host compaction is the one boundary the plugin places from memory rather than from the journal (§3.3). A compaction
+request's own user messages are lined up against the delivered lineage by the rule above: when they extend it,
+everything delivered is provably behind the checkpoint, so the messages after them are the only ones the host still
+shows beside it. What the checkpoint swallowed — the ask whose turn had not run when automatic compaction fired — is
+delivered ahead of those, so the session Vibe already has answers the message the host no longer shows. A checkpoint
+whose messages do not extend the delivered lineage, and one that leaves nothing to deliver, are the seed above: the
+seeded prompt carries the checkpoint as text, and nothing is guessed. The second shape is the ordinary auto compaction
+of a short conversation: the checkpoint is taken before the new ask enters the history and keeps that ask inside its own
+text, so the seed still carries it and the turn still answers it — at the price of a fresh Vibe session for that turn.
+
+That line is held in memory only: the delivered count and hash the row already keeps, and the swallowed messages
+themselves until the turn that delivers them. A plugin restart between a compaction and its turn restarts the session
+rather than resuming a checkpoint this process cannot place. A checkpoint also ends the journal mapping — the host
+stops showing the messages it replaced, so no position in Vibe's journal names a boundary the host can still cut at,
+and a fork or a revert on that session seeds (§3.1).
 
 Nothing is truncated: the delta is the smallest prompt that carries what Vibe missed, and a stretch longer than the
 runtime takes is refused as any other prompt is — the record stays where it was and the next request sends the same
@@ -993,8 +1032,10 @@ defaults; the user's Vibe skills, MCP servers and hooks apply to every Vibe-back
 native fork/rewind at a Vibe prompt edge and otherwise catches up or restarts the Vibe session (§3.4), and an edit of
 an assistant answer in place is not replayed at all — the user sequence is unchanged, so nothing tells the plugin that
 Vibe's copy of that answer is stale; a delta is never truncated, so history too long for the runtime is refused on
-every request rather than shortened (§3.4); a forced cancel restarts the child (§3.5); compaction needs a non-Vibe model while
-titles are bridged (§3.3); local non-managed deployments only. The context window is catalogue-derived, not protocol-derived (§3.7),
+every request rather than shortened (§3.4); a forced cancel restarts the child (§3.5); a Vibe compaction is not
+mirrored into OpenCode's history (§3.3), so a long conversation holds two summaries; a fork or a revert after a host
+compaction seeds rather than cutting the journal (§3.4); local non-managed deployments only. The context window is
+catalogue-derived, not protocol-derived (§3.7),
 so a model Vibe does not list keeps OpenCode's 200 000 default.
 
 A project-level `session.compaction.buffer` did not take effect in either of two live workspaces while manual compaction

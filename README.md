@@ -582,8 +582,7 @@ commands take the plain names. Each one sends `/<name>` and whatever you typed a
 Vibe's other commands are not registered. `/proxy-setup`, `/leanstall`, `/unleanstall`, `/data-retention`, `/help` and
 `/retry` typed in a session stay ordinary prompt text and are answered as chat, because only the four above are sent
 unwrapped. A name OpenCode claims itself runs OpenCode's command instead: `/compact` is OpenCode's own compaction,
-which needs a non-Vibe `agents.compaction.model`
-([Title and compaction need a non-Vibe model](#title-and-compaction-need-a-non-vibe-model)).
+which this plugin answers and mirrors into Vibe ([Compaction](#compaction)).
 
 The list is offered for every model in the location; with a non-Vibe model selected the text goes to that model
 unchanged. Whether a command steers or queues is OpenCode's own delivery setting for the message: a steered command
@@ -649,36 +648,56 @@ bridged `subagent`. Two settings must point at a non-Vibe model before that is p
 non-default: switching back to your own preset is the rollback path. On roles you route to Vibe, set `skills_include_local` to `false`, or the role's catalogue merges
 every local skill.
 
-## Compaction needs a non-Vibe model; titles do not
+## Titles and compaction need no other model
 
-OpenCode asks the session's model for a title before the first turn, and asks a separate `compaction` agent for a
-summary when its own history is compacted. Those are different problems.
+Neither of OpenCode's non-primary requests has to run on a Vibe model, because neither of them reaches a model at all.
 
-**Titles are bridged.** The plugin's `title` hook answers the request with a deterministic title from the first
-message, which is what makes OpenCode skip the title model call. When Vibe later names the session — its own auto title,
-or a title after a compaction — the plugin applies that title too, but only while the session still carries the title
-the plugin wrote. A rename by the user always wins. If you set `agents.title.model` yourself, the hook is not called for
-that request, so your title model keeps its own answer.
+**Titles are bridged.** OpenCode asks the session's model for a title before the first turn. The plugin's `title` hook
+answers it with a deterministic title taken from the first message, which is what makes OpenCode skip the title model
+call. When Vibe later names the session — its own auto title, or a title after a compaction — the plugin applies that
+title too, but only while the session still carries the title the plugin wrote. A rename by the user always wins. If you
+set `agents.title.model` yourself, the hook is not called for that request, so your title model keeps its own answer.
 
-**Compaction is not.** Vibe compacts its own session, but Vibe 3.2.0's ACP surface reports only the "Compacted
-conversation history" status - it does not send the summary text. OpenCode cannot use a summary it never receives, so point its compaction
-agent at a model you already run:
+**Compaction is answered, not proxied.** The plugin's `compaction` hook returns OpenCode's summary itself, so no
+compaction request reaches a model and `agents.compaction.model` no longer has to point at a non-Vibe model
+([Compaction](#compaction)).
 
-```json
-{
-  "agents": {
-    "compaction": { "model": "anthropic/claude-haiku-4-5" }
-  }
-}
-```
+A model selection is `"<provider>/<model>"` or `{ "providerID", "model", "variant" }`, and the agent takes one. Any
+provider works. A `title` or `generate` request that still reaches this provider fails with an error naming the OpenCode
+setting to change, and nothing is sent to Vibe; for `title` that means the bridge did not answer, and
+`agents.title.model` is the fallback.
 
-The model selection is `"<provider>/<model>"` or `{ "providerID", "model", "variant" }`. Any provider works — point it
-at a model you already run. The legacy `small_model` is migrated to the `title` agent only, so it never moves
-compaction. A `compaction` or `generate` request that still reaches this provider fails with an error naming
-`agents.compaction.model`; nothing is sent to Vibe. A `title` request that reaches it means the title bridge did not
-answer, and the error names `agents.title.model` as the fallback.
+## Compaction
 
-See [Known limitations](#known-limitations-and-planned-work) for why compaction stays on a non-Vibe model.
+OpenCode compacts a session when its own estimate of the context reaches the window, and when you run `/compact`. Those
+requests never reach a model — the plugin answers them in its own `compaction` hook, and compacts the Vibe session the
+host's history stands for.
+
+- **The compaction is answered, not proxied.** The hook returns a summary built from the request OpenCode would have
+  sent: the objective the conversation opened with and the asks it ended on, bounded. A request that already opens with
+  an earlier checkpoint carries that checkpoint's summary forward, so a second compaction deepens the first instead of
+  forgetting it. OpenCode keeps the newest part of the conversation verbatim beside it, as it does for any model.
+  Leaving `agents.compaction.model` unset, the default, is what a Vibe model needs; pointing it at another model is only
+  useful if you want that model writing the summary.
+- **The Vibe session survives it.** A checkpoint makes the visible history shorter than what Vibe was delivered, and the
+  plugin lines the request up against what it delivered rather than against the checkpoint's text: everything delivered
+  is behind the checkpoint, so what follows it — and whatever it swallowed on the way, such as the ask that triggered an
+  automatic compaction — is all Vibe has not been given. The next turn sends exactly that, in the session it already
+  has. A checkpoint this process did not see, one whose messages no longer line up, or one that left nothing to deliver
+  restarts the session the way an edit or a fork does: a seeded copy, the checkpoint's own text, and the short notice the
+  stream already carries. The last case is real — a compaction taken before your ask entered the history keeps that ask
+  inside the checkpoint — and it costs a fresh Vibe session for that turn, never a wrong one.
+- **Vibe compacts its own session at that turn.** Before the first prompt after a host compaction, the plugin sends
+  Vibe's `/compact`, once per checkpoint, so Vibe's history and prompt cache are summarized down to Vibe's own tail
+  instead of being rebuilt from the host's summary. It runs only in a session that still holds the history the
+  checkpoint describes, and only while that session is idle — a Vibe session mid-turn is never prompted.
+- **A fork or a revert after a compaction seeds.** The host stops showing the messages a checkpoint replaced, so no
+  position in Vibe's journal names a boundary the host can still cut at. Both still work; both pay for a fresh Vibe
+  session, as any boundary the journal cannot name does.
+- **Vibe's own compaction is not mirrored back.** Vibe compacts inside a prompt and OpenCode compacts in its own runner
+  between steps; no plugin surface starts a host compaction from a Vibe turn, and one that did would compact the history
+  the running request is still delivering. A long conversation therefore holds two summaries — Vibe's, inside Vibe, and
+  OpenCode's — and OpenCode's is the one its context meter counts.
 
 ## Token accounting and context
 
@@ -704,14 +723,11 @@ See [Known limitations](#known-limitations-and-planned-work) for why compaction 
   and reports no split, so the figure includes them and OpenCode shows reasoning as zero.
 - **Output limit** is OpenCode's own default (32 000), carried so the field is not a zero. Vibe publishes no output cap:
   it is not a Vibe capability, and requests should not be sized to it.
-- **Two compactions exist, and this provider only supplies one of them.** Vibe compacts its own session, always on, when
-  the context reaches the model's threshold (`auto_compact_threshold`). OpenCode's own automatic compaction is separate
-  and fires from the measured prompt; it runs on `agents.compaction.model`, which is why that agent must not be a Vibe
-  model. Vibe's ACP surface reports that its compaction finished but not the summary text, so the two summaries cannot
-  be the same object.
-- **Compacting OpenCode's history restarts the Vibe session.** The summary the host keeps as history no longer extends
-  the user messages already delivered, so the next request starts a new Vibe session seeded with the visible history and
-  streams a short notice. Vibe's own context and its own compaction do not carry across that boundary.
+- **Two compactions exist, and both are served.** Vibe compacts its own session when its context reaches the model's
+  threshold (`auto_compact_threshold`); OpenCode's own automatic compaction fires from the measured prompt and is
+  answered by this plugin, which then compacts the Vibe session to match ([Compaction](#compaction)). Vibe's ACP surface
+  reports that its compaction finished but not the summary text, so the two summaries are separate objects, and
+  OpenCode's is the one its context meter counts.
 
 ## Sessions, reloads and recovery
 
@@ -819,15 +835,15 @@ See [Known limitations](#known-limitations-and-planned-work) for why compaction 
 - **The tools offered to a Vibe session are fixed for that session.** Vibe has no per-tool switch over ACP and asks
   a server for its tools once, so a tool that appears later arrives with the next session
   ([Options](#options)).
-- **Titles are bridged; compaction still needs a non-Vibe model.** The title hook answers OpenCode with a first-message
-  fallback and applies Vibe's later title while the session still carries it; a non-Vibe `agents.title.model` keeps its
-  own answer. OpenCode's compaction request has no summary from Vibe 3.2.0's ACP surface, so set
-  `agents.compaction.model` to a non-Vibe model
-  ([Compaction needs a non-Vibe model; titles do not](#compaction-needs-a-non-vibe-model-titles-do-not)).
+- **Titles are bridged and compaction is answered, so neither needs another model.** The title hook answers OpenCode
+  with a first-message title and applies Vibe's later title while the session still carries it; a non-Vibe
+  `agents.title.model` keeps its own answer. OpenCode's compaction request is answered by the plugin's own `compaction`
+  hook, so `agents.compaction.model` no longer has to point at a non-Vibe model
+  ([Titles and compaction need no other model](#titles-and-compaction-need-no-other-model)).
 - **Vibe's compaction summary is unavailable to ACP clients.** `/compact` reports its start and finish through a tool
   call, and a reload replay carries only a checkpoint with `summaryLength`; the app-server `session/compact` response
-  has the summary, but ACP has no method that returns it. Until Vibe emits the ACP `compaction_update` summary or adds
-  a compact extension, OpenCode's compaction cannot reuse Vibe's summary.
+  has the summary, but ACP has no method that returns it. The summary OpenCode keeps is therefore this plugin's own,
+  built from the request the host would have sent.
 - **Operations Vibe performs without asking never reach OpenCode's permission rules.** It is not a guarantee that
   OpenCode sees everything: operations Vibe never asks about still bypass it
   ([What OpenCode does and does not decide](#what-opencode-does-and-does-not-decide)).

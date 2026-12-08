@@ -290,8 +290,11 @@ export function transcript(
   }
 }
 
-/** The content of one request message: its parts, or the text a host may send instead. */
-export type RequestContent = string | ReadonlyArray<{ readonly type?: string; readonly text?: string }>
+/**
+ * The content of one request message: its parts, or the text a host may send instead. `text`
+ * is `null` on a provider's own compaction part, which carries nothing this render reads.
+ */
+export type RequestContent = string | ReadonlyArray<{ readonly type?: string; readonly text?: string | null }>
 
 /**
  * One user message rendered exactly as `transcript` renders it, from the shape a
@@ -302,6 +305,31 @@ export type RequestContent = string | ReadonlyArray<{ readonly type?: string; re
 export function renderRequestUser(content: RequestContent): string | undefined {
   const lines = textOf(content)
   return lines.length === 0 ? undefined : block("user", lines)
+}
+
+/**
+ * One message's lineage key, built from the shape a request carries rather than from the
+ * prompt: the `context` and `compaction` hooks both read request messages, and the key a
+ * delivered message has is this exact render. Absent for a message that renders nothing,
+ * which is one the prompt does not carry either (§3.4).
+ */
+export function requestKey(
+  content: RequestContent,
+): { readonly text: string; readonly key: string; readonly images: ReadonlyArray<ImageBlock> } | undefined {
+  const text = renderRequestUser(content)
+  if (text === undefined) return undefined
+  const images = imagesOf(content)
+  return { text, key: keyOf(text, images), images }
+}
+
+/**
+ * Whether a rendered `<user>` block is OpenCode's own compaction checkpoint (§3.4). The host
+ * stops showing the messages a compaction replaced and opens the history with this instead,
+ * so a request that starts with one has to be lined up against the delivered lineage by what
+ * the checkpoint covers, never by its text.
+ */
+export function isCheckpoint(rendered: string): boolean {
+  return blockLines(rendered)?.[0]?.startsWith(CHECKPOINT_OPEN) === true
 }
 
 /**
@@ -316,6 +344,14 @@ const COMMAND_LINE = /^\/(\S+)(?:\s[\s\S]*)?$/
 
 /** The label `textOf` renders for one attachment part; the user typed none of it. */
 const ATTACHMENT_LABEL = /^\[attachment: [^\]\n]*\]$/
+
+/** What OpenCode's own compaction checkpoint opens with (`to-llm-message.ts`). */
+const CHECKPOINT_OPEN = "<conversation-checkpoint>"
+
+/** The lines one message's content renders to, whichever shape the host sent it in. */
+export function requestLines(content: unknown): string[] {
+  return textOf(content)
+}
 
 /**
  * The lines a rendered `<user>` block holds: the message's own text, and a label for each

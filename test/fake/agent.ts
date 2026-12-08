@@ -579,7 +579,7 @@ function nextSessionId(): string {
  * prompt only when the prompt opens with one, and the user message it was sent never
  * enters the session's history: the handler answers from its own state.
  */
-const COMMANDS: ReadonlySet<string> = new Set(["usage", "mcp", "reload", "log"])
+const COMMANDS: ReadonlySet<string> = new Set(["usage", "mcp", "reload", "log", "compact"])
 
 /**
  * The command line a prompt is, when it is exactly one: the name, an optional argument,
@@ -1443,7 +1443,42 @@ async function handle(line: string): Promise<void> {
         // The runtime's command handler answers from its own state: no model call, no
         // scripted turn, and nothing counted against the session's counters.
         log({ ev: "command", sessionId, command })
-        update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: `${command}: ok` } }, sessionId)
+        if (command === "/compact") {
+          // What `/compact` sends around the summary it does not disclose: one checkpoint
+          // pair, whose detail is the summary's length alone
+          // (`vibe/acp/utils.py:228-268`).
+          const call = `compact-${counter("compact")}`
+          update(
+            {
+              sessionUpdate: "tool_call",
+              toolCallId: call,
+              title: "Compacting conversation history...",
+              kind: "other",
+              status: "in_progress",
+            },
+            sessionId,
+          )
+          update(
+            {
+              sessionUpdate: "tool_call_update",
+              toolCallId: call,
+              title: "Compacted conversation history",
+              status: "completed",
+              content: [
+                {
+                  type: "content",
+                  content: { type: "text", text: "Conversation context compacted" },
+                },
+              ],
+            },
+            sessionId,
+          )
+        } else {
+          update(
+            { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `${command}: ok` } },
+            sessionId,
+          )
+        }
         promptServing = false
         turnActive = false
         send({ id, result: { stopReason: "end_turn" } })
