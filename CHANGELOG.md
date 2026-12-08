@@ -78,6 +78,12 @@ All notable changes to this project are documented here. The format follows
   sending a context it cannot prove. A Vibe compaction now mirrors the host's at that turn, and the reverse direction —
   Vibe's own compaction reaching OpenCode — is documented as out of reach.
 
+### Packaging
+
+- **The tarball ships `docs/DEVELOPMENT.md`.** `CONTRIBUTING.md` sends a contributor there for the developer loops, and
+  the file was not in the package's own file list, so an installed copy carried a link to a document it did not
+  contain. The rest of the file list is unchanged.
+
 ## [0.4.1] — 2026-12-08
 
 ### Changed
