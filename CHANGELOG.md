@@ -16,6 +16,16 @@ All notable changes to this project are documented here. The format follows
   not publish, a cap that is not a positive integer and aliases that disagree all keep the old default rather than a
   guess. `zai-glm-5-3-flash-vibe-free` publishes the 131 072 its metered alias states.
 
+- **`Default` can select a reasoning level, or publish none at all.** `Default` resolved to the strongest level a
+  model advertises, which is `max` on every model that has one, and a file naming a level had no way in. `thinking` in
+  `vibe-agent.json` sets the level `Default` selects for every model and `thinkingByModel` overrides it per model id; a
+  per-model entry beats the global value, and `null` at either level publishes no level at all, so Vibe keeps the one
+  its own configuration holds instead of the plugin writing one. A named level is published only when the model
+  advertises it — a level it does not is reported once and its own strongest level is used instead — and a per-model
+  entry naming a model this Vibe does not list is reported once and ignored. An explicitly selected variant still wins,
+  because the host merges it over the model's settings. Both keys are read from `vibe-agent.json` only, like
+  `containment` and `allowPayg`.
+
 ## [0.4.1] — 2026-12-08
 
 ### Changed

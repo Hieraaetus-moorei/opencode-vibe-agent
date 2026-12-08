@@ -69,7 +69,14 @@ import {
 import { register, retire } from "./runtime/router.ts"
 import { NOTICE_EVENT, NOTICES_RPC, NoticeChannel, runtimePlaceholder } from "./notices.ts"
 import { Notifier } from "./notify.ts"
-import { idleTimeoutMs, readSettings, resolveOptions, settingsPath, settingsWarning } from "./settings.ts"
+import {
+  idleTimeoutMs,
+  readSettings,
+  resolveOptions,
+  settingsPath,
+  settingsWarning,
+  type PluginSettings,
+} from "./settings.ts"
 
 const PROVIDER = Provider.ID.make(PROVIDER_ID)
 
@@ -349,7 +356,15 @@ export default Plugin.define({
       // written before the flag existed is text-only until discovery runs again.
       let image = cached?.image === true
       yield* ctx.provider.transform((editor) =>
-        publishProvider(editor, { catalog, image, aliases: readLimits({ env }) }),
+        publishProvider(editor, {
+          catalog,
+          image,
+          aliases: readLimits({ env }),
+          thinking: merged.settings,
+          // `Notifier` drops a repeat of the same level and message, so a warning the
+          // transform raises on every reload is said once per activation (§3.11).
+          warn: (message) => notifier.notify("warning", message),
+        }),
       )
 
       // Vibe's commands, listed as `/vibe-<name>` beside OpenCode's own (README).
@@ -1032,7 +1047,8 @@ export interface ProviderCatalog {
  *
  * The output cap is read from OpenCode's own `mistral` catalogue here rather than stored
  * beside the catalogue: models.dev is another plugin's answer and can move without this one
- * re-discovering, so the transform asks it each time it publishes (ARCHITECTURE §3.7).
+ * re-discovering, so the transform asks it each time it publishes (ARCHITECTURE §3.7). The
+ * same pass settles what `Default` selects for each model (§3.2).
  */
 export function publishProvider(
   editor: ProviderCatalog,
@@ -1041,9 +1057,14 @@ export function publishProvider(
     readonly image: boolean
     /** Vibe's own catalogue, for the aliases another catalogue may know a model by. */
     readonly aliases: Pick<Limits, "aliases">
+    /** The plugin's own file, for the level `Default` selects (§3.12). */
+    readonly thinking?: Pick<PluginSettings, "thinking" | "thinkingByModel">
+    /** Where a setting this catalogue cannot honour is reported; repeats are the caller's to drop. */
+    readonly warn: (message: string) => void
   },
 ): void {
   const output = outputLimits(editor.get(MISTRAL)?.models, input.aliases)
+  const level = defaultThinking(input.catalog, input.thinking ?? {}, input.warn)
   editor.add({
     info: {
       ...Provider.Info.empty(PROVIDER),
@@ -1051,13 +1072,66 @@ export function publishProvider(
       activation: "auto",
       package: PROVIDER_PACKAGE,
     } as unknown as Provider.Info,
-    models: input.catalog.map((model) => modelInfo(model, input.image, output(model.id))) as unknown as Model.Info[],
+    models: input.catalog.map((model) =>
+      modelInfo(model, input.image, output(model.id), level(model.id)),
+    ) as unknown as Model.Info[],
   })
 }
 
-export function modelInfo(model: CatalogModel, image = false, output?: number): Model.Info {
+/**
+ * What OpenCode's `Default` variant selects for one model (ARCHITECTURE §3.2).
+ *
+ * Precedence is the per-model entry, then the file's global value, then nothing at all —
+ * which is the model's own strongest advertised level, the behaviour without the setting.
+ * `null` is a choice too: it publishes no level, so Vibe's own current one stands and this
+ * plugin writes nothing (§3.2's `input.thinking === undefined` path).
+ *
+ * A level the model does not advertise is never published, because Vibe refuses a level its
+ * selector does not hold: the strongest level is used instead and the setting is named once.
+ * A per-model entry naming a model this catalogue does not hold can never apply, so it is
+ * reported and skipped rather than left looking as if it did something.
+ */
+export function defaultThinking(
+  catalog: readonly CatalogModel[],
+  settings: Pick<PluginSettings, "thinking" | "thinkingByModel">,
+  warn: (message: string) => void,
+): (modelID: string) => string | null | undefined {
+  const known = new Set(catalog.map((model) => model.id))
+  const byModel = settings.thinkingByModel ?? {}
+  for (const id of Object.keys(byModel)) {
+    if (known.has(id)) continue
+    warn(
+      `thinking.unknown-model the setting names ${JSON.stringify(id)}, which this catalogue does not hold, ` +
+        "so it is ignored",
+    )
+  }
+  return (modelID) => {
+    const perModel = byModel[modelID]
+    const chosen = perModel === undefined ? settings.thinking : perModel
+    if (chosen === undefined || chosen === null) return chosen
+    const model = catalog.find((entry) => entry.id === modelID)
+    if (model !== undefined && model.thinking.includes(chosen)) return chosen
+    warn(
+      `thinking.unsupported ${JSON.stringify(chosen)} is not a level ${JSON.stringify(modelID)} advertises, ` +
+        "so its own strongest level is used",
+    )
+    return undefined
+  }
+}
+
+/**
+ * One model's published info. `thinking` is the level `Default` selects: absent is the
+ * model's own strongest (§3.2), `null` publishes none at all, and a value is written as
+ * given — `defaultThinking` is what decides it and what refuses a level the model lacks.
+ */
+export function modelInfo(
+  model: CatalogModel,
+  image = false,
+  output?: number,
+  thinking?: string | null,
+): Model.Info {
   const defaults = Model.Info.default(PROVIDER, Model.ID.make(model.id))
-  const effort = strongest(model.thinking)
+  const effort = thinking === undefined ? strongest(model.thinking) : thinking
   return {
     ...defaults,
     name: model.name,
@@ -1085,14 +1159,14 @@ export function modelInfo(model: CatalogModel, image = false, output?: number): 
       settings: { thinking: level },
     })),
     // The model's own settings are what OpenCode's `Default` variant resolves to
-    // (it selects no variant), so the strongest advertised effort goes here: a
-    // model that advertises `off`/`low`/`high`/`max` defaults to `max`, and one
-    // that stops at `high` defaults to `high`. An explicit variant, an OMO agent's
-    // `variant` and the approval policy (§4.4) all override it, because they are
-    // merged over these settings.
+    // (it selects no variant), so the strongest advertised effort goes here unless the
+    // operator's own file names a level or `null`: a model that advertises
+    // `off`/`low`/`high`/`max` defaults to `max`, and one that stops at `high` defaults to
+    // `high`. An explicit variant, an OMO agent's `variant` and the approval policy (§4.4)
+    // all override it, because they are merged over these settings.
     settings: {
       mode: DEFAULT_APPROVAL_MODE,
-      ...(effort === undefined ? undefined : { thinking: effort }),
+      ...(effort === undefined || effort === null ? undefined : { thinking: effort }),
     },
   } as unknown as Model.Info
 }

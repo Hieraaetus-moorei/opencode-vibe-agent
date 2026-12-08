@@ -197,7 +197,8 @@ activation.
   "binary": "/home/you/.local/bin/vibe-acp",
   "prestart": true,
   "containment": "job",
-  "hostTools": ["subagent"]
+  "hostTools": ["subagent"],
+  "thinking": "high"
 }
 ```
 
@@ -211,11 +212,14 @@ activation.
 | `containment` | `"job"` or `"taskkill"` | The Windows containment mode ([Options](#options)). **Read from this file only.** |
 | `allowPayg` | boolean | `false` refuses a turn before it is sent while the account's Vibe allowance is spent, naming this setting and the reset day; absent follows the account, which is what Mistral does anyway. At most one turn per allowance period can still cross 100%, because the reading that shows it arrives after the turn that spent it. **Read from this file only.** |
 | `idleTimeout` | number of minutes, or `false` | How long a session may have nothing to do before its child is ended, as the option of the same name. Five when absent; `0` or `false` never retires. |
+| `thinking` | a reasoning level name, or `null` | The level OpenCode's `Default` variant selects for every model. Absent is the model's own strongest advertised level, which is what happened before this setting existed. `null` publishes no level at all, so Vibe keeps the level its own configuration holds. A level the model does not advertise is reported once and its strongest level is used instead; a variant you select explicitly still wins. **Read from this file only.** |
+| `thinkingByModel` | object of model ids to a level name, or `null` | Per-model overrides of `thinking`, keyed by the model id Vibe publishes. A model id this Vibe does not list is reported once and ignored. **Read from this file only.** |
 
-Two rules decide where a setting may come from. `containment` and `allowPayg` are read from this file **only**, because a
-cloned project's `opencode.json` can carry plugin options and neither a relaxed containment nor a spending switch may be
-set by a repository; the same key in the plugin options is ignored with a warning that names this file. Everything else
-works from either place, and **the file wins** over the same option in `opencode.json`.
+Two rules decide where a setting may come from. `containment`, `allowPayg`, `thinking` and `thinkingByModel` are read
+from this file **only**, because a cloned project's `opencode.json` can carry plugin options and neither a relaxed
+containment, nor a spending switch, nor the level an answer is produced at may be set by a repository; the same key in
+the plugin options is ignored with a warning that names this file. Everything else works from either place, and **the
+file wins** over the same option in `opencode.json`.
 
 The file is validated strictly and never fails a start. A key the plugin does not know, and a value that does not fit its
 key, are ignored; one warning names the file and lists every entry it left out, and the rest of the file still applies.

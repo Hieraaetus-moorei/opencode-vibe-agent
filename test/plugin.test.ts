@@ -39,6 +39,7 @@ import {
   modelRequest,
   optionFailure,
   placeholders,
+  defaultThinking,
   publishProvider,
   registerCommands,
   sessionDirectory,
@@ -296,11 +297,21 @@ describe("the published provider", () => {
     aliases: (modelID: string) => (modelID === "mistral-large-4-0" ? ["mistral-large-4"] : []),
   }
 
+  /** One publish, answering the warnings it raised so a test can read them. */
+  function publish(
+    editor: ProviderCatalog,
+    thinking: { thinking?: string | null; thinkingByModel?: Record<string, string | null> } = {},
+  ): string[] {
+    const warnings: string[] = []
+    publishProvider(editor, { catalog, image: false, aliases, thinking, warn: (m) => warnings.push(m) })
+    return warnings
+  }
+
   test("the transform reads OpenCode's own mistral record for the cap", () => {
     // The models.dev plugin is activated before this one, so the record is already there
     // and the transform is the one place it can be read without persisting it (§3.7).
     const { editor, added } = fakeEditor(new Map([["mistral-large-4", { limit: { output: 262_144 } }]]))
-    publishProvider(editor, { catalog, image: false, aliases })
+    expect(publish(editor)).toEqual([])
     expect(added.length).toBe(1)
     expect(added[0]!.map((model) => model.id)).toEqual([
       Model.ID.make("mistral-large-4-0"),
@@ -312,7 +323,7 @@ describe("the published provider", () => {
 
   test("a host with no mistral provider publishes the host's own default", () => {
     const { editor, added } = fakeEditor(undefined)
-    publishProvider(editor, { catalog, image: false, aliases })
+    publish(editor)
     const defaults = Model.Info.default(Provider.ID.make(PROVIDER_ID), Model.ID.make("mistral-large-4-0"))
     expect(added[0]![0]!.limit.output).toBe(defaults.limit.output)
   })
@@ -321,8 +332,71 @@ describe("the published provider", () => {
     // What a turn spends is Vibe's own meter (§3.6): a rate published here would price a
     // turn from one internal call, so the host's empty list stands whatever the catalogue says.
     const { editor, added } = fakeEditor(new Map())
-    publishProvider(editor, { catalog, image: false, aliases })
+    publish(editor)
     expect(added[0]![0]!.cost).toEqual([])
+  })
+
+  describe("what Default selects", () => {
+    const levels: CatalogModel[] = [{ id: "test-model", name: "Test", thinking: ["low", "high"] }]
+
+    /** The level OpenCode's `Default` resolves to for this model. */
+    function publishedLevel(
+      settings: Parameters<typeof defaultThinking>[1],
+      model = levels[0]!,
+    ): string | undefined {
+      const level = defaultThinking([model], settings, () => {})(model.id)
+      return modelInfo(model, false, undefined, level).settings?.thinking
+    }
+
+    test("the strongest advertised level, with no setting at all", () => {
+      expect(publishedLevel({})).toBe("high")
+    })
+
+    test("the file's own level, when the model advertises it", () => {
+      expect(publishedLevel({ thinking: "low" })).toBe("low")
+    })
+
+    test("a per-model entry outranks the global one", () => {
+      expect(publishedLevel({ thinking: "high", thinkingByModel: { "test-model": "low" } })).toBe("low")
+    })
+
+    test("`null` publishes no level, so Vibe's own stands", () => {
+      // Nothing is written then: the level never reaches `input.thinking`, and the session
+      // applies only the model and the mode (§3.2).
+      expect(publishedLevel({ thinking: null })).toBeUndefined()
+      expect(publishedLevel({ thinking: "low", thinkingByModel: { "test-model": null } })).toBeUndefined()
+    })
+
+    test("a level the model does not advertise is never published", () => {
+      const warnings: string[] = []
+      const level = defaultThinking(levels, { thinking: "max" }, (message) => warnings.push(message))("test-model")
+      // Nothing is published for it, so the model falls back to its own strongest level.
+      expect(level).toBeUndefined()
+      expect(modelInfo(levels[0]!, false, undefined, level).settings?.thinking).toBe("high")
+      expect(warnings).toHaveLength(1)
+      expect(warnings[0]).toStartWith("thinking.unsupported")
+    })
+
+    test("a per-model entry naming a model the catalogue lacks is reported and ignored", () => {
+      const warnings: string[] = []
+      const resolve = defaultThinking(levels, { thinking: "low", thinkingByModel: { gone: "high" } }, (m) =>
+        warnings.push(m),
+      )
+      expect(resolve("test-model")).toBe("low")
+      expect(warnings).toEqual([
+        'thinking.unknown-model the setting names "gone", which this catalogue does not hold, so it is ignored',
+      ])
+      // The id itself resolves to nothing rather than to the unknown entry's level.
+      expect(resolve("gone")).toBeUndefined()
+    })
+
+    test("an explicit variant keeps its own level while Default carries the file's", () => {
+      // `settings` is what `Default` resolves to; a selected variant is merged over it, so
+      // the model's own variants must keep the levels Vibe advertises for them.
+      const level = defaultThinking(levels, { thinking: "low" }, () => {})("test-model")
+      const info = modelInfo(levels[0]!, false, undefined, level)
+      expect(info.variants.map((variant) => variant.id)).toEqual([Model.VariantID.make("low"), Model.VariantID.make("high")])
+    })
   })
 })
 

@@ -3090,6 +3090,21 @@ describe("session control", () => {
     await h.dispose()
   })
 
+  test("a turn with no level writes none, so Vibe's own stands", async () => {
+    // `thinking: null` in the plugin's own file publishes no level (§3.2), and the model
+    // then carries no `thinking` setting at all. What reaches the session is no level: the
+    // model and the mode are the whole of what a turn applies, and Vibe keeps the level its
+    // own configuration holds.
+    const h = harness({
+      models: [{ id: "test-model", name: "Test", thinking: ["low", "high"] }],
+      turns: [[{ text: "a" }]],
+    })
+    await driveTurn(h.sessions, { prompt: userPrompt("one") })
+    expect(selections(h)).toEqual(["model:test-model", "mode:ask"])
+    expect(writes(h, "thinking")).toEqual([])
+    await h.dispose()
+  })
+
   test("a matching model is written before thinking, so an inherited pick cannot carry the turn away", async () => {
     // Another session saved `other` for itself. Vibe keeps model and thinking in the
     // shared user configuration, so a session that has not written its own model

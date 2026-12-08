@@ -388,6 +388,14 @@ Output does not repeat from call to call, so this is also its consumption. A tur
 from what its reply reported — Vibe measures that reply from the same cumulative counters — and that number is added to
 the baseline, so the snapshot arriving next finds it accounted for rather than charging it again.
 
+What OpenCode's `Default` variant selects is the model's own settings unless the operator's file says otherwise
+(§3.12): `thinking` names one level for every model, `thinkingByModel` overrides it per id, and `null` either way
+publishes none — the model then carries no `thinking` setting, `input.thinking` stays absent, and the level Vibe already
+holds is the one the turn runs on. A named level is published only when the model advertises it, because Vibe refuses a
+level its selector does not hold: a level it does not advertise, and a per-model entry naming a model this catalogue does
+not carry, are each reported once and the model keeps its own strongest level. An explicitly selected variant is merged
+over these settings by the host, so it still wins.
+
 `inputTokens` is context occupancy, not consumption. OpenCode shows occupancy from one assistant message's token sum and
 compacts on that same anchor (`packages/tui/src/util/session.ts:46-60`,
 `packages/core/src/session/compaction.ts:1178-1202`), so its own Claude Agent provider reports the final API call's input
@@ -658,9 +666,12 @@ ignored", because not one entry was judged — since a permission problem must n
 
 Two settings are read from this file alone: `containment` (§3.5), which relaxes how a Windows child is owned, and
 `allowPayg` (§5), the billing switch. A cloned project's `opencode.json` can carry plugin options, so a value that gives
-up kill-on-close, or one that spends money, must not be reachable from a repository. The same key in OpenCode's plugin
-options is ignored, with one warning naming the file to use. Every other option still works from either place, and the
-file wins — it is also what the TUI entrypoint reads, which is what keeps the two parts judging one runtime (§3.10).
+up kill-on-close, or one that spends money, must not be reachable from a repository. `thinking` and `thinkingByModel`
+(§3.2) are here for a smaller reason: the level a project picked would silently overrule the user's own in every session
+opened inside it, and the level is a preference about how an answer is produced rather than about the project. All four
+earn the same refusal from the plugin options, with one warning naming the file to use. Every other option still works
+from either place, and the file wins — it is also what the TUI entrypoint reads, which is what keeps the two parts
+judging one runtime (§3.10).
 
 `idleTimeout` is in that second group: minutes a session may have nothing to do before its child is retired (§3.1),
 `0` or `false` for never, and five when it is written nowhere. It is a memory setting, not one that gives up containment
@@ -670,8 +681,10 @@ and nothing else.
 The schema is closed and the values are decoded, not probed: `binary` and `bridgeBinary` are non-empty strings, `args` an
 array of non-empty strings, `prestart` a boolean, `containment` `"job"` or `"taskkill"`, `hostTools` `null` or an array
 of host tool names (the same `decideHostTools` activation runs decides it, so a tool Vibe already has is refused here
-too), `allowPayg` a boolean, and `idleTimeout` a non-negative number of minutes or `false`, where `0` and `false` are the
-off switch (§3.1). A key this build does not know, or a value that does not fit its key, is *ignored* and reported in one
+too), `allowPayg` a boolean, `idleTimeout` a non-negative number of minutes or `false`, where `0` and `false` are the off
+switch (§3.1), `thinking` a non-empty level name or `null`, and `thinkingByModel` an object of model ids to a level name
+or `null` (§3.2), refused whole when any entry in it does not fit so that a map half applied never sets a level nobody
+asked for. A key this build does not know, or a value that does not fit its key, is *ignored* and reported in one
 warning that names the file and lists every entry it left out; the rest of the file still applies, and nothing throws.
 The same value in the plugin options is decoded the same way and earns the same kind of warning when it does not fit.
 
