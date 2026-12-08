@@ -280,9 +280,10 @@ A host compaction is mirrored into Vibe at the next turn in that session: the pl
 it sends without the user typing it, and Vibe summarizes its own history down to its own tail. That happens once per
 checkpoint, before the turn's prompt, and only while the session is idle and still holds the history the checkpoint
 describes, so Vibe's context and prompt cache survive the host's compaction instead of being rebuilt from the host's
-summary. The direction back does not exist: Vibe compacts inside a prompt and OpenCode's runner compacts between steps,
-no plugin surface starts a host compaction from inside a turn, and one that did would compact the history the running
-request is delivering (§6).
+summary. Only a `/compact` Vibe accepted is that checkpoint's mirror, so one it refused is asked for again on the next
+turn rather than leaving the session uncompacted for as long as the host shows that checkpoint. The direction back does
+not exist: Vibe compacts inside a prompt and OpenCode's runner compacts between steps, no plugin surface starts a host
+compaction from inside a turn, and one that did would compact the history the running request is delivering (§6).
 
 ### 3.4 History lineage (native branch first, then the seed)
 If an OpenCode request does not extend the delivered user messages (edit, revert, fork, provider switch, host

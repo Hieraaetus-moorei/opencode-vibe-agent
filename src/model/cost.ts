@@ -118,12 +118,21 @@ export function round(usd: number, places = 2): number {
   return Number(usd.toFixed(places))
 }
 
+/** The largest total a footer prints. Past it the figure is stated as past the mark. */
+const CEILING = 1_000_000
+
 /**
  * The sentence a surface shows. Two places are enough for pocket change and four for a session
  * that has barely started, so a spend too small to read at two places is shown at four instead of
  * as `$0.00`, which would say the session was free.
+ *
+ * A runtime prices its own charge, so the figure is not bounded by anything this plugin measured:
+ * `toFixed` prints whatever a float holds, and a session reading `$1e+308` misreports a charge as
+ * a defect in the view. A million is more than a session spends, so past it the figure says only
+ * that the meter is beyond the mark.
  */
 export function format(usd: number): string {
   const rounded = round(usd, 2)
+  if (rounded >= CEILING) return ">$1M"
   return `$${rounded === 0 && usd > 0 ? round(usd, 4).toFixed(4) : rounded.toFixed(2)}`
 }

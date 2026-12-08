@@ -730,8 +730,13 @@ host's history stands for.
   reconstructed from Vibe's cumulative tokens at models.dev's Mistral price. A `-vibe-free` model reads `$0.00`; a model
   with no published price shows nothing rather than a guess. The desktop app's session slots take plain data and this build
   registers none, so the figure is a TUI view for now.
-- **Output limit** is OpenCode's own default (32 000), carried so the field is not a zero. Vibe publishes no output cap:
-  it is not a Vibe capability, and requests should not be sized to it.
+- **Output limit** is the figure OpenCode's own models.dev catalogue states for the same model, because Vibe publishes no
+  output cap: it is not a Vibe capability. The provider transform reads the `mistral` record models.dev has already
+  loaded and publishes its `limit.output`, matched first by the model's exact id and then through the aliases Vibe's
+  catalogue lists for it, so `zai-glm-5-3-flash-vibe-free` takes the 131 072 its metered alias states. A model that
+  catalogue does not publish, a cap that is not a positive integer and aliases that disagree all leave OpenCode's own
+  default (32 000) standing, which is a figure the host chose rather than this plugin's guess. It is metadata for the
+  host and never a capability claim, so a request should not be sized to it.
 - **Two compactions exist, and both are served.** Vibe compacts its own session when its context reaches the model's
   threshold (`auto_compact_threshold`); OpenCode's own automatic compaction fires from the measured prompt and is
   answered by this plugin, which then compacts the Vibe session to match ([Compaction](#compaction)). Vibe's ACP surface
@@ -985,7 +990,7 @@ a session's model selection overwrote a default you cared about.
 ```sh
 bun install
 bun run verify                       # type check, then the test suite
-bun test                             # scripted fake Vibe, real contained child, no model calls
+bun run test                         # scripted fake Vibe, real contained child, no model calls
 bun run pack:release-package         # pack the release tarball once into package-artifacts/
 bun run verify:release-artifact      # prove the recorded tarball is unchanged
 bun run verify:package-contents      # review the tarball's own file list

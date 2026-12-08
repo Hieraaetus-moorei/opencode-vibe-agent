@@ -219,6 +219,13 @@ export interface HarnessOptions {
   readonly idleTimeoutMs?: number
   /** The host's title adoption callback, for the bridge's title path. */
   readonly onTitle?: SessionOptions["onTitle"]
+  /**
+   * The Mistral price list a runtime that reports no charge of its own is reconstructed from
+   * (§3.6). Absent prices nothing, as a host with no `mistral` provider does.
+   */
+  readonly prices?: SessionOptions["prices"]
+  /** Every total the plugin reports as a session's spend (§3.6), as the footer receives it. */
+  readonly onCost?: SessionOptions["onCost"]
 }
 
 /** One refusal a session reported: the level, the sentence, and any line override. */
@@ -322,6 +329,8 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
     directory: options.directory ?? (async () => cwd),
     history: options.history ?? (async () => []),
     ...(options.onTitle === undefined ? undefined : { onTitle: options.onTitle }),
+    ...(options.prices === undefined ? undefined : { prices: options.prices }),
+    ...(options.onCost === undefined ? undefined : { onCost: options.onCost }),
     ...(options.cancelSettleMs === undefined ? undefined : { cancelSettleMs: options.cancelSettleMs }),
     ...(hostTools === undefined ? undefined : { hostTools }),
     ...(hostTools === undefined

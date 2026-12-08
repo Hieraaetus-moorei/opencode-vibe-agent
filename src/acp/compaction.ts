@@ -7,7 +7,7 @@
 // objective the conversation opened with and the asks it ended on. The plugin stores none of
 // it — the row is the host's own.
 
-import { requestLines } from "../model/prompt.ts"
+import { textOf } from "../model/prompt.ts"
 
 /** One request message as the `compaction` hook carries it. */
 export interface CompactMessage {
@@ -37,7 +37,7 @@ function cut(text: string, max: number): string {
  */
 function asked(message: CompactMessage): string | undefined {
   if (message.role !== "user") return undefined
-  const lines = requestLines(message.content)
+  const lines = textOf(message.content)
     .map((line) => line.trim())
     .filter((line) => line.length > 0)
   const first = lines[0]
@@ -68,7 +68,7 @@ function body(summary: string): string {
 function earlier(messages: ReadonlyArray<CompactMessage>): string | undefined {
   for (const message of messages) {
     if (message.role !== "user") continue
-    const text = requestLines(message.content).join("\n")
+    const text = textOf(message.content).join("\n")
     const open = text.indexOf("<summary>")
     if (open < 0) continue
     const close = text.indexOf("</summary>", open)

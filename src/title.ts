@@ -10,6 +10,7 @@
 
 import type { SessionTitle } from "@opencode/plugin/effect/session"
 import { Effect } from "effect"
+import { CONTROL } from "./redact.ts"
 
 /** The slice of the session registry the title hook reads and writes. */
 export interface TitleSessions {
@@ -68,9 +69,14 @@ export function fallbackTitle(messages: SessionTitle["messages"]): string {
  * characters. Vibe's own titles are already short; a first-message preview can
  * be the whole prompt, so the limit is applied here too. An empty or generic
  * value is not a title and returns undefined.
+ *
+ * The title is stored by the host and printed by a TUI, so the control characters
+ * `\s` leaves alone are stripped first: a first message may carry a terminal escape,
+ * and a surface that renders one obeys it.
  */
 export function cleanTitle(value: string): string | undefined {
   const text = value
+    .replace(CONTROL, "")
     .replace(/^#{1,6}\s*/, "")
     .replace(/^[-*>\s]+/, "")
     .replace(/\s+/g, " ")

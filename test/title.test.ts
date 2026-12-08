@@ -53,6 +53,15 @@ describe("the title fallback", () => {
     expect(cleanTitle("x".repeat(200))).toHaveLength(100)
     expect(cleanTitle("x".repeat(200))!.endsWith("...")).toBe(true)
   })
+
+  test("control characters never reach the title a surface renders", () => {
+    // A first message may carry terminal escapes; `\s` collapses whitespace and leaves
+    // ESC alone, so the title is what OpenCode stores and a TUI prints.
+    expect(cleanTitle("Fix \u001b[31mthe\u001b[0m bug")).toBe("Fix [31mthe[0m bug")
+    expect(cleanTitle("a\u0000b\u0007c\u007fd")).toBe("abcd")
+    // A collapse still joins the words the escape sat between.
+    expect(cleanTitle("build\u001bthe parser")).toBe("buildthe parser")
+  })
 })
 
 describe("the title hook", () => {

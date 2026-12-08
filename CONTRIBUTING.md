@@ -29,7 +29,7 @@ uv tool install mistral-vibe     # or: uv tool upgrade mistral-vibe
 
 ```sh
 bun run typecheck   # tsc --noEmit
-bun test            # the suite against test/fake
+bun run test        # the suite against test/fake
 bun run lint        # Oxlint plus the vendored anti-slop rules
 bun run dup         # no clone outside the committed jscpd baseline
 bun run check       # lint, dup, then typecheck and test - the whole gate
@@ -56,8 +56,8 @@ disk. Write the failing test first. Do not mock modules; one test proves one con
 near-copies of the same assertion.
 
 ```sh
-bun test                          # the suite
-bun test test/sessions.test.ts    # one file
+bun run test                          # the suite
+bun run test test/sessions.test.ts    # one file
 ```
 
 Test temp directories live under one root, `<os temp>/ova-tests/<pid>-<4 hex>`, which the `bunfig.toml` preload
@@ -65,7 +65,7 @@ Test temp directories live under one root, `<os temp>/ova-tests/<pid>-<4 hex>`, 
 `mkdtempSync` in a test lands there with no per-test teardown, and so does a child spawned with the suite's own
 environment (`env: { ...process.env }`; Bun passes its startup snapshot instead when `env` is omitted). A detached
 janitor removes the root when the run ends, and the next run sweeps a root whose owning pid is gone or that is older
-than 30 minutes, at most 20 per start, so the suite litters nothing even when it is interrupted. Run `bun test` from
+than 30 minutes, at most 20 per start, so the suite litters nothing even when it is interrupted. Run `bun run test` from
 the repository root: the preload resolves from there.
 
 The fake's script steps (`text`, `usage`, `call`, `permission`, `gate`, and the rest), the harness entry points, and a
