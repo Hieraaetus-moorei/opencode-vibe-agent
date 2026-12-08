@@ -413,6 +413,10 @@ export default Plugin.define({
       // What this runtime accepts, as its own `initialize` reported it. A cache
       // written before the flag existed is text-only until discovery runs again.
       let image = cached?.image === true
+      // Vibe's own catalogue, read once per activation and again once per discovery: the
+      // file it parses is the one a refresh writes, so a publish reads what the last
+      // discovery established instead of the same file again for every reload (§3.7).
+      let limits = readLimits({ env })
       yield* ctx.provider.transform((editor) => {
         // models.dev's `mistral` prices are the only API rates a plugin can reach, so they are
         // read here, where the provider table is. A host with no Mistral provider prices nothing
@@ -421,7 +425,7 @@ export default Plugin.define({
         publishProvider(editor, {
           catalog,
           image,
-          aliases: readLimits({ env }),
+          aliases: limits,
           thinking: merged.settings,
           // `Notifier` drops a repeat of the same level and message, so a warning the
           // transform raises on every reload is said once per activation (§3.11).
@@ -614,6 +618,9 @@ export default Plugin.define({
         }
         catalog = [...next.row.models]
         image = next.row.image === true
+        // The discovery has just written Vibe's own catalogue, so this is the read that sees
+        // what it established: the aliases and windows a model is published with.
+        limits = readLimits({ env })
         // The row is written whether or not the catalogue moved: it is the cache's own
         // lifetime being renewed, and a discovery that found no change is still the
         // evidence that the next six hours need no Python cold start (§3.7).
