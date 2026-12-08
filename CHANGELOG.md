@@ -4,6 +4,25 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **OpenCode's own compaction no longer fails a Vibe turn.** OpenCode compaction is on by default and runs at the start
+  of every step, so a long Vibe session eventually reached it: the compaction request went to the session model, this
+  provider refused every non-primary request, and the refusal failed the step and with it the user's turn. Manual
+  `/compact` failed the same way. The plugin now answers the compaction in its own `compaction` hook, so no compaction
+  request reaches a model at all, and the summary is built from the request OpenCode would have sent — the objective
+  and the asks the conversation ended on — in memory, with nothing of it stored. `agents.compaction.model` no longer
+  has to point at a non-Vibe model.
+- **A host compaction no longer restarts the Vibe session.** A checkpoint stops the visible history from extending what
+  Vibe was delivered, which used to re-seed the session and stream the restart notice. The plugin lines the request up
+  against the delivered lineage instead: what the checkpoint swallowed is delivered ahead of what the host still shows
+  after it, the next turn sends only the messages Vibe has not received, and the session's context and prompt cache
+  survive. A checkpoint this process did not see, or one whose messages do not line up, still restarts rather than
+  sending a context it cannot prove. A Vibe compaction now mirrors the host's at that turn, and the reverse direction —
+  Vibe's own compaction reaching OpenCode — is documented as out of reach.
+
 ## [0.4.1] — 2026-12-08
 
 ### Changed
