@@ -116,7 +116,7 @@ Rules that follow:
 - A child spawned by a test inherits the redirect only when it is given the suite's environment
   (`env: { ...process.env }`). Omit `env` and Bun passes its startup snapshot, which still points at the real temp
   directory.
-- Run `bun test` from the repository root. The preload resolves from there; from another directory the redirect is not
+- Run `bun run test` from the repository root. The preload resolves from there; from another directory the redirect is not
   installed.
 - `XDG_DATA_HOME` is redirected because the plugin's own log lives in OpenCode's data directory. Without it, an
   activation in a test appends to the machine's real log.
@@ -367,7 +367,7 @@ you only want the new source in play, restart OpenCode; that is the reliable pat
   `package.json`. A tag that does not name that commit fails before anything is packed.
 - **Retrying a live run with another prompt.** The model budget assumes one prompt plus wake turns. Fix the rig or the
   configuration and start a new run instead.
-- **Running `bun test` from a subdirectory.** The `bunfig.toml` preload is not installed, so temp files land in the
+- **Running `bun run test` from a subdirectory.** The `bunfig.toml` preload is not installed, so temp files land in the
   real temp directory and can touch your own plugin log.
 - **Cleaning a test's temp root.** Do not. The preload's janitor and the next run's sweep own it; `mkdtempSync` needs
   no teardown.

@@ -985,7 +985,7 @@ a session's model selection overwrote a default you cared about.
 ```sh
 bun install
 bun run verify                       # type check, then the test suite
-bun test                             # scripted fake Vibe, real contained child, no model calls
+bun run test                         # scripted fake Vibe, real contained child, no model calls
 bun run pack:release-package         # pack the release tarball once into package-artifacts/
 bun run verify:release-artifact      # prove the recorded tarball is unchanged
 bun run verify:package-contents      # review the tarball's own file list

@@ -70,7 +70,7 @@ dynamic dispatch that grep cannot follow. Fall back to `rg` and file reads when 
 | Command | What it proves |
 | --- | --- |
 | `bun run typecheck` | `tsc --noEmit` is clean |
-| `bun test` | the suite passes against `test/fake` |
+| `bun run test` | the suite passes against `test/fake` |
 | `bun run lint` | Oxlint and the vendored anti-slop rules accept the change |
 | `bun run dup` | no clone outside `.jscpd-baseline.json` |
 | `bun run check` | the full gate: `lint`, then `dup`, then `verify` |
