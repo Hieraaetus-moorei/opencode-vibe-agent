@@ -403,6 +403,37 @@ reply it belongs to. It is still the session's newest counters: it moves the bas
 whose stream ends at a bridged host call reports what it has used so far, and the continuation reports only the
 remainder (§4.6).
 
+What a session spent is measured beside those counters, because the host cannot take it. OpenCode
+prices a turn from its model's `cost` list, and this plugin publishes none: the only input an AI SDK
+provider can price is the final internal call's prompt, while one Vibe turn makes many calls, so a
+published rate states a figure several times too low, and inflating the counters to make it add up
+would corrupt the meter above. The figure is therefore kept here, in the session row, as
+`cost: { usd, reading }` — the dollars accumulated so far and the cumulative reading that produced
+them. The reading is stored with the total because the two are different numbers: after a restart
+the reopened session reports its meter again, and turning that into a delta needs the reading this
+plugin last saw, not what it has charged.
+
+Two readings are added up, in this order of authority. `usage_update.cost` is the session's
+cumulative charge in USD, priced by Vibe itself at the active model's rates
+(`vibe/acp/agent.py:1916-1924`), and it wins outright: it is what the account was billed. A runtime
+that reports none is reconstructed from Vibe's cumulative counters at models.dev's Mistral API price,
+read from the host's own `mistral` provider in the provider transform — a close reading and not the
+same statement, since it prices every call at today's rate and a session that switched model
+mid-way is charged the new rate for calls the old one made. Both are cumulative, so both become a
+total the same way: a reading at or above the last adds the difference, and a reading below it is a
+meter that restarted, whose whole value is what ran since — a turn is never a negative charge. Every
+update counts, including the last snapshot of a turn, which Vibe sends fire-and-forget and can land
+after the answer. A model whose id ends in `-vibe-free` reports the zero it costs; a model with no
+published price reports nothing, because an invented rate is worse than an absent figure.
+
+That figure is readable through `Sessions.cost` and stored, but nothing shows it yet. Both surfaces
+that would — the TUI's `prompt.footer.status` and the desktop app's session slot — render through a
+JSX claim (`@opencode/plugin/dist/tui/context.d.ts`, `SlotMap`; `gui/registries.d.ts`, `Slot`), and
+this package ships TypeScript sources with no build step and no rendering dependency, which is the
+same constraint that keeps `gui-experimental.cjs` to the client, the toast surface and the
+attention channel (§3.10). Adding one is a change to how this package is built, not a line in a
+surface.
+
 Consequences, stated rather than worked around: `cacheWrite` is never reported (Vibe publishes no cache-write counter);
 `usage_update.size` is Vibe's compaction budget and is not reported as the context window; and accumulated input and
 cache consumption cannot travel beside occupancy through this interface, because OpenCode offers one `tokens` object for

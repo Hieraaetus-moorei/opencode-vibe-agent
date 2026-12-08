@@ -55,6 +55,7 @@ import { formSource } from "./acp/forms.ts"
 import { discover, strongest, type CatalogModel, type DiscoverInput, type Discovery } from "./catalog.ts"
 import { VibeLanguageModel } from "./model/language-model.ts"
 import { readLimits } from "./model/limits.ts"
+import { readPrices } from "./model/pricing.ts"
 import { sanitize } from "./redact.ts"
 import { LogFile } from "./log.ts"
 import { bundledSkill, registerSkill } from "./skill.ts"
@@ -245,6 +246,10 @@ export default Plugin.define({
       // The idle retirement's bound (ARCHITECTURE §3.1): the setting is minutes, the
       // registry reads milliseconds, and `0`/`false`/absent never retire.
       const idleMs = idleTimeoutMs(merged.settings.idleTimeout)
+      // The API-equivalent price list (§3.6), filled from the provider table below. Read through a
+      // closure so a turn that starts before it is filled stays unmeasured rather than being
+      // priced at a rate this activation never saw.
+      let prices = readPrices()
       const sessions = new Sessions({
         launcher: { binary, args, env, containment },
         store,
@@ -256,6 +261,8 @@ export default Plugin.define({
         // The billing switch (§5), from the file alone: `false` refuses a turn while the
         // account's allowance is spent, and a missing key follows the account.
         allowPayg: merged.settings.allowPayg ?? true,
+        // What a session is measured at when the runtime reports no charge of its own (§3.6).
+        prices: { price: (modelID) => prices.price(modelID) },
         // How long a session may have nothing to do before its child is retired (§3.1),
         // read in milliseconds so the registry decides nothing about the setting's unit.
         idleTimeoutMs: idleMs,
@@ -349,6 +356,10 @@ export default Plugin.define({
       // written before the flag existed is text-only until discovery runs again.
       let image = cached?.image === true
       yield* ctx.provider.transform((editor) => {
+        // models.dev's `mistral` prices are the only API rates a plugin can reach, so they are
+        // read here, where the provider table is. A host with no Mistral provider prices nothing
+        // and every session stays unmeasured instead of being guessed at.
+        prices = readPrices({ models: editor.get(Provider.ID.make("mistral"))?.models })
         editor.add({
           info: {
             ...Provider.Info.empty(PROVIDER),
