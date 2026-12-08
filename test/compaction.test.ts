@@ -69,9 +69,28 @@ async function compacted(h: Harness, messages: ReadonlyArray<HookMessage>): Prom
   return event
 }
 
-/** The row this plugin wrote for the session, as storage holds it. */
-function row(h: Harness): Record<string, unknown> | undefined {
-  return h.storage.values.get(STORAGE_SESSION + "session-1") as Record<string, unknown> | undefined
+/** The row this plugin wrote for the session: what the case reads back out of it. */
+interface StoredRow {
+  readonly seen?: { readonly count?: number }
+  readonly messages?: number
+}
+
+function stored(h: Harness): StoredRow | undefined {
+  // SAFETY: the row is this plugin's own, written by `rowOf` through the same storage the
+  // harness holds; every writer builds it from that shape.
+  return h.storage.values.get(STORAGE_SESSION + "session-1") as StoredRow | undefined
+}
+
+/**
+ * A session that has taken one message, been compacted, and sent the ask after the
+ * checkpoint: the state every later case starts from.
+ */
+async function continued(): Promise<Harness> {
+  const h = scripted()
+  await h.drive({ prompt: userPrompt("one") })
+  await compacted(h, said("one"))
+  await h.drive({ prompt: conversation(CHECKPOINT, "two") })
+  return h
 }
 
 describe("the summary", () => {
@@ -133,7 +152,7 @@ describe("lineage after a host compaction", () => {
     expect(text(turn)).not.toContain(NOTICE)
     expect(h.events.some((entry) => entry.event === "session.restarted")).toBe(false)
     // The checkpoint is now the head of the delivered lineage, and the ask after it.
-    expect(row(h)?.seen).toMatchObject({ count: 2 })
+    expect(stored(h)?.seen).toMatchObject({ count: 2 })
     await h.dispose()
   })
 
@@ -153,11 +172,7 @@ describe("lineage after a host compaction", () => {
   })
 
   test("one checkpoint compacts Vibe once", async () => {
-    const h = scripted()
-    await h.drive({ prompt: userPrompt("one") })
-    await compacted(h, said("one"))
-
-    await h.drive({ prompt: conversation(CHECKPOINT, "two") })
+    const h = await continued()
     await h.drive({ prompt: conversation(CHECKPOINT, "two", "three") })
     expect(h.prompts().filter((prompt) => prompt === "/compact")).toHaveLength(1)
     expect(h.events.filter((entry) => entry.event === "session.compacted")).toHaveLength(1)
@@ -179,11 +194,7 @@ describe("lineage after a host compaction", () => {
   })
 
   test("a second checkpoint the plugin could not place restarts the session", async () => {
-    const h = scripted()
-    await h.drive({ prompt: userPrompt("one") })
-    await compacted(h, said("one"))
-    await h.drive({ prompt: conversation(CHECKPOINT, "two") })
-
+    const h = await continued()
     // Another compaction, over a request whose user messages no longer describe what was
     // delivered: the recorded head is dropped rather than matched.
     await compacted(h, said("something else entirely"))
