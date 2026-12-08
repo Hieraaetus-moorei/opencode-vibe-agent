@@ -4,6 +4,56 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **A title bridge, so a Vibe session is named without a second model.** The provider-scoped `title` hook answers
+  OpenCode with a deterministic first-line fallback and sets `SessionTitle.result`, so no title model call is made and
+  `agents.title.model` is no longer needed for this provider. Vibe's later `session_info_update` title replaces that
+  fallback while the session still carries a title this plugin wrote; a user's rename, and a `title` request aimed at
+  another provider's model, are never overwritten. OpenCode publishes a hook's result only after the hook returns, so
+  the offer carries every title the plugin owns — the hook's own answer and the last Vibe title it applied — and the
+  next Vibe title is still adoptable when Vibe names a session inside that window.
+
+### Changed
+
+- **A Vibe model now publishes the output cap OpenCode's own catalogue states for it.** ACP and Vibe's catalogue both
+  describe a model's window and neither describes an output cap, so every Vibe model claimed OpenCode's generic 32 000
+  and a long answer could be cut short by a number nothing published. The provider transform now reads the `mistral`
+  record from models.dev — activated before this plugin, so it is already there — and publishes its `limit.output`,
+  matched by the model's exact id and then through the aliases Vibe's catalogue lists for it. A model models.dev does
+  not publish, a cap that is not a positive integer and aliases that disagree all keep the old default rather than a
+  guess. `zai-glm-5-3-flash-vibe-free` publishes the 131 072 its metered alias states.
+
+- **`Default` can select a reasoning level, or publish none at all.** `Default` resolved to the strongest level a
+  model advertises, which is `max` on every model that has one, and a file naming a level had no way in. `thinking` in
+  `vibe-agent.json` sets the level `Default` selects for every model and `thinkingByModel` overrides it per model id; a
+  per-model entry beats the global value, and `null` at either level publishes no level at all, so Vibe keeps the one
+  its own configuration holds instead of the plugin writing one. A named level is published only when the model
+  advertises it — a level it does not is reported once and its own strongest level is used instead — and a per-model
+  entry naming a model this Vibe does not list is reported once and ignored. An explicitly selected variant still wins,
+  because the host merges it over the model's settings. Both keys are read from `vibe-agent.json` only, like
+  `containment` and `allowPayg`.
+
+- **The context meter shows a number instead of an empty bar.** OpenCode reads an assistant message's non-cached
+  input as `tokens.input`, and Vibe omits `cachedReadTokens` when it is zero, so a session that never hit the cache
+  reported an unknown split and a context of zero for every turn. An absent cache read is now a known zero, and the
+  non-cached part is the whole prompt. A bracket that does not reproduce Vibe's own `used` measurement used to leave
+  the prompt unknown as well; it now reports the lower bound `used` allows — `used` less the turn's own output, which
+  the real prompt is never smaller than — capped at zero and never above the reading. A turn whose output is unknown,
+  a counter that reset, and a turn with no `used` still report no prompt rather than a guess.
+
+### Fixed
+
+- **A picture dropped for its type now says so in the transcript.** Vibe takes four image types and the plugin refuses
+  to hand it anything else, because its refusal is raised before the turn and shares its code with an in-turn failure.
+  The message kept `[attachment: image/tiff]` either way, so the conversation read as one the model had been shown. The
+  label now says `not sent: unsupported type` for a picture of a type this runtime never accepts. Nothing about the
+  payload joins it — a size or a count would make the label depend on bytes the saved history no longer holds, and a
+  fork or a revert matches the request's render against the history's own. A document, and a picture of an accepted type
+  whose bytes did not travel, keep the plain label.
+
 ## [0.4.1] — 2026-12-08
 
 ### Changed

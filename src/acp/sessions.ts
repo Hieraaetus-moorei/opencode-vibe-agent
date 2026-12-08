@@ -33,6 +33,7 @@ import {
 } from "../config.ts"
 import { sanitize } from "../redact.ts"
 import type { NoticeOptions } from "../notify.ts"
+import { cleanTitle } from "../title.ts"
 import { settles, stopAll, type SpawnSeam, type Teardown } from "../runtime/process.ts"
 import {
   AcpClient,
@@ -224,6 +225,18 @@ export interface SessionOptions {
   readonly directory: DirectorySource
   /** The session's visible history, read once per turn for foreign assistant messages (§3.4). */
   readonly history: HistorySource
+  /**
+   * A title Vibe reported for a session whose OpenCode title this plugin wrote
+   * (§3.3). `owned` is every title this plugin is known to have put on the session,
+   * so the host applies the new one only while the session still carries one of
+   * them; a user's rename wins. True means the host applied it, which is what lets
+   * the next Vibe title replace it.
+   */
+  readonly onTitle?: (input: {
+    readonly sessionID: string
+    readonly title: string
+    readonly owned: ReadonlyArray<string>
+  }) => boolean | Promise<boolean>
   /** Decision trace: used by tests and by the packaged gates, never for secrets. */
   readonly note?: (event: string, data?: Record<string, unknown>) => void
   /**
@@ -1368,6 +1381,25 @@ export class Sessions {
   /** Host tools already reported as not advertisable, keyed `sessionID|name`. */
   private readonly skipped = new Set<string>()
   /**
+   * The title Vibe last reported for each OpenCode session (§3.3), from a live
+   * `session_info_update` or the replay a `session/load` carries. Kept beside the
+   * entry because a title can arrive before the entry has a turn, and it is what
+   * the title hook prefers over its own first-message fallback.
+   */
+  private readonly titles = new Map<string, string>()
+  /**
+   * The title the title hook last answered with, per OpenCode session. OpenCode
+   * publishes a hook's `result` only after the hook returns, so the session may
+   * carry this title, or none at all, while a Vibe title is being adopted (§3.3).
+   */
+  private readonly claimed = new Map<string, string>()
+  /**
+   * The last Vibe title the host confirmed it applied. A Vibe title may replace only
+   * a title this plugin is known to have written; once the user renames the session,
+   * the host carries neither of these and later Vibe titles stay cached only.
+   */
+  private readonly adopted = new Map<string, string>()
+  /**
    * The skill this activation registered on the host's registry, if it did (§4.6). Only
    * the seed's bridge note reads it: the note names the skill, so it may name it only
    * when `skill` can serve it.
@@ -1407,6 +1439,16 @@ export class Sessions {
         onClose: (transport) => this.onBridgeClose(transport),
       })
     }
+  }
+
+  /** The last title Vibe reported for this OpenCode session (§3.3). */
+  title(sessionID: string): string | undefined {
+    return this.titles.get(sessionID)
+  }
+
+  /** Records a title this plugin wrote to the OpenCode session (§3.3). */
+  claim(sessionID: string, title: string): void {
+    this.claimed.set(sessionID, title)
   }
 
   private note(event: string, data?: Record<string, unknown>): void {
@@ -1499,9 +1541,8 @@ export class Sessions {
   async run(input: RunInput): Promise<void> {
     if (input.kind !== "primary") {
       throw new Refused(
-        `vibe-agent: a ${input.kind} request is not served by Vibe. Vibe keeps its own title and compaction, ` +
-          `and a second Vibe session is still an agent session. Point ${UTILITY_SETTING[input.kind]} in your ` +
-          "OpenCode configuration; nothing was sent to Vibe.",
+        `vibe-agent: a ${input.kind} request is not served by Vibe, and a second Vibe session is still an agent session. ` +
+          `Point ${UTILITY_SETTING[input.kind]} in your OpenCode configuration; nothing was sent to Vibe.`,
       )
     }
     this.launchable(input.sessionID)
@@ -1556,6 +1597,9 @@ export class Sessions {
     if (!entry) return
     if (entry.live) await this.fence(entry.live, reason)
     await this.retire(entry, "graceful")
+    this.titles.delete(sessionID)
+    this.claimed.delete(sessionID)
+    this.adopted.delete(sessionID)
     if (this.entries.get(sessionID) === entry) this.entries.delete(sessionID)
   }
 
@@ -1862,6 +1906,9 @@ export class Sessions {
     this.revertPending.clear()
     this.stagedReverts.clear()
     this.rewinding.clear()
+    this.titles.clear()
+    this.claimed.clear()
+    this.adopted.clear()
     await Promise.allSettled(this.pending)
     const results = await stopAll(this.owner).catch(() => undefined)
     for (const result of results?.values() ?? []) {
@@ -2281,6 +2328,53 @@ export class Sessions {
       },
       () => {},
     )
+  }
+
+  /**
+   * The titles this plugin is known to have put on a session (§3.3): the one the hook
+   * answered with, and the last Vibe title the host applied. A title in neither was
+   * written by someone else - the user, or another title model - and stands.
+   */
+  private ownedTitles(sessionID: string): string[] {
+    const written = [this.claimed.get(sessionID), this.adopted.get(sessionID)]
+    return [...new Set(written.filter((title): title is string => title !== undefined))]
+  }
+
+  /**
+   * A title Vibe reported. It is cached for the next title request (and for a
+   * regenerated OpenCode title); only a title this plugin wrote is offered to the
+   * host, so a user's rename and a non-Vibe title model are never overwritten.
+   *
+   * The offer carries every title this plugin owns rather than the one it last
+   * applied: OpenCode publishes a hook's `result` after the hook returns, so the
+   * session can still carry the hook's own title when a Vibe title arrives in that
+   * window, and that title is the plugin's to replace too. Carrying both is what
+   * keeps the next Vibe title from being refused for good; the cached title itself
+   * is offered again by the next title request either way.
+   */
+  private observeTitle(sessionID: string, title: string): void {
+    this.titles.set(sessionID, title)
+    const owned = this.ownedTitles(sessionID)
+    // Already the plugin's: the host has applied this title, or the hook answered with
+    // it, so there is nothing to replace.
+    if (owned.includes(title)) {
+      this.adopted.set(sessionID, title)
+      return
+    }
+    if (owned.length === 0) return
+    void Promise.resolve()
+      .then(() => this.options.onTitle?.({ sessionID, title, owned }) ?? false)
+      .then((applied) => {
+        if (applied) {
+          this.adopted.set(sessionID, title)
+          return
+        }
+        // Renamed elsewhere, or the host could not read its session: nothing here is
+        // this plugin's to replace any more, so later Vibe titles stay cached only.
+        this.claimed.delete(sessionID)
+        this.adopted.delete(sessionID)
+      })
+      .catch(() => {})
   }
 
   /**
@@ -3701,6 +3795,13 @@ export class Sessions {
     // notification proves is exactly what makes the cancel safe to send. A steer the host
     // cancelled in the meantime left the record, and an empty one fires nothing.
     if (live?.steer !== undefined) this.steer(live)
+    // A title Vibe reports for its own session (§3.3). It is decoded here, at the
+    // notification boundary, so an update that carries no title text says nothing.
+    if (update.sessionUpdate === "session_info_update") {
+      const title = cleanTitle(Option.getOrUndefined(Schema.decodeUnknownOption(Schema.String)(update.title)) ?? "")
+      if (title !== undefined) this.observeTitle(entry.sessionID, title)
+      return
+    }
     if (update.sessionUpdate === "usage_update") {
       const counts = countsFromUpdate(update)
       if (counts === undefined) return

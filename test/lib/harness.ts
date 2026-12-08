@@ -20,6 +20,7 @@ import {
   type HistorySource,
   type PermissionWatch,
   type RunInput,
+  type SessionOptions,
   type SessionStore,
 } from "../../src/acp/sessions.ts"
 import type { Assert, AssertRequest } from "../../src/acp/permission.ts"
@@ -216,6 +217,8 @@ export interface HarnessOptions {
    * does not say otherwise keeps its child for the whole case.
    */
   readonly idleTimeoutMs?: number
+  /** The host's title adoption callback, for the bridge's title path. */
+  readonly onTitle?: SessionOptions["onTitle"]
 }
 
 /** One refusal a session reported: the level, the sentence, and any line override. */
@@ -318,6 +321,7 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
     assert: options.assert ?? allowing(assertions),
     directory: options.directory ?? (async () => cwd),
     history: options.history ?? (async () => []),
+    ...(options.onTitle === undefined ? undefined : { onTitle: options.onTitle }),
     ...(options.cancelSettleMs === undefined ? undefined : { cancelSettleMs: options.cancelSettleMs }),
     ...(hostTools === undefined ? undefined : { hostTools }),
     ...(hostTools === undefined

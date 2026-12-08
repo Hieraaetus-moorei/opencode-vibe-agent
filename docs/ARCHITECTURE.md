@@ -18,8 +18,8 @@ streaming, available usage, cancellation, reliable Windows process cleanup.
 
 Not in v0.2.0 (documented): enforced read-only roles (§4.5); OpenCode native-tool parity for what the bridge does not
 carry — Vibe's own native equivalents, a name MCP cannot publish, and a tool the host starts passing after the Vibe
-session opened (§4.3, §4.6); skills/MCP bridges or imports; configuration sync or management; title/compaction/generate
-served by Vibe (§3.3); provider switching with shared native history (native fork/rewind at a Vibe prompt edge is
+session opened (§4.3, §4.6); skills/MCP bridges or imports; configuration sync or management; compaction/generate served
+by Vibe while titles are bridged (§3.3); provider switching with shared native history (native fork/rewind at a Vibe prompt edge is
 described in §3.4); crash recovery beyond `session/load`; OMO
 host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; client fs/terminal capabilities.
 
@@ -207,7 +207,12 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   `agentCapabilities.promptCapabilities.image`; the model advertises `input: ["text", "image"]` only when it is true, and
   a prompt carries the image blocks of exactly the messages it delivers, beside their rendered text. The text render
   keeps an `[attachment: <media type>]` label either way, so the lineage hash never depends on what the installed runtime
-  supports, and a runtime that advertises nothing keeps the text-only behaviour. The runtime's answer is one for all of
+  supports, and a runtime that advertises nothing keeps the text-only behaviour. A picture whose *type* this runtime never
+  accepts says so in that label — `[attachment: image/tiff, not sent: unsupported type]` — because the transcript would
+  otherwise read as one the model was shown and was not; nothing about the payload joins it, since a size or a count
+  would make the label depend on bytes the saved history no longer holds and a fork or a revert matches the request's
+  render against the history's (§3.4). A document is not a dropped picture and keeps its plain label, and so does a
+  picture of an accepted type whose bytes did not travel. The runtime's answer is one for all of
   its models, so it is never the only one: the catalogue's per-model `capabilities.vision: false` also forbids the
   advertisement, while a catalogue silent about a model leaves the runtime's answer standing, because an absent fact is
   not a refusal. Only what Vibe accepts is forwarded — its four media types, 10 MiB decoded, eight blocks per prompt —
@@ -237,11 +242,24 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   unwrapping changes what a prompt appends to that history and never how the messages before it are numbered.
 
 ### 3.3 Utility requests
-OpenCode `title`, `compaction` and `generate` requests are not served by Vibe. The `model.request` hook marks
-the request kind in a request header; a non-primary request reaching the provider fails with a clear error naming the
-OpenCode setting to change. The same hook writes the effective agent and the serving plugin generation, which is what a
-cached language model routes by (§3.8). The README configures OpenCode's title and compaction agents to a non-Vibe
-model. Vibe compacts its own session history natively.
+A `title` request is answered by the plugin's provider-scoped `title` hook: it sets `SessionTitle.result`, so OpenCode
+skips the title model call. The fallback is the first line of the message the request carries; Vibe's own title arrives
+later as a `session_info_update`, and the registry caches it. The host is asked to apply it only while the OpenCode
+session still carries a title this plugin wrote — the one the hook answered with, or the last Vibe title the host
+applied — so a user's rename wins. Both are offered because OpenCode publishes a hook's result only after the hook
+returns: a Vibe title adopted while that write is pending is replaced by it, and the next Vibe title has to stay
+adoptable rather than be refused for a title the plugin itself had just written. A title model the user sets is outside
+the hook's scope, so it keeps its own answer.
+
+`compaction` and `generate` requests are not served by Vibe. The `model.request` hook marks the request kind in a
+request header; a request reaching the provider fails with a clear error naming the OpenCode setting to change. The
+same hook writes the effective agent and the serving plugin generation, which is what a cached language model routes by
+(§3.8). The README configures OpenCode's compaction agent to a non-Vibe model. Vibe compacts its own session history
+natively, but Vibe 3.2.0's ACP `/compact` returns only a completed status and a reload replay carries only a checkpoint
+with `summaryLength`; the app-server `session/compact` summary is not reachable over ACP, so OpenCode's compaction
+cannot reuse it. That needs an upstream Vibe change: emit the ACP `compaction_update` summary (the ACP RFD) or expose a
+compact extension that returns it. A `title` request that still reaches the provider means the bridge did not answer,
+and the refusal names `agents.title.model` as the fallback.
 
 ### 3.4 History lineage (native branch first, then the seed)
 If an OpenCode request does not extend the delivered user messages (edit, revert, fork, provider switch, host
@@ -388,6 +406,14 @@ Output does not repeat from call to call, so this is also its consumption. A tur
 from what its reply reported — Vibe measures that reply from the same cumulative counters — and that number is added to
 the baseline, so the snapshot arriving next finds it accounted for rather than charging it again.
 
+What OpenCode's `Default` variant selects is the model's own settings unless the operator's file says otherwise
+(§3.12): `thinking` names one level for every model, `thinkingByModel` overrides it per id, and `null` either way
+publishes none — the model then carries no `thinking` setting, `input.thinking` stays absent, and the level Vibe already
+holds is the one the turn runs on. A named level is published only when the model advertises it, because Vibe refuses a
+level its selector does not hold: a level it does not advertise, and a per-model entry naming a model this catalogue does
+not carry, are each reported once and the model keeps its own strongest level. An explicitly selected variant is merged
+over these settings by the host, so it still wins.
+
 `inputTokens` is context occupancy, not consumption. OpenCode shows occupancy from one assistant message's token sum and
 compacts on that same anchor (`packages/tui/src/util/session.ts:46-60`,
 `packages/core/src/session/compaction.ts:1178-1202`), so its own Claude Agent provider reports the final API call's input
@@ -395,8 +421,17 @@ there and sums only the output (`packages/core/src/plugin/provider/claude-agent/
 plugin reports the final *internal* call's prompt and cache read the same way: the delta between the two `usage_update`
 snapshots that bracket that call, accepted only when it reproduces `usage_update.used`, which is Vibe's own measurement
 of its newest call (`vibe/app_server/_unified_harness_backend_adapter.py:19252-19261`, whose docstring says the
-cumulative counters "climb past the window on their own"). When that check fails, when no measurement was reported, or
-when a counter reset, the prompt stays unknown rather than being guessed.
+cumulative counters "climb past the window on their own"). When that check fails, the prompt is a **lower bound**
+instead: `used` less this turn's own output, which the real prompt is never smaller than, because a turn's accumulated
+output is at least its newest call's. Cache reads are part of a prompt, so the read a bracket shows is capped at that
+bound. When no measurement was reported, when a counter reset, or when the turn's own output is unknown — `used` is
+then a prompt *and* an output, so stating it as the prompt would overstate the context — the prompt stays unknown
+rather than being guessed, and only output travels.
+
+A cache read that no counter reports is a known zero, not an unknown: Vibe omits `cachedReadTokens` when it is zero, so
+the non-cached part of such a prompt is the whole prompt. Reading the omission as "unknown" left OpenCode's meter with
+no input to show at all, because its `tokens.input` is the non-cached part alone
+(`packages/core/src/session/usage.ts:11-20`).
 
 `usage_update` is sent fire-and-forget (`vibe/acp/agent.py:1947`), so the last snapshot of a turn can arrive after the
 reply it belongs to. It is still the session's newest counters: it moves the baseline the next turn starts from. A turn
@@ -415,8 +450,13 @@ Each model's context window is read from Vibe's own catalogue, `<vibe home>/mode
 (`max_context_length`), because ACP publishes none and `usage_update.size` is the compaction budget (§3.6). An exact id
 wins; a unique alias is accepted; an id claimed by several entries with different windows counts as unknown. Every
 failure — no file, unreadable, malformed, unusable size — leaves OpenCode's own default rather than a guess, and nothing
-is inferred. Output metadata is OpenCode's default 32 000 because Vibe publishes no cap; no officially verified Vibe output limit
-exists, so the figure is metadata for the host, never a capability claim. Advertised thinking levels are exactly the
+is inferred. Vibe publishes no output cap, so that figure comes from OpenCode's own models.dev catalogue: the provider
+transform reads the `mistral` record the models.dev plugin has already loaded and publishes its `limit.output`, matched
+first by the model's exact id and then through the aliases Vibe's catalogue lists for it, on the same claim rules and
+with the same refusal to guess. A model models.dev does not publish, a cap that is not a positive integer and aliases
+that disagree all leave OpenCode's default 32 000 standing, which is metadata for the host and never a capability claim
+(`zai-glm-5-3-flash-vibe-free` takes the 131 072 its metered alias states). No cost is published beside it: a rate read
+there prices a turn from one internal call while a Vibe turn makes many (§3.6). Advertised thinking levels are exactly the
 ones Vibe reports, with `Default` meaning no variant. A model's levels are read from its own catalogue entry: in Vibe
 3.2.0 the `model` option's values each carry `_meta.thinking_levels`, so a client can show a model's levels before
 switching to it (`vibe/acp/utils.py:190-208`). A discovery therefore writes the model option once, to load the remote
@@ -653,9 +693,12 @@ ignored", because not one entry was judged — since a permission problem must n
 
 Two settings are read from this file alone: `containment` (§3.5), which relaxes how a Windows child is owned, and
 `allowPayg` (§5), the billing switch. A cloned project's `opencode.json` can carry plugin options, so a value that gives
-up kill-on-close, or one that spends money, must not be reachable from a repository. The same key in OpenCode's plugin
-options is ignored, with one warning naming the file to use. Every other option still works from either place, and the
-file wins — it is also what the TUI entrypoint reads, which is what keeps the two parts judging one runtime (§3.10).
+up kill-on-close, or one that spends money, must not be reachable from a repository. `thinking` and `thinkingByModel`
+(§3.2) are here for a smaller reason: the level a project picked would silently overrule the user's own in every session
+opened inside it, and the level is a preference about how an answer is produced rather than about the project. All four
+earn the same refusal from the plugin options, with one warning naming the file to use. Every other option still works
+from either place, and the file wins — it is also what the TUI entrypoint reads, which is what keeps the two parts
+judging one runtime (§3.10).
 
 `idleTimeout` is in that second group: minutes a session may have nothing to do before its child is retired (§3.1),
 `0` or `false` for never, and five when it is written nowhere. It is a memory setting, not one that gives up containment
@@ -665,8 +708,10 @@ and nothing else.
 The schema is closed and the values are decoded, not probed: `binary` and `bridgeBinary` are non-empty strings, `args` an
 array of non-empty strings, `prestart` a boolean, `containment` `"job"` or `"taskkill"`, `hostTools` `null` or an array
 of host tool names (the same `decideHostTools` activation runs decides it, so a tool Vibe already has is refused here
-too), `allowPayg` a boolean, and `idleTimeout` a non-negative number of minutes or `false`, where `0` and `false` are the
-off switch (§3.1). A key this build does not know, or a value that does not fit its key, is *ignored* and reported in one
+too), `allowPayg` a boolean, `idleTimeout` a non-negative number of minutes or `false`, where `0` and `false` are the off
+switch (§3.1), `thinking` a non-empty level name or `null`, and `thinkingByModel` an object of model ids to a level name
+or `null` (§3.2), refused whole when any entry in it does not fit so that a map half applied never sets a level nobody
+asked for. A key this build does not know, or a value that does not fit its key, is *ignored* and reported in one
 warning that names the file and lists every entry it left out; the rest of the file still applies, and nothing throws.
 The same value in the plugin options is decoded the same way and earns the same kind of warning when it does not fit.
 
@@ -948,8 +993,8 @@ defaults; the user's Vibe skills, MCP servers and hooks apply to every Vibe-back
 native fork/rewind at a Vibe prompt edge and otherwise catches up or restarts the Vibe session (§3.4), and an edit of
 an assistant answer in place is not replayed at all — the user sequence is unchanged, so nothing tells the plugin that
 Vibe's copy of that answer is stale; a delta is never truncated, so history too long for the runtime is refused on
-every request rather than shortened (§3.4); a forced cancel restarts the child (§3.5); title/compaction need a non-Vibe
-model (§3.3); local non-managed deployments only. The context window is catalogue-derived, not protocol-derived (§3.7),
+every request rather than shortened (§3.4); a forced cancel restarts the child (§3.5); compaction needs a non-Vibe model while
+titles are bridged (§3.3); local non-managed deployments only. The context window is catalogue-derived, not protocol-derived (§3.7),
 so a model Vibe does not list keeps OpenCode's 200 000 default.
 
 A project-level `session.compaction.buffer` did not take effect in either of two live workspaces while manual compaction
