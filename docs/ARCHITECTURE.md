@@ -426,13 +426,27 @@ update counts, including the last snapshot of a turn, which Vibe sends fire-and-
 after the answer. A model whose id ends in `-vibe-free` reports the zero it costs; a model with no
 published price reports nothing, because an invented rate is worse than an absent figure.
 
-That figure is readable through `Sessions.cost` and stored, but nothing shows it yet. Both surfaces
-that would — the TUI's `prompt.footer.status` and the desktop app's session slot — render through a
-JSX claim (`@opencode/plugin/dist/tui/context.d.ts`, `SlotMap`; `gui/registries.d.ts`, `Slot`), and
-this package ships TypeScript sources with no build step and no rendering dependency, which is the
-same constraint that keeps `gui-experimental.cjs` to the client, the toast surface and the
-attention channel (§3.10). Adding one is a change to how this package is built, not a line in a
-surface.
+The TUI shows it in the prompt footer, and does so without a build step. A slot claim's element is
+`JSX.Element` (`@opencode/plugin/dist/tui/context.d.ts`, `SlotMap`), but a string is not one: the
+host refuses it with `rendered bare text; wrap it in <text>`. What the claim returns is the host's
+own text renderable instead, built from `@opentui/core`'s `TextRenderable` — and a TUI plugin's
+modules are loaded through the host's Bun plugin, which maps `@opentui/core` and `solid-js` to the
+instance the host renders with (`createRuntimePlugin`), so that import reaches the host's class
+rather than a second copy. This package declares the shape it uses in `src/opentui.d.ts` and
+carries no rendering dependency, which keeps §3.10's no-build-step rule.
+
+The figure reaches the surface on the plugin's own channel, beside the notices. A claim's `render`
+is synchronous, so it cannot ask the server; it reads the host's `ctx.storage.store`, which is the
+host's own reactive store, and the host re-runs the claim when what it read changes — no signal of
+this plugin's own, and no `solid-js` import. `cost` events update that store as each turn settles,
+and a session that moved while the TUI was not listening is asked about once, through the `cost`
+method on the same rpc, on its first render. Absent stays absent: a session whose model has no
+published price shows nothing, while a `-vibe-free` session shows the `$0.00` it cost.
+
+The desktop app's `session.header` slot and `ComposerPill` take a plain data descriptor
+(`gui/registries.d.ts`: `{ label, icon, rows }`), so a pill needs no JSX either — but its bundle is
+prebuilt CommonJS evaluated as text, and this build registers none. That surface is documented as
+missing rather than implied.
 
 Consequences, stated rather than worked around: `cacheWrite` is never reported (Vibe publishes no cache-write counter);
 `usage_update.size` is Vibe's compaction budget and is not reported as the context window; and accumulated input and

@@ -68,7 +68,14 @@ import {
   type RuntimeResolution,
 } from "./runtime/locate.ts"
 import { register, retire } from "./runtime/router.ts"
-import { NOTICE_EVENT, NOTICES_RPC, NoticeChannel, runtimePlaceholder } from "./notices.ts"
+import {
+  COST_EVENT,
+  NOTICE_EVENT,
+  NOTICES_RPC,
+  CostChannel,
+  NoticeChannel,
+  runtimePlaceholder,
+} from "./notices.ts"
 import { Notifier } from "./notify.ts"
 import { idleTimeoutMs, readSettings, resolveOptions, settingsPath, settingsWarning } from "./settings.ts"
 
@@ -128,7 +135,17 @@ export default Plugin.define({
       // The channel itself is soft (§2.4): a host without an `rpc` group, or one whose domain
       // refuses the definition, costs a surface that channel, never the activation that serves
       // every turn. A warning raised before it is still logged, and still replays from `pending`.
-      yield* registerNotices(() => ctx.rpc, notices, notifier)
+      // What each session has spent (§3.6), published as it moves. `readCost` is filled once the
+      // registry exists; until then a surface that asks gets "nothing measured", which is true.
+      const costs = new CostChannel()
+      let readCost: ((sessionID: string) => number | undefined) | undefined
+      yield* registerNotices(
+        () => ctx.rpc,
+        notices,
+        costs,
+        (sessionID) => readCost?.(sessionID),
+        notifier,
+      )
       const ignored = settingsWarning(settingsFile, file)
       if (ignored !== undefined) notifier.notify("warning", ignored)
       const merged = resolveOptions({ pluginOptions: options, file, path: settingsFile })
@@ -251,6 +268,8 @@ export default Plugin.define({
       // priced at a rate this activation never saw.
       let prices = readPrices()
       const sessions = new Sessions({
+        // A surface shows the figure from this, and asks `cost` for what it missed (§3.6).
+        onCost: (sessionID, usd) => costs.publish(sessionID, usd),
         launcher: { binary, args, env, containment },
         store,
         // Every refusal this part raises that a user has to act on is a notice, not only a
@@ -298,6 +317,8 @@ export default Plugin.define({
               },
             }),
       })
+      // The figure a surface shows (§3.6), now that there is a registry to read it from.
+      readCost = (sessionID) => sessions.cost(sessionID)
       // The listener binds before anything is registered. A bridge that cannot bind is a
       // logged disable, exactly like a missing JavaScript runtime (§2.4): the provider
       // keeps serving, and no session declares a server nothing is listening on.
@@ -984,6 +1005,8 @@ export function registerCommands(
 export function registerNotices(
   domain: () => Plugin.Context["rpc"] | undefined,
   notices: NoticeChannel,
+  costs: CostChannel,
+  readCost: (sessionID: string) => number | undefined,
   notifier: Notifier,
 ): Effect.Effect<void, never, Scope.Scope> {
   return Effect.gen(function* () {
@@ -991,7 +1014,15 @@ export function registerNotices(
       Effect.sync(() => {
         const rpc = domain()
         if (rpc === undefined) return Effect.succeed(undefined)
-        return rpc.register(NOTICES_RPC, { pending: () => Effect.sync(() => notices.pending()) })
+        return rpc.register(NOTICES_RPC, {
+          pending: () => Effect.sync(() => notices.pending()),
+          // The figure a surface starts after, and the sessions it never saw move.
+          cost: (input: { readonly sessionID: string }) =>
+            Effect.sync(() => {
+              const usd = readCost(input.sessionID)
+              return usd === undefined ? {} : { usd }
+            }),
+        })
       }).pipe(Effect.flatten),
     )
     if (Exit.isFailure(registered)) {
@@ -1008,7 +1039,13 @@ export function registerNotices(
       // received is not worth failing the code that raised a real problem.
       Effect.runFork(registration.events.emit(NOTICE_EVENT, entry))
     })
+    // The same channel carries what a session spent (§3.6), on its own event so a surface that
+    // only wants a figure never has to filter notices to find it.
+    const detachCost = costs.attach((event) => {
+      Effect.runFork(registration.events.emit(COST_EVENT, event))
+    })
     yield* Effect.addFinalizer(() => Effect.sync(detach))
+    yield* Effect.addFinalizer(() => Effect.sync(detachCost))
   })
 }
 

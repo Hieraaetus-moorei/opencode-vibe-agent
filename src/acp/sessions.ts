@@ -249,6 +249,11 @@ export interface SessionOptions {
    * invented from a rate this plugin was not given.
    */
   readonly prices?: Prices
+  /**
+   * Called whenever a session's spend moves (§3.6), with the new total in USD. A surface shows the
+   * figure from this; nothing is reported when a reading measured nothing.
+   */
+  readonly onCost?: (sessionID: string, usd: number) => void
   /** Bounded wait for `session/cancel` to settle its prompt (§3.5). */
   readonly cancelSettleMs?: number
   /**
@@ -2325,16 +2330,19 @@ export class Sessions {
    * fire-and-forget and can land after the answer: it is still the session's newest measurement.
    */
   private bill(entry: Entry, update: Notification): void {
+    const before = entry.spend?.usd
     const model = entry.checkedModel ?? ""
     // A model that costs nothing is reported, and reported as nothing: an absence would read as
     // "not measured", which is a different fact from "free".
     if (isFree(model)) {
       entry.spend ??= { usd: 0, reading: 0 }
+      this.report(entry, before)
       return
     }
     const charged = costFromUpdate(update)
     if (charged !== undefined) {
       entry.spend = advance(entry.spend ?? NOTHING, charged)
+      this.report(entry, before)
       return
     }
     const price = this.options.prices?.price(model)
@@ -2342,6 +2350,15 @@ export class Sessions {
     const counts = countsFromUpdate(update)
     if (counts === undefined) return
     entry.spend = advance(entry.spend ?? NOTHING, apiEquiv(counts, price))
+    this.report(entry, before)
+  }
+
+  /** Tells a surface that this session's spend moved, and only when it moved (§3.6). */
+  private report(entry: Entry, before: number | undefined): void {
+    const after = entry.spend?.usd
+    if (after === undefined || after === before) return
+    if (round(after, 6) === (before === undefined ? undefined : round(before, 6))) return
+    this.options.onCost?.(entry.sessionID, after)
   }
 
   /**
